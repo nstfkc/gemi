@@ -251,9 +251,8 @@ export class FileSystemDriver extends FileStorageDriver {
   }
 
   /**
-   * The object as a `Response` whose body streams from a file it has already
-   * opened. Consume or cancel the body: a response dropped unread holds the
-   * file open until it is garbage-collected.
+   * The object as a `Response` whose body opens the file on its first read.
+   * A caller that only looks at the status or headers leaves nothing open.
    */
   async fetch(
     params: ReadFileParams | string,
@@ -262,13 +261,15 @@ export class FileSystemDriver extends FileStorageDriver {
     signal?.throwIfAborted();
 
     const name = typeof params === "string" ? params : params.name;
-    // Opened before the response exists, so a missing or linked object
+    // Checked before the response exists, so a missing or linked object
     // rejects here rather than answering 200 and failing once the body is
-    // pulled. The body streams from this handle, not from the path again.
+    // pulled. The handle is closed at once; the body reopens the same file
+    // when it is first read (see `lazyStream`).
     const { handle, info, path } = await this.openForRead(name);
+    await handle.close();
     // The disk read has no signal of its own. The body is wrapped instead, so
     // an abort stops the stream and closes the file mid-read.
-    const result = abortableBody(streamFromHandle(handle), signal);
+    const result = abortableBody(lazyStream(name, path, info), signal);
     const date = info.mtime.toUTCString();
 
     return new Response(result, {
@@ -508,23 +509,54 @@ async function writeAll(file: FileHandle, bytes: Uint8Array): Promise<void> {
 const READ_CHUNK = 64 * 1024;
 
 /**
- * Reads an open file from its start, one chunk per pull, and closes the
- * handle when the stream ends, errors or is cancelled.
+ * Opens the file at `path` on the first pull and reads it from its start, one
+ * chunk per pull, closing the handle when the stream ends, errors or is
+ * cancelled. A stream cancelled or dropped before its first read never opens
+ * anything.
+ *
+ * The open uses `O_NOFOLLOW` and must land on the file `fetch()` checked
+ * (same device and inode), so a link or another file swapped in at the name
+ * since then errors the body instead of being served.
  */
-function streamFromHandle(handle: FileHandle): ReadableStream<Uint8Array> {
+function lazyStream(name: string, path: string, checked: Stats): ReadableStream<Uint8Array> {
+  let handle: FileHandle | null = null;
   let position = 0;
   let closed = false;
   const close = async () => {
     if (closed) return;
     closed = true;
-    await handle.close().catch(() => {});
+    await handle?.close().catch(() => {});
+  };
+  const openChecked = async (): Promise<FileHandle> => {
+    let opened: FileHandle;
+    try {
+      opened = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    } catch (err: any) {
+      if (["ELOOP", "ENOENT", "ENOTDIR", "EISDIR"].includes(err?.code)) {
+        throw new FileNotFoundError(name);
+      }
+      throw err;
+    }
+    if (closed) {
+      // Cancelled while the open was in flight.
+      await opened.close().catch(() => {});
+      throw new Error("The body was cancelled");
+    }
+    handle = opened;
+    const info = await opened.stat();
+    if (!info.isFile() || info.dev !== checked.dev || info.ino !== checked.ino) {
+      throw new FileNotFoundError(name);
+    }
+    return opened;
   };
   return new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
         try {
+          if (closed) return;
+          const file = handle ?? (await openChecked());
           const chunk = new Uint8Array(READ_CHUNK);
-          const { bytesRead } = await handle.read(chunk, 0, READ_CHUNK, position);
+          const { bytesRead } = await file.read(chunk, 0, READ_CHUNK, position);
           if (bytesRead === 0) {
             await close();
             controller.close();

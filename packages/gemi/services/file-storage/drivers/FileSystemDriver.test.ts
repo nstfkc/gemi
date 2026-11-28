@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -231,6 +231,72 @@ describe("FileSystemDriver.fetch() with a signal", () => {
     const res = await driver.fetch("big.bin", { signal: controller.signal });
 
     expect((await res.arrayBuffer()).byteLength).toBe(SIZE);
+  });
+});
+
+describe("FileSystemDriver.fetch() opens the file lazily", () => {
+  let folder: string;
+  // The descriptors this process has open, as the kernel lists them.
+  const openFds = () => readdirSync("/dev/fd").length;
+
+  beforeEach(async () => {
+    folder = await mkdtemp(join(tmpdir(), "gemi-fs-lazy-"));
+    await writeFile(join(folder, "a.txt"), "hello");
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await rm(folder, { recursive: true, force: true });
+  });
+
+  test("a response read only for its status leaves no file open", async () => {
+    const driver = new FileSystemDriver(folder);
+    const before = openFds();
+
+    const responses = [];
+    for (let i = 0; i < 20; i++) {
+      const res = await driver.fetch("a.txt");
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Length")).toBe("5");
+      responses.push(res);
+    }
+
+    // Still referenced, so nothing has been collected: an eager open would
+    // show here as twenty extra descriptors.
+    expect(openFds()).toBe(before);
+    expect(await responses[0].text()).toBe("hello");
+    expect(openFds()).toBe(before);
+  });
+
+  test("a body cancelled before its first read never opens the file", async () => {
+    const driver = new FileSystemDriver(folder);
+    const before = openFds();
+
+    const res = await driver.fetch("a.txt");
+    await res.body!.cancel();
+
+    expect(openFds()).toBe(before);
+  });
+
+  test("another file renamed in at the name after fetch() errors the body", async () => {
+    const driver = new FileSystemDriver(folder);
+    const res = await driver.fetch("a.txt");
+
+    await writeFile(join(folder, "other.txt"), "other");
+    await rename(join(folder, "other.txt"), join(folder, "a.txt"));
+
+    await expect((async () => res.text())()).rejects.toBeInstanceOf(FileNotFoundError);
+  });
+
+  test("a link swapped in at the name after fetch() is refused when the body opens", async () => {
+    const driver = new FileSystemDriver(folder);
+    await writeFile(join(folder, "secret.txt"), "secret");
+    const res = await driver.fetch("a.txt");
+
+    await rm(join(folder, "a.txt"));
+    await symlink(join(folder, "secret.txt"), join(folder, "a.txt"));
+
+    await expect((async () => res.text())()).rejects.toBeInstanceOf(FileNotFoundError);
   });
 });
 
