@@ -196,7 +196,7 @@ Set `voice` on the controller and mount the route:
 import { AgentController, AzureOpenAIProvider, VoiceHangup } from "gemi/ai";
 import type { VoiceConfig } from "gemi/ai";
 
-type PageBody = { pageId: string; selectedNode?: string };
+type PageBody = { pageId: string; selectedNode?: string; tone?: "formal" | "casual" };
 
 export class PageBuilderController extends AgentController<typeof siteAgent, PageBody> {
   agent = siteAgent;
@@ -269,6 +269,12 @@ The app's `body` keys must not be named `sdp`, `threadId` or `pushToTalk`. The r
 - **One turn at a time.** A request that arrives while a turn is running is queued (up to `limits.maxQueued`, default 3) and answered at once with `status: "queued"`, so the voice can say "after this one". When the queue is full, the answer is `status: "busy"`. A run already going on the thread, such as a typed message, is waited for, and looked for again right before `startTurn`. Two limits remain. `liveRuns` is per process, so a run on another instance isn't seen. And a typed message that starts in the instant between that last look and `startTurn` is superseded, as one typed message supersedes another. `stop_work` before a request has started means it never starts.
 - **The user is captured once.** Delegated turns run as the user `start` saw, for the whole call. A sign-out or revoked access mid-call is seen only when `authorizeRequest` refuses a turn.
 - **Outcomes.** When a turn ends, the delegate call's output is `{ status: "done", text }`, `{ status: "needs_input", questions }`, `{ status: "failed", message }`, `{ status: "stopped" }` or `{ status: "refused", message }` (an `AgentTurnError` from `startTurn`). Then the voice is asked to respond, so it speaks the outcome. For a request that was answered `queued`, the outcome arrives as a note instead. If a response is still in flight, the bridge waits for it to finish before asking for another.
+- **A request's own body.** Every delegated turn gets the session's `body` (what `useVoiceSession` sent, or the latest `setBody`). To add fields from what was said, as a typed message's client body can (a `tone` hint, the item the request is about), return `turnBody({ body, text, session })` from `start`. It is called before each spoken request's `startTurn` with a copy of the latest session body, the request's text and the session (`{ sessionId, threadId, callId, body, user }`). What it answers is that turn's body only: the session body doesn't change, and the next request starts from it again. The answer goes through `startTurn` like any body, so `authorizeRequest` still checks it, and `instructions()`, `trailingContext`, `context()` and the tools see it. It is not called for `answer_question`'s answers. If it throws, or answers something that isn't an object, the turn runs on the session body, and the call's first failure is logged.
+
+  ```typescript
+  turnBody: ({ body, text }) => ({ ...body, tone: /\bformal\b/i.test(text) ? "formal" : "casual" }),
+  ```
+
 - **Progress.** While a turn runs, each tool call (and a string, or a `message` / `label` / `title` that a tool yields) becomes a quiet `system` note in the voice conversation, at most one per `limits.progressIntervalMs` (default 4 s). Pass `progress(event)` to summarise the run's events yourself.
 - **Barge-in** stays native: server VAD cancels the spoken response but never the work. Only `stop_work` stops a turn.
 - **Questions.** A turn that ends `awaiting-input` hands its pending calls to the voice. `answer_question` answers a `question` call with the spoken answer. It approves an `approval` call only when `approve: true`, and otherwise denies it with the answer as the reason. It denies a `client` call, since it can't run in a voice call.

@@ -223,6 +223,23 @@ export type VoiceBridgeParams<Body extends object = Record<string, unknown>> = {
   /** A note for the voice when `setBody` changes the body ("The user selected
    *  the hero section."). */
   contextNote?: (body: Body) => string | null | undefined;
+  /**
+   * The body of one spoken request's turn, from what was said: a `tone` hint,
+   * the item the request is about. Called before each delegated request's
+   * `startTurn` with the latest session body (a copy), the request's text and
+   * the session. What it answers is that turn's body only: the session body
+   * is unchanged, and the next request starts from it again. The answer goes
+   * through `startTurn` like any body, so `authorizeRequest` still checks it
+   * and `trailingContext`, `context()` and the tools see it. Not called for
+   * `answer_question`'s answers. When it throws (or answers something that is
+   * not an object), the turn runs on the session body, and the first failure
+   * of the call is logged.
+   */
+  turnBody?: (params: {
+    body: Body;
+    text: string;
+    session: VoiceBridgeSession;
+  }) => Body | Promise<Body>;
   /** After each response, with its usage. Throw `VoiceHangup` to end the call.
    *  Hooks run in order, off the event loop: a slow one does not delay the
    *  call's tool handling. */
@@ -389,6 +406,8 @@ export class VoiceBridge<Body extends object = Record<string, unknown>> {
   private tickTimer?: ReturnType<typeof setInterval>;
   private resolveEnded!: (summary: VoiceSummary) => void;
   private closingWaiter?: (event: RealtimeEvent) => void;
+  /** `turnBody` has thrown once on this call: later failures are not logged. */
+  private turnBodyFailed = false;
 
   /** Starts the bridge on a call that has been created. */
   static start<Body extends object>(params: VoiceBridgeParams<Body>): VoiceBridge<Body> {
@@ -695,7 +714,7 @@ export class VoiceBridge<Body extends object = Record<string, unknown>> {
     try {
       const waited = new Set<string>();
       await this.waitForThread(waited);
-      const body = await this.latestBody();
+      const body = await this.turnBodyFor(job, await this.latestBody());
       // Looked for again: a typed message may have started while the body was
       // read. The window left is the one `find` takes.
       while (!job.stopRequested && (await this.waitForThread(waited))) {
@@ -863,6 +882,29 @@ export class VoiceBridge<Body extends object = Record<string, unknown>> {
     const record = await store.get(this.sessionId).catch(() => null);
     if (record) this.body = record.body as Body;
     return this.body;
+  }
+
+  /** A spoken request's own body (`turnBody`), or the session's. */
+  private async turnBodyFor(job: Job, body: Body): Promise<Body> {
+    const hook = this.params.turnBody;
+    const text = job.turn.text;
+    if (!hook || typeof text !== "string") return body;
+    try {
+      const copy = { ...body };
+      const session = { ...this.sessionInfo(), body: copy as Record<string, unknown> };
+      const own = await hook({ body: copy, text, session });
+      if (own && typeof own === "object" && !Array.isArray(own)) return own;
+      throw new TypeError("turnBody must answer an object.");
+    } catch (error) {
+      if (!this.turnBodyFailed) {
+        this.turnBodyFailed = true;
+        console.error(
+          "[gemi/ai] the voice turnBody threw; the request runs on the session body.",
+          error,
+        );
+      }
+      return body;
+    }
   }
 
   private async follow(turn: AgentTurn): Promise<void> {

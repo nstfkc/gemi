@@ -405,6 +405,93 @@ describe("VoiceBridge: delegation", () => {
   });
 });
 
+describe("VoiceBridge: turnBody", () => {
+  test("a spoken request's turn gets turnBody's body; the session body is unchanged", async () => {
+    const seen: any[] = [];
+    const t = await setup({
+      turnBody: ({ body, text, session }) => {
+        seen.push({ body, text, sessionId: session.sessionId, threadId: session.threadId });
+        (body as any).mutated = true;
+        return { ...body, tone: text.includes("darker") ? "dark" : "plain" };
+      },
+    });
+    await t.delegate("c1", "Make it darker");
+    expect(seen).toEqual([
+      {
+        body: { pageId: "p_1", mutated: true },
+        text: "Make it darker",
+        sessionId: t.bridge.sessionId,
+        threadId: "thread_1",
+      },
+    ]);
+    expect(t.turns[0]!.params.body).toEqual({ pageId: "p_1", mutated: true, tone: "dark" });
+    t.turns[0]!.settle({});
+    await flush();
+
+    await t.delegate("c2", "Add a footer");
+    // Each request starts from the session body, not the last turn's.
+    expect(seen[1].body).toEqual({ pageId: "p_1", mutated: true });
+    expect(t.turns[1]!.params.body).toEqual({ pageId: "p_1", mutated: true, tone: "plain" });
+    t.turns[1]!.settle({});
+    await flush();
+    await t.bridge.end();
+  });
+
+  test("a throwing turnBody falls back to the session body and is logged once", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let calls = 0;
+      const t = await setup({
+        turnBody: () => {
+          calls += 1;
+          if (calls === 1) throw new Error("boom");
+          return "nope" as any;
+        },
+      });
+      await t.delegate("c1", "a");
+      expect(t.turns[0]!.params.body).toEqual({ pageId: "p_1" });
+      t.turns[0]!.settle({});
+      await flush();
+      await t.delegate("c2", "b");
+      expect(t.turns[1]!.params.body).toEqual({ pageId: "p_1" });
+      t.turns[1]!.settle({});
+      await flush();
+      expect(calls).toBe(2);
+      expect(error.mock.calls.filter((c) => /turnBody/.test(String(c[0])))).toHaveLength(1);
+      await t.bridge.end();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  test("answer_question's answer does not call turnBody", async () => {
+    const turnBody = vi.fn(({ body }) => ({ ...body, tone: "x" }));
+    const t = await setup({ turnBody });
+    await t.delegate("c1", "a");
+    expect(turnBody).toHaveBeenCalledTimes(1);
+    t.turns[0]!.settle({
+      finishReason: "awaiting-input" as any,
+      pending: [
+        { toolCallId: "q1", name: "askUser", input: {}, kind: "question", signature: "s" },
+      ] as any,
+    });
+    await flush();
+    await t.send({
+      type: "response.function_call_arguments.done",
+      response_id: "resp",
+      item_id: "item_c2",
+      call_id: "c2",
+      name: "answer_question",
+      arguments: JSON.stringify({ answer: "the first" }),
+    });
+    expect(t.turns[1]!.params.body).toEqual({ pageId: "p_1" });
+    expect(turnBody).toHaveBeenCalledTimes(1);
+    t.turns[1]!.settle({});
+    await flush();
+    await t.bridge.end();
+  });
+});
+
 describe("VoiceBridge: limits, usage and the end", () => {
   test("usage is summed, onUsage sees it, and a VoiceHangup says its line and hangs up", async () => {
     const seen: any[] = [];
