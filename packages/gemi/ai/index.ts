@@ -104,6 +104,9 @@ export {
   AgentRunError,
   // Its subclass for a tool call cut at `maxToolArgumentChars` (#1259).
   ToolArgumentsTooLongError,
+  // `AgentRun.current()` (#1421): the run the calling code is in. Exported as
+  // a value, and still the type of the run handle `Agent.stream` answers.
+  AgentRun,
   // What `maxRunDurationMs` is when an agent does not set it, so an app can
   // derive its own limits from it rather than restate ten minutes.
   DEFAULT_MAX_RUN_DURATION_MS,
@@ -120,10 +123,10 @@ export type {
   ContextOfTools,
   RunAgentArgs,
   AgentResultOptions,
-  AgentRun,
   AgentJoinTurn,
   AgentRunJoin,
   AgentRunTurn,
+  CurrentAgentRun,
   AgentRunFailure,
   AgentRunResult,
   AgentStreamParams,

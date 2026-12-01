@@ -1,6 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { Log } from "../facades/Log";
 import { RequestContext } from "../http/requestContext";
+import { RequestState } from "../http/requestState";
 import type {
   AgentProvider,
   ProviderEvent,
@@ -2472,6 +2474,59 @@ export type AgentRunTurn = {
   answers?: string[];
 };
 
+/**
+ * The agent run the calling code is running in (#1421), as `AgentRun.current()`
+ * answers it.
+ */
+export type CurrentAgentRun = {
+  /** The run's id. A sub-run started with `ctx.runAgent` has its own. */
+  readonly runId: string;
+  /** The thread the run writes to; a sub-run's is its parent's. */
+  readonly threadId?: string;
+  /**
+   * The turn the run answers, once it has taken its turn in (before any tool
+   * runs): `turn.id` is the id of the turn's user message, the one every
+   * message the run writes carries as `AgentMessage.turn`. A sub-run reads its
+   * root run's. `undefined` for a run started without a turn.
+   */
+  readonly turn?: AgentRunTurn;
+  /** What the run was started with: `ToolContext.context`. */
+  readonly context: AgentContext;
+  /**
+   * The app's own values for the run, keyed by `stateKey` like `req.state`.
+   * Shared with the run's sub-runs, and gone with the run.
+   */
+  readonly state: RequestState;
+};
+
+const currentRuns = new AsyncLocalStorage<CurrentAgentRun>();
+
+/**
+ * The run in progress, read from anywhere inside it (#1421).
+ *
+ * ```ts
+ * import { AgentRun } from "gemi/ai";
+ *
+ * async function saveChange(change: Change) {
+ *   const run = AgentRun.current();
+ *   await Change.create({ ...change, turnId: run?.turn?.id ?? null });
+ * }
+ * ```
+ *
+ * A tool's `execute`, the helpers it calls however deep, and whatever they
+ * start with `await`, a timer or a promise all see the run they were called
+ * from; the run started by a route, by `startTurn` and by a voice call's
+ * delegated turn alike. It is held by the run, not by the request, so it is
+ * still there once the request that started the run has ended. Two runs going
+ * at once each see their own. Code outside any run (a job, a seed, a plain
+ * request) gets `null`, so a helper shared with them can tell.
+ */
+export const AgentRun = {
+  current(): CurrentAgentRun | null {
+    return currentRuns.getStore() ?? null;
+  },
+};
+
 /** What `AgentRun.join` takes: a client turn's text and files, or a server turn's event. */
 export type AgentJoinTurn = {
   text?: string;
@@ -3977,7 +4032,25 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     // Its log hears about unpriced models for every call inside (#1146).
     const meter = openMeter({ warn: this.costWarn });
     this.meter = meter.meter;
-    this.settled = meter.run(() => this.execute());
+    // `AgentRun.current()` for everything the loop runs (#1421). Entered here,
+    // around the loop, not around the request, so a run outliving its request
+    // keeps it. A sub-run is constructed inside its parent's tool, so the
+    // parent's is the one open here: the sub-run reads the root's turn,
+    // thread and state through it.
+    const parent = params.nesting ? currentRuns.getStore() : undefined;
+    const ownTurn = () => this.turn;
+    const current: CurrentAgentRun = {
+      runId: this.runId,
+      threadId: params.threadId ?? parent?.threadId,
+      // The root's: a sub-run's own turn is its prompt, a message of its
+      // transcript that the thread never stores.
+      get turn() {
+        return parent ? parent.turn : ownTurn();
+      },
+      context: this.context,
+      state: parent?.state ?? new RequestState(),
+    };
+    this.settled = currentRuns.run(current, () => meter.run(() => this.execute()));
     this.settled.then(meter.close, meter.close);
     // And a request that started it stays open until it settles. A tool may
     // still read ambient request state — `Auth.user()`, a policied query — and

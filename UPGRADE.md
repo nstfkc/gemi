@@ -1,3 +1,29 @@
+# 0.251.0
+
+## The run in progress: `AgentRun.current()` (#1421)
+
+New in `gemi/ai`: `AgentRun.current()` answers the agent run the calling code
+is in, from any code inside it (a tool, a helper it calls however deep, after
+awaits and timers), and `null` outside a run:
+
+```ts
+import { AgentRun } from "gemi/ai";
+
+const run = AgentRun.current();
+// { runId, threadId?, turn?: { id, ... }, context, state } | null
+```
+
+`turn.id` is the id of the turn's user message, so a helper can stamp what it
+saves with the turn that made it without the id being passed down. `state`
+keeps the app's own values for the run, keyed by `stateKey` like `req.state`.
+It's held by the run, not the request, so it holds after the request ends, and
+it covers `startTurn` and voice turns. A sub-run has its own `runId` and reads
+its root run's thread, turn and state.
+
+`AgentRun` is now also a value. Nothing to change: as a type it's still the run
+handle `agent.stream()` answers. See
+[the run in progress](docs/ai-agent-context.md#the-run-in-progress).
+
 # 0.250.0
 
 ## Runs across instances: `runRelay` (#1416)

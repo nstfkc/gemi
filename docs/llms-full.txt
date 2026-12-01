@@ -9666,6 +9666,41 @@ export const illustrateTool = page.tool({
 
 Only the context changes. The sub-run still inherits the attachments, the request body, the run's subject, its memory scopes and its signal, because it still acts for the same caller. If the sub-agent asks the user something, the tool runs again from the top on the next turn and passes `context` again, so nothing about it is stored.
 
+## The run in progress
+
+`AgentRun.current()` answers the agent run the calling code is in, from anywhere inside it: a tool's `execute`, the helpers it calls however deep, and whatever they start with `await`, a timer or a promise. Outside a run (a job, a seed, a plain request) it answers `null`, so a helper shared with them can tell. Use it when a value is needed far below the tool and threading it through every call is the alternative, such as stamping each saved row with the turn that made it so one request can be undone as a whole:
+
+```ts
+// app/services/changes.ts
+import { AgentRun } from "gemi/ai";
+import { stateKey } from "gemi/http";
+
+type Change = { table: string; id: string };
+
+// The app's own value for the run, kept beside it like `req.state`.
+const changed = stateKey<Change[]>("changed");
+
+export async function saveChange(change: Change) {
+  const run = AgentRun.current();
+  // ... write the row, with `turnId: run?.turn?.id ?? null` ...
+  if (run) (run.state.get(changed) ?? run.state.set(changed, [])).push(change);
+}
+```
+
+What it answers:
+
+| Field | |
+|---|---|
+| `runId` | The run's id. A sub-run started with `ctx.runAgent` has its own. |
+| `threadId` | The thread the run writes to; a sub-run's is its parent's. |
+| `turn` | The turn the run answers, set before any tool runs: `turn.id` is the id of the turn's user message, the `AgentMessage.turn` every message of the run carries. A turn that only answers tool calls carries on the turn that asked them. A sub-run reads its root run's. `undefined` for a run started without a turn. |
+| `context` | What the run was started with, as `ctx.context`. |
+| `state` | The app's own values for the run, keyed by `stateKey` like `req.state`. Shared with the run's sub-runs, and gone with the run. |
+
+- It's held by the run, not by the request, so it holds once the request that started the run has ended, and two runs going at once each see their own.
+- Runs from `useChat`, `startTurn`, a voice call's delegated turns and `agent.stream` all have it. A voice call's own MCP tools run outside any agent run, so they see `null`.
+- Don't rely on it in the controller's hooks: most of them (`onMessage`, `onStreamComplete`) run after the run, outside it. They get the turn as `ctx.turn`. A queued job a tool starts runs later, outside the run too: pass it what it needs.
+
 ## Shared hooks and MCP
 
 - **Shared hooks.** A [shared hooks object](./ai-controller-hooks.md) that doesn't build a context fits any controller. To share a `context` hook between controllers of agents with the same context, name the context in `defineAgentHooks<Body, Ctx>`.
