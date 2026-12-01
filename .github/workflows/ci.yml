@@ -646,7 +646,7 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/scripts/vitest.sh" ai/AgentController.relay.test.ts -t "postgres|mysql|NOTIFY"
         working-directory: packages/gemi
         env:
-          VITEST_MIN_PASSED: "13"
+          VITEST_MIN_PASSED: "27"
 
       # The run store's compare-and-set, listing, clock-based sweep and prune,
       # and a run written inside a transaction that rolls back (#908).

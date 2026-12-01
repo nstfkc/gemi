@@ -13,6 +13,9 @@ import { AgentController, MemoryAgentStore, MemoryLiveRuns } from "./AgentContro
 import type { ProviderEvent } from "./AgentProvider";
 import { decodeSSE } from "./client/sse";
 import { fakeProvider } from "./providers/fakeProvider";
+import { markShuttingDown, resetShuttingDown } from "../server/shutdown";
+import { DatabaseLockStore } from "../services/lock/DatabaseLockStore";
+import type { LockStore } from "../services/lock/LockStore";
 import { createRunRelayTableStatements, DatabaseRunRelay } from "./store/RunRelay";
 import type { AgentMessage } from "./types";
 
@@ -88,6 +91,7 @@ const backends: Backend[] = [
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
+  resetShuttingDown();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
@@ -99,7 +103,7 @@ afterEach(async () => {
 async function instances(
   backend: Backend,
   scripts: ProviderEvent[][],
-  options: { pollMs?: number } = {},
+  options: { pollMs?: number; bLocks?: (locks: LockStore) => LockStore } = {},
 ) {
   const db = await backend.prepare();
   const tables = { table: `runs_${suffix()}`, framesTable: `frames_${suffix()}` };
@@ -108,11 +112,15 @@ async function instances(
     await setupClient.unsafe(statement);
   }
   const relays: DatabaseRunRelay[] = [];
-  const relay = () => {
-    const made = new DatabaseRunRelay(
-      { sql: db.client(), dialect: db.dialect, url: db.url },
-      { ...tables, pollMs: options.pollMs ?? 20, flushMs: 5, heartbeatMs: 50 },
-    );
+  const relay = (wrap?: (locks: LockStore) => LockStore) => {
+    const connection = { sql: db.client(), dialect: db.dialect, url: db.url };
+    const made = new DatabaseRunRelay(connection, {
+      ...tables,
+      pollMs: options.pollMs ?? 20,
+      flushMs: 5,
+      heartbeatMs: 50,
+      ...(wrap ? { locks: wrap(new DatabaseLockStore(connection)) } : {}),
+    });
     relays.push(made);
     return made;
   };
@@ -152,9 +160,9 @@ async function instances(
   };
   const agent = Agent.create({ name: "relay-chat", provider }) as any;
 
-  const instance = () => {
+  const instance = (wrap?: (locks: LockStore) => LockStore) => {
     const liveRuns = new MemoryLiveRuns();
-    const runRelay = relay();
+    const runRelay = relay(wrap);
     return class Chat extends AgentController<any> {
       agent = agent;
       store = store;
@@ -164,7 +172,7 @@ async function instances(
   };
   return {
     A: instance(),
-    B: instance(),
+    B: instance(options.bLocks),
     store,
     relays,
     open: (index: number) => gate(index).open(),
@@ -282,22 +290,160 @@ describe.each(backends)("AgentController with a run relay ($name)", (backend) =>
     expect((await turn.result()).finishReason).toBe("aborted");
   });
 
+  test("a parallel turn starts beside a run on the other instance, without spinning", async () => {
+    const { A, B, store, open, relays } = await instances(backend, [say("first"), say("second")]);
+    const { threadId } = await store.createThread({});
+    const first = await A.startTurn({ threadId, text: "one" });
+    const b = relays[2]!;
+    let locks = 0;
+    const lockThread = b.lockThread.bind(b);
+    b.lockThread = (id: string) => {
+      locks++;
+      return lockThread(id);
+    };
+    const second = await B.startTurn({ threadId, text: "two", ifBusy: "parallel" });
+    // Started while A's run is still going, after a few passes at most.
+    expect(locks).toBeLessThan(5);
+    open(1);
+    expect((await second.result()).finishReason).toBe("stop");
+    open(0);
+    expect((await first.result()).finishReason).toBe("stop");
+  });
+
+  test("a join waits for a run on the other instance, then answers on its own", async () => {
+    const { A, B, store, open } = await instances(backend, [say("first"), say("joined")]);
+    const { threadId } = await store.createThread({});
+    const first = await A.startTurn({ threadId, text: "one" });
+    let started = false;
+    const joined = B.startTurn({ threadId, text: "two", ifBusy: "join" }).then((turn) => {
+      started = true;
+      return turn;
+    });
+    await Bun.sleep(150);
+    expect(started).toBe(false);
+    open(0);
+    expect((await first.result()).finishReason).toBe("stop");
+    const turn = await joined;
+    open(1);
+    await (turn as { result(): Promise<unknown> }).result();
+    expect((await store.loadThread(threadId))!.map(textOf)).toEqual(["one", "first", "two", "joined"]);
+  });
+
+  test("stop by thread reaches the other instance's run over a run that ended here", async () => {
+    const { A, B, store, open } = await instances(backend, [say("first"), say("second")]);
+    const { threadId } = await store.createThread({});
+    const first = await A.startTurn({ threadId, text: "one" });
+    open(0);
+    await first.result();
+    // A still keeps its ended run for `ttlMs`; B's is the one going.
+    const second = await B.startTurn({ threadId, text: "two" });
+    expect(await new A().stop(jsonRequest("/stop", { threadId }))).toEqual({ stopped: true });
+    expect((await second.result()).finishReason).toBe("aborted");
+  });
+
+  test("a relayed attach ends when this instance starts shutting down", async () => {
+    const { A, B, store, open } = await instances(backend, [say("never read")]);
+    const { threadId } = await store.createThread({});
+    const turn = await A.startTurn({ threadId, text: "one" });
+    const attach = await new B().attach(jsonRequest("/attach", { threadId }));
+    expect(attach.status).toBe(200);
+    const types: string[] = [];
+    const reading = (async () => {
+      for await (const frame of decodeSSE(attach.body)) types.push(frame.event.type);
+    })();
+    await Bun.sleep(100);
+    markShuttingDown();
+    await reading;
+    // Ended cleanly, before the run did: the client attaches again elsewhere.
+    expect(types).not.toContain("run-end");
+    expect(types).not.toContain("error");
+    resetShuttingDown();
+    open(0);
+    await turn.result();
+  });
+
+  test("a frame write that fails for good ends the other instance's stream with an error", async () => {
+    const { A, B, store, open, relays } = await instances(backend, [say("abcdef")]);
+    const a = relays[1]! as unknown as { writeFrames(...args: unknown[]): Promise<void> };
+    const write = a.writeFrames.bind(a);
+    let writes = 0;
+    a.writeFrames = async (...args) => {
+      // The first chunk lands; every later one is lost.
+      if (writes++ > 0) throw new Error("the database is gone");
+      return write(...args);
+    };
+    const { threadId } = await store.createThread({});
+    const turn = await A.startTurn({ threadId, text: "one" });
+    await Bun.sleep(50);
+    open(0);
+    await turn.result();
+    const types: string[] = [];
+    for await (const frame of decodeSSE(
+      (await new B().attach(jsonRequest("/attach", { threadId }))).body,
+    )) {
+      types.push(frame.event.type);
+    }
+    expect(types[0]).toBe("run-start");
+    expect(types).not.toContain("run-end");
+    expect(types.at(-1)).toBe("error");
+  });
+
+  test("a lease lost while looking makes the turn take the lock and look again", async () => {
+    let checks = 0;
+    const { B, store, open, relays } = await instances(backend, [say("once")], {
+      bLocks: (locks) =>
+        Object.assign(Object.create(locks), {
+          // The first check finds the lease gone, as after failed renewals.
+          held: (...args: Parameters<LockStore["held"]>) => (checks++ === 0 ? Promise.resolve(false) : locks.held(...args)),
+        }) as LockStore,
+    });
+    const b = relays[2]!;
+    let locks = 0;
+    const lockThread = b.lockThread.bind(b);
+    b.lockThread = (id: string) => {
+      locks++;
+      return lockThread(id);
+    };
+    const { threadId } = await store.createThread({});
+    const turn = await B.startTurn({ threadId, text: "one" });
+    open(0);
+    expect((await turn.result()).finishReason).toBe("stop");
+    expect(locks).toBe(2);
+    expect((await store.loadThread(threadId))!.map(textOf)).toEqual(["one", "once"]);
+  });
+
+  test("a lease lost while the turn set up stops its run", async () => {
+    let checks = 0;
+    const { B, store } = await instances(backend, [say("never")], {
+      bLocks: (locks) =>
+        Object.assign(Object.create(locks), {
+          // Held when the turn looked, gone by the time its run starts.
+          held: (...args: Parameters<LockStore["held"]>) => (checks++ === 1 ? Promise.resolve(false) : locks.held(...args)),
+        }) as LockStore,
+    });
+    const { threadId } = await store.createThread({});
+    const turn = await B.startTurn({ threadId, text: "one" });
+    expect((await turn.result()).finishReason).toBe("aborted");
+  });
+
   test("the thread lock is held by one instance at a time", async () => {
     const { relays } = await instances(backend, []);
     const [one, two] = [relays[1]!, relays[2]!];
     const order: string[] = [];
-    const release = await one.lockThread("t1");
-    const waiting = two.lockThread("t1").then((release) => {
+    const lease = await one.lockThread("t1");
+    const waiting = two.lockThread("t1").then((lease) => {
       order.push("two");
-      return release;
+      return lease;
     });
     await Bun.sleep(100);
+    expect(await lease.held()).toBe(true);
     order.push("one released");
-    await release();
-    await (await waiting)();
+    await lease.release();
+    expect(await lease.held()).toBe(false);
+    await (await waiting).release();
     expect(order).toEqual(["one released", "two"]);
     // Another thread's lock is not held up.
-    await (await one.lockThread("t2"))();
+    await (await one.lockThread("t2")).release();
   });
 });
 
@@ -334,4 +480,31 @@ test.skipIf(!POSTGRES_URL)("on Postgres a NOTIFY wakes the other instance at onc
   open(0);
   await turn.result();
   expect(Date.now() - started).toBeLessThan(5_000);
+});
+
+test("a lease whose renewal fails is no longer held", async () => {
+  const db = await backends[0]!.prepare();
+  cleanups.push(() => db.dispose());
+  const connection = { sql: db.client(), dialect: db.dialect };
+  const real = new DatabaseLockStore(connection);
+  await real.createTable();
+  const failing = Object.assign(Object.create(real), {
+    extend: () => Promise.reject(new Error("the database is gone")),
+  }) as LockStore;
+  const relay = new DatabaseRunRelay(connection, { locks: failing, lockTtlMs: 60 });
+  const lease = await relay.lockThread("t1");
+  expect(await lease.held()).toBe(true);
+  await Bun.sleep(40);
+  expect(await lease.held()).toBe(false);
+  await lease.release();
+});
+
+test("waiting for a run's end fails once the relay stays unreachable", async () => {
+  const db = await backends[0]!.prepare();
+  cleanups.push(() => db.dispose());
+  const sql = db.client();
+  const relay = new DatabaseRunRelay({ sql, dialect: db.dialect }, { staleMs: 60, pollMs: 10 });
+  await relay.createTable();
+  await sql.close();
+  await expect(relay.ended("run_x")).rejects.toThrow();
 });

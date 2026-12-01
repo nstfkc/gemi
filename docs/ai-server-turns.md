@@ -299,11 +299,14 @@ With it:
 - **`watch`** on any instance announces runs started on any other, and **`attach`** streams them: the instance that holds the run writes its frames to the database as it goes, in small chunks, and the other reads them, from a cursor (`Last-Event-ID`, `from`) or from the start, until the run ends. An ended run can still be attached to for `ttlMs`.
 - **`stop`** reaches a run held elsewhere, by `runId`, `clientRunId` or `threadId`, with the same owner rule.
 - **The thread's lock** is taken across instances, and the busy policy sees every instance's runs. `"supersede"` stops them and waits until their messages are stored, `"queue"` waits for them, `"skip"` skips. `"join"` can't put a message into a run in another process, so it waits for that run, like `"queue"`. `"parallel"` starts beside it. The voice bridge waits for a run on any instance before a spoken turn.
-- **A crashed instance** doesn't leave its threads busy: the holder touches its runs every `heartbeatMs`, and a run not touched for `staleMs` counts as ended.
+- **A crashed instance** doesn't leave its threads busy: the holder touches its runs every `heartbeatMs`, and a run not touched for `staleMs` counts as ended. Every time is read on the database's clock, so instances whose clocks disagree still agree on that.
+- **A lost lease** (renewals that failed through a database blip, or found another holder) is noticed before the turn starts its run: the turn takes the lock again and looks again. Lost while the turn was setting up, its run is stopped.
+- **A frame write that fails** is tried three times. If it still fails, the copy stops there, and a reader on another instance gets an `error` event when it reaches the hole, so it reloads the thread instead of showing a message with a piece missing.
+- **Shutdown**: an `attach` stream reading another instance's run ends when this process starts shutting down, like `watch`, and the client attaches again elsewhere.
 
 The run itself still lives in the process that started it, as do `maxConcurrentRuns` and `maxThreadRuns`, which count this process's runs.
 
-`DatabaseRunRelay` is written for SQLite, Postgres and MySQL 8 or MariaDB 10.6+, in raw SQL like the other database stores. On Postgres every write is followed by a `NOTIFY`, and one `LISTEN` connection per process wakes the other instances at once (Bun 1.4 or later, or the `postgres` package on Bun 1.3, as for the [change feed](./change-feed.md)). Elsewhere, and when it can't `LISTEN`, the other instances poll every `pollMs`. The lock is a lease in the [`gemi_locks` table](./jobs-and-queues.md#locks--the-lock-facade); pass `locks` for another `LockStore`.
+`DatabaseRunRelay` is written for SQLite, Postgres and MySQL 8 or MariaDB 10.6+, in raw SQL like the other database stores. On Postgres every write is followed by a `NOTIFY` naming its run or thread, and one `LISTEN` connection per process wakes that run's or thread's readers on the other instances at once (Bun 1.4 or later, or the `postgres` package on Bun 1.3, as for the [change feed](./change-feed.md)). Elsewhere, and when it can't `LISTEN`, the other instances poll every `pollMs`. The lock is a lease in the [`gemi_locks` table](./jobs-and-queues.md#locks--the-lock-facade); pass `locks` for another `LockStore`. The sweep also deletes the thread locks no one holds.
 
 The tables are yours to create. With Prisma, add these models (and `GemiLock` from the locks section, if you don't have it) and run `prisma migrate dev`:
 
@@ -348,9 +351,9 @@ On MySQL, add `@db.Text` to `stopReason` and `@db.LongText` to `frames`. Without
 | `heartbeatMs` | 5000 | How often the holder touches its runs. |
 | `staleMs` | 30000 | A run not touched for this long counts as ended. |
 | `ttlMs` | 60000 | How long an ended run can still be attached to. |
-| `retainMs` | 10 minutes | Ended runs and their frames are deleted this long after they ended. |
+| `retainMs` | 10 minutes | Ended runs and their frames are deleted this long after they ended, with the free thread locks. |
 | `sweepEveryMs` | 10 minutes | A new run sweeps old ones at most this often per process. `0` turns that off; call `runRelay.sweep()` from a `CronJob` instead. |
 | `lockTtlMs` | 30000 | The lock's lease, renewed while it is held. |
 | `notifyChannel` | `gemi_agent_runs` | Postgres: the `NOTIFY` channel. |
 
-A relay that can't be reached when a turn takes the thread's lock fails the turn. One that fails after the run has started is reported to `onInternalError`, and the run goes on, seen by its own instance only. Implement `RunRelay` to keep runs elsewhere.
+A relay that can't be reached when a turn takes the thread's lock fails the turn, and so does one that stays unreachable for `staleMs` while a turn waits for a superseded run to end. One that fails after the run has started is reported to `onInternalError`, and the run goes on, seen by its own instance only. Implement `RunRelay` to keep runs elsewhere.

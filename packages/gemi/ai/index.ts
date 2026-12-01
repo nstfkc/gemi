@@ -502,6 +502,7 @@ export type {
   RelayedRun,
   RelayPublishParams,
   RunRelay,
+  ThreadLease,
 } from "./store/RunRelay";
 export type { VoiceConfig, VoiceSessionOptions, VoiceStartContext } from "./voiceConfig";
 export type { VoiceEndReason, VoiceStartResponse } from "./voice/wire";

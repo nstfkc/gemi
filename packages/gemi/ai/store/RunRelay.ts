@@ -10,7 +10,7 @@ import { DatabaseLockStore } from "../../services/lock/DatabaseLockStore";
 import type { LockStore } from "../../services/lock/LockStore";
 import type { AgentRun } from "../Agent";
 import type { AgentStreamFrame } from "../types";
-import { LiveRunNotFoundError } from "./LiveRuns";
+import { FrameCursorEvictedError, LiveRunNotFoundError } from "./LiveRuns";
 
 /**
  * A run as the relay knows it: what another instance needs to announce it,
@@ -58,9 +58,11 @@ export type RelayPublishParams = {
 export interface RunRelay {
   /**
    * Takes the thread's lock, held by one instance at a time, waiting for it
-   * as long as it takes. Resolves to its release.
+   * as long as it takes. Its lease is renewed while it is held; `held()`
+   * answers whether it still is, which a renewal that failed or found
+   * another holder makes `false`.
    */
-  lockThread(threadId: string): Promise<() => Promise<void>>;
+  lockThread(threadId: string): Promise<ThreadLease>;
 
   /**
    * Makes a run started here visible to every instance: resolves once it is
@@ -84,15 +86,25 @@ export interface RunRelay {
 
   /**
    * The run's frames from `from` (all of them when omitted), then live ones
-   * until it ends. Rejects with `LiveRunNotFoundError` for a run it does not
-   * know, before any frame.
+   * until it ends, or until `signal` aborts. Rejects with
+   * `LiveRunNotFoundError` for a run it does not know, before any frame. A
+   * frame missing from the copy (a write that failed for good) ends the
+   * stream with `FrameCursorEvictedError`, so the reader reloads the thread
+   * rather than show a hole.
    */
-  replay(runId: string, from?: number): Promise<AsyncIterable<AgentStreamFrame>>;
+  replay(
+    runId: string,
+    from?: number,
+    options?: { signal?: AbortSignal },
+  ): Promise<AsyncIterable<AgentStreamFrame>>;
 
   /** Asks the instance holding the run to stop it. */
   stop(runId: string, params: { reason?: string; byCaller: boolean }): Promise<void>;
 
-  /** Settles once the run has ended and its messages are stored, or its instance is gone. */
+  /**
+   * Settles once the run has ended and its messages are stored, or its
+   * instance is gone. Rejects when the relay stays unreachable for `staleMs`.
+   */
   ended(runId: string): Promise<void>;
 
   /**
@@ -101,6 +113,13 @@ export interface RunRelay {
    */
   watch(threadId: string, onRun: (run: RelayedRun) => void): () => void;
 }
+
+/** The thread's lock, as `RunRelay.lockThread` answers it. */
+export type ThreadLease = {
+  /** Whether the lease is still this holder's. */
+  held(): Promise<boolean>;
+  release(): Promise<void>;
+};
 
 export type DatabaseRunRelayOptions = {
   /** The runs table. Default `gemi_agent_runs`. */
@@ -118,7 +137,7 @@ export type DatabaseRunRelayOptions = {
    * the safety net. Default `250`.
    */
   pollMs?: number;
-  /** How long the holder gathers frames before writing them, in milliseconds. Default `50`. */
+  /** How long the holder gathers frames before writing them, in milliseconds. Default `50`. A write that fails is tried twice more. */
   flushMs?: number;
   /** How often the holder says its runs are still going. Default `5000`. */
   heartbeatMs?: number;
@@ -162,7 +181,8 @@ const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
  *   when this Bun cannot `LISTEN`) readers poll every `pollMs`.
  * - **Liveness.** The holder touches its runs every `heartbeatMs`; a going
  *   run not touched for `staleMs` counts as ended, so a crashed instance does
- *   not leave its threads busy.
+ *   not leave its threads busy. Every time is the database's clock, so
+ *   instances whose clocks disagree still agree on that.
  * - **The lock** is a `LockStore` lease (`gemi_locks` by default), renewed
  *   while held.
  */
@@ -186,10 +206,17 @@ export class DatabaseRunRelay implements RunRelay {
   private readonly instance = crypto.randomUUID();
   private lastSweep = 0;
 
-  /** Woken by a `NOTIFY` (or a write here): every reader looks again. */
-  private wakers = new Set<() => void>();
+  /**
+   * Who waits for news, by what the news is about: `run:<id>` (its frames,
+   * its end, a stop), `thread:<id>` (a run started or ended on it) and
+   * `lock:<id>` (the thread's lock let go). A write wakes only its own key's
+   * waiters, here and, on Postgres, through the `NOTIFY` payload, everywhere.
+   */
+  private wakers = new Map<string, Set<() => void>>();
   private listening: Promise<void> | null = null;
   private listenClose: (() => Promise<void>) | null = null;
+  /** Whether the `LISTEN` took hold: then a `NOTIFY` comes back here too, and wakes this process. */
+  private listens = false;
 
   /** Runs this process holds and has published. */
   private own = new Map<string, RelayPublishParams>();
@@ -241,31 +268,47 @@ export class DatabaseRunRelay implements RunRelay {
 
   // --- the lock ------------------------------------------------------------
 
-  async lockThread(threadId: string): Promise<() => Promise<void>> {
-    const name = `gemi:agent-thread:${threadId}`;
+  async lockThread(threadId: string): Promise<ThreadLease> {
+    const name = `${LOCK_PREFIX}${threadId}`;
     const owner = `${this.instance}:${crypto.randomUUID()}`;
     let token: number | null = null;
     let delay = 5;
     for (;;) {
       token = await this.locks.acquire(name, owner, this.lockTtlMs);
       if (token !== null) break;
-      // Woken by the holder's release on Postgres; otherwise a short backoff.
-      await this.wait(Math.min(delay, this.pollMs));
+      // Woken by the holder's release; otherwise a short backoff.
+      await this.wait(`lock:${threadId}`, Math.min(delay, this.pollMs));
       delay *= 2;
     }
     const held = token;
-    const renew = setInterval(
-      () => void this.locks.extend(name, owner, held, this.lockTtlMs).catch(() => undefined),
-      Math.max(1, Math.floor(this.lockTtlMs / 3)),
-    );
+    // A renewal that finds another holder, or fails, loses the lease: from
+    // then on `held()` says so, without another round trip.
+    let lost = false;
+    const renew = setInterval(() => {
+      this.locks.extend(name, owner, held, this.lockTtlMs).then(
+        (kept) => {
+          if (!kept) lost = true;
+        },
+        () => {
+          lost = true;
+        },
+      );
+    }, Math.max(1, Math.floor(this.lockTtlMs / 3)));
     (renew as { unref?: () => void }).unref?.();
     let released = false;
-    return async () => {
-      if (released) return;
-      released = true;
-      clearInterval(renew);
-      await this.locks.release(name, owner, held);
-      await this.notify();
+    return {
+      held: async () => {
+        if (lost || released) return false;
+        if (!(await this.locks.held(name, owner, held))) lost = true;
+        return !lost;
+      },
+      release: async () => {
+        if (released) return;
+        released = true;
+        clearInterval(renew);
+        await this.locks.release(name, owner, held);
+        await this.notify(`lock:${threadId}`);
+      },
     };
   }
 
@@ -273,16 +316,16 @@ export class DatabaseRunRelay implements RunRelay {
 
   async publish(run: AgentRun, params: RelayPublishParams): Promise<{ mirrored: Promise<void> }> {
     void this.sweepNow();
-    const now = Date.now();
     const q = this.sql;
+    const now = this.now(q);
     await q`
       INSERT INTO ${this.name(q, this.table)}
         (run_id, thread_id, owner, client_run_id, instance_id, started_at, heartbeat_at)
       VALUES
         (${run.runId}, ${params.threadId}, ${params.owner}, ${params.clientRunId ?? null},
-         ${this.instance}, ${this.int(q, now)}, ${this.int(q, now)})
+         ${this.instance}, ${now}, ${now})
     `;
-    await this.notify();
+    await this.notify(`thread:${params.threadId}`);
     this.own.set(run.runId, params);
     this.ownLoop ??= this.followOwn();
     const mirrored = this.mirror(run, params).finally(() => {
@@ -304,18 +347,31 @@ export class DatabaseRunRelay implements RunRelay {
     let chunk: AgentStreamFrame[] = [];
     let timer: ReturnType<typeof setTimeout> | null = null;
     let writing: Promise<void> = Promise.resolve();
+    // Set when a chunk could not be written even after retries. Later chunks
+    // are not written either: the copy has a hole from there, and a reader
+    // that reaches it is told so (see `frames`) instead of reading past it.
+    let broken = false;
     const flush = () => {
       if (timer) clearTimeout(timer);
       timer = null;
-      if (chunk.length === 0) return writing;
+      if (chunk.length === 0 || broken) return writing;
       const frames = chunk;
       chunk = [];
       // One write at a time, so chunks land in order.
-      writing = writing.then(() => this.writeFrames(run.runId, frames)).catch(report);
+      writing = writing.then(async () => {
+        if (broken) return;
+        try {
+          await this.writeFrames(run.runId, frames);
+        } catch (error) {
+          broken = true;
+          report(error);
+        }
+      });
       return writing;
     };
     try {
       for await (const frame of run.frames()) {
+        if (broken) continue;
         chunk.push(frame);
         timer ??= setTimeout(flush, this.flushMs);
       }
@@ -325,26 +381,31 @@ export class DatabaseRunRelay implements RunRelay {
     await flush();
     await params.stored.then(noop, noop);
     try {
-      const q = this.sql;
-      await q`
-        UPDATE ${this.name(q, this.table)} SET ended_at = ${this.int(q, Date.now())}
-        WHERE run_id = ${run.runId}
-      `;
-      await this.notify();
+      await retried(async () => {
+        const q = this.sql;
+        await q`UPDATE ${this.name(q, this.table)} SET ended_at = ${this.now(q)} WHERE run_id = ${run.runId}`;
+      });
+      await this.notify(`run:${run.runId}`, `thread:${params.threadId}`);
     } catch (error) {
       // It counts as ended once its heartbeat stops, `staleMs` from now.
       report(error);
     }
   }
 
+  /** One chunk, tried three times: a lost chunk is a hole in every reader's copy. */
   private async writeFrames(runId: string, frames: AgentStreamFrame[]): Promise<void> {
-    const q = this.sql;
-    await q`
-      INSERT INTO ${this.name(q, this.framesTable)} (run_id, seq, last_seq, frames)
-      VALUES (${runId}, ${this.int(q, frames[0]!.seq)}, ${this.int(q, frames.at(-1)!.seq)},
-              ${JSON.stringify(frames)})
-    `;
-    await this.notify();
+    await retried(async () => {
+      const q = this.sql;
+      // Idempotent, so a retry after a write that did land (its answer lost)
+      // does not fail on the key.
+      await q`DELETE FROM ${this.name(q, this.framesTable)} WHERE run_id = ${runId} AND seq = ${this.int(q, frames[0]!.seq)}`;
+      await q`
+        INSERT INTO ${this.name(q, this.framesTable)} (run_id, seq, last_seq, frames)
+        VALUES (${runId}, ${this.int(q, frames[0]!.seq)}, ${this.int(q, frames.at(-1)!.seq)},
+                ${JSON.stringify(frames)})
+      `;
+    });
+    await this.notify(`run:${runId}`);
   }
 
   /** While runs are held here: their heartbeat, and stops asked by other instances. */
@@ -377,14 +438,14 @@ export class DatabaseRunRelay implements RunRelay {
           if (Date.now() - beat >= this.heartbeatMs) {
             beat = Date.now();
             await q`
-              UPDATE ${this.name(q, this.table)} SET heartbeat_at = ${this.int(q, beat)}
+              UPDATE ${this.name(q, this.table)} SET heartbeat_at = ${this.now(q)}
               WHERE run_id IN ${q(ids)} AND ended_at IS NULL
             `;
           }
         } catch {
           // Looked at again next time.
         }
-        await this.wait(this.pollMs);
+        await this.wait(OWN, this.pollMs);
       }
     } finally {
       this.ownLoop = null;
@@ -398,50 +459,63 @@ export class DatabaseRunRelay implements RunRelay {
   async running(threadId: string): Promise<RelayedRun[]> {
     const q = this.sql;
     const rows: Row[] = await q`
-      SELECT * FROM ${this.name(q, this.table)}
+      SELECT ${this.columns(q)} FROM ${this.name(q, this.table)}
       WHERE thread_id = ${threadId} AND ended_at IS NULL
-        AND heartbeat_at > ${this.int(q, Date.now() - this.staleMs)}
+        AND heartbeat_at > ${this.now(q)} - ${this.int(q, this.staleMs)}
       ORDER BY started_at, run_id
     `;
-    return rows.map((row) => this.runOf(row));
+    return rows.map(runOf);
   }
 
   async find(threadId: string): Promise<RelayedRun | null> {
     const q = this.sql;
     const rows: Row[] = await q`
-      SELECT * FROM ${this.name(q, this.table)}
+      SELECT ${this.columns(q)} FROM ${this.name(q, this.table)}
       WHERE thread_id = ${threadId}
       ORDER BY started_at DESC, run_id DESC
       LIMIT 1
     `;
-    const run = rows[0] ? this.runOf(rows[0]) : null;
-    return run && this.attachable(rows[0]!) ? run : null;
+    return rows[0] && Number(rows[0].gemi_attachable) === 1 ? runOf(rows[0]) : null;
   }
 
-  async get(runId: string): Promise<RelayedRun | null> {
+  async get(runId: string): Promise<(RelayedRun & { stale: boolean }) | null> {
     const q = this.sql;
-    const rows: Row[] = await q`SELECT * FROM ${this.name(q, this.table)} WHERE run_id = ${runId}`;
-    return rows[0] && this.attachable(rows[0]) ? this.runOf(rows[0]) : null;
+    const rows: Row[] = await q`
+      SELECT ${this.columns(q)} FROM ${this.name(q, this.table)} WHERE run_id = ${runId}
+    `;
+    return rows[0] && Number(rows[0].gemi_attachable) === 1 ? runOf(rows[0]) : null;
   }
 
   async findByClientRunId(clientRunId: string): Promise<RelayedRun | null> {
     const q = this.sql;
     const rows: Row[] = await q`
-      SELECT * FROM ${this.name(q, this.table)} WHERE client_run_id = ${clientRunId}
+      SELECT ${this.columns(q)} FROM ${this.name(q, this.table)} WHERE client_run_id = ${clientRunId}
       ORDER BY started_at DESC LIMIT 1
     `;
-    const run = rows[0] ? this.runOf(rows[0]) : null;
+    const run = rows[0] ? runOf(rows[0]) : null;
     return run && !run.ended ? run : null;
   }
 
-  async replay(runId: string, from?: number): Promise<AsyncIterable<AgentStreamFrame>> {
+  async replay(
+    runId: string,
+    from?: number,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<AsyncIterable<AgentStreamFrame>> {
     if (!(await this.get(runId))) throw new LiveRunNotFoundError(runId);
-    return this.frames(runId, from ?? 0);
+    return this.frames(runId, from ?? 0, options.signal);
   }
 
-  private async *frames(runId: string, from: number): AsyncGenerator<AgentStreamFrame> {
+  private async *frames(
+    runId: string,
+    from: number,
+    signal: AbortSignal | undefined,
+  ): AsyncGenerator<AgentStreamFrame> {
     let cursor = from;
+    // `seq` counts from 1 with no gaps, so the next frame is known exactly.
+    let next = Math.max(from, 1);
+    let sawEnd = false;
     for (;;) {
+      if (signal?.aborted) return;
       // Whether it had ended is read before the frames: its last chunk is
       // written before its end, so an end seen here means none is missed.
       const run = await this.get(runId);
@@ -454,32 +528,67 @@ export class DatabaseRunRelay implements RunRelay {
       for (const row of rows) {
         for (const frame of JSON.parse(String(row.frames)) as AgentStreamFrame[]) {
           if (frame.seq < cursor) continue;
+          // A chunk that was never written: the reader is told rather than
+          // handed a message with a piece missing.
+          if (frame.seq > next) throw new FrameCursorEvictedError(runId, next, frame.seq);
+          if (signal?.aborted) return;
           yield frame;
+          if (frame.event.type === "run-end") sawEnd = true;
           cursor = frame.seq + 1;
+          next = cursor;
         }
       }
-      if (!run || run.ended) return;
-      if (rows.length === 0) await this.wait(this.pollMs);
+      if (!run || run.ended) {
+        // Ended with its tail missing (the last chunk never written): the
+        // same hole, at the end. A run whose instance died has no end to
+        // show, and a reader that resumed past the end has nothing to miss.
+        if (!sawEnd && run && !run.stale && !(await this.endWritten(runId))) {
+          throw new FrameCursorEvictedError(runId, next, next);
+        }
+        return;
+      }
+      if (rows.length === 0) await this.wait(`run:${runId}`, this.pollMs, signal);
     }
+  }
+
+  /** Whether the run's copy ends with its `run-end`. */
+  private async endWritten(runId: string): Promise<boolean> {
+    const q = this.sql;
+    const rows: Row[] = await q`
+      SELECT frames FROM ${this.name(q, this.framesTable)}
+      WHERE run_id = ${runId} ORDER BY seq DESC LIMIT 1
+    `;
+    if (!rows[0]) return false;
+    const frames = JSON.parse(String(rows[0].frames)) as AgentStreamFrame[];
+    return frames.at(-1)?.event.type === "run-end";
   }
 
   async stop(runId: string, params: { reason?: string; byCaller: boolean }): Promise<void> {
     const q = this.sql;
     await q`
       UPDATE ${this.name(q, this.table)}
-      SET stop_requested_at = ${this.int(q, Date.now())}, stop_reason = ${params.reason ?? null},
+      SET stop_requested_at = ${this.now(q)}, stop_reason = ${params.reason ?? null},
           stop_by_caller = ${params.byCaller ? 1 : 0}
       WHERE run_id = ${runId} AND ended_at IS NULL AND stop_requested_at IS NULL
     `;
-    await this.notify();
+    await this.notify(`run:${runId}`);
   }
 
   async ended(runId: string): Promise<void> {
+    let failingSince: number | null = null;
     for (;;) {
-      const run = await this.get(runId).catch(() => undefined);
-      // Gone from the table (swept) is ended too.
-      if (run === null || run?.ended) return;
-      await this.wait(this.pollMs);
+      try {
+        const run = await this.get(runId);
+        failingSince = null;
+        // Gone from the table (swept) is ended too.
+        if (run === null || run.ended) return;
+      } catch (error) {
+        // An unreachable relay is not an answer; one that stays unreachable
+        // as long as a run takes to count as dead fails the wait.
+        failingSince ??= Date.now();
+        if (Date.now() - failingSince >= this.staleMs) throw error;
+      }
+      await this.wait(`run:${runId}`, this.pollMs);
     }
   }
 
@@ -491,7 +600,7 @@ export class DatabaseRunRelay implements RunRelay {
     }
     listeners.set(onRun, new Set());
     this.watchLoop ??= this.followWatched();
-    this.wake();
+    this.wakeKey(WATCHED);
     return () => {
       const current = this.watched.get(threadId);
       current?.delete(onRun);
@@ -507,15 +616,7 @@ export class DatabaseRunRelay implements RunRelay {
         try {
           const going = new Map<string, RelayedRun[]>();
           for (let i = 0; i < threads.length; i += 500) {
-            const q = this.sql;
-            const rows: Row[] = await q`
-              SELECT * FROM ${this.name(q, this.table)}
-              WHERE thread_id IN ${q(threads.slice(i, i + 500))} AND ended_at IS NULL
-                AND heartbeat_at > ${this.int(q, Date.now() - this.staleMs)}
-              ORDER BY started_at, run_id
-            `;
-            for (const row of rows) {
-              const run = this.runOf(row);
+            for (const run of await this.runningOn(threads.slice(i, i + 500))) {
               going.set(run.threadId, [...(going.get(run.threadId) ?? []), run]);
             }
           }
@@ -540,7 +641,7 @@ export class DatabaseRunRelay implements RunRelay {
         } catch {
           // Looked at again next time.
         }
-        await this.wait(this.pollMs);
+        await this.wait(WATCHED, this.pollMs);
       }
     } finally {
       this.watchLoop = null;
@@ -548,17 +649,29 @@ export class DatabaseRunRelay implements RunRelay {
     }
   }
 
-  /**
-   * Deletes runs that ended more than `retainMs` ago, runs whose instance has
-   * been gone as long, and their frames. Answers how many runs went.
-   */
-  async sweep(options: { now?: number } = {}): Promise<{ deleted: number }> {
-    const before = (options.now ?? Date.now()) - this.retainMs;
+  private async runningOn(threads: string[]): Promise<RelayedRun[]> {
     const q = this.sql;
     const rows: Row[] = await q`
+      SELECT ${this.columns(q)} FROM ${this.name(q, this.table)}
+      WHERE thread_id IN ${q(threads)} AND ended_at IS NULL
+        AND heartbeat_at > ${this.now(q)} - ${this.int(q, this.staleMs)}
+      ORDER BY started_at, run_id
+    `;
+    return rows.map(runOf);
+  }
+
+  /**
+   * Deletes runs that ended more than `retainMs` ago, runs whose instance has
+   * been gone as long, and their frames, and the thread locks no one has held
+   * for as long. Answers how many runs went.
+   */
+  async sweep(): Promise<{ deleted: number }> {
+    const q = this.sql;
+    const before = q`${this.now(q)} - ${this.int(q, this.retainMs)}`;
+    const rows: Row[] = await q`
       SELECT run_id FROM ${this.name(q, this.table)}
-      WHERE (ended_at IS NOT NULL AND ended_at < ${this.int(q, before)})
-         OR (ended_at IS NULL AND heartbeat_at < ${this.int(q, before)})
+      WHERE (ended_at IS NOT NULL AND ended_at < ${before})
+         OR (ended_at IS NULL AND heartbeat_at < ${before})
     `;
     const ids = rows.map((row) => String(row.run_id));
     for (let i = 0; i < ids.length; i += 500) {
@@ -566,6 +679,10 @@ export class DatabaseRunRelay implements RunRelay {
       await q`DELETE FROM ${this.name(q, this.framesTable)} WHERE run_id IN ${q(some)}`;
       await q`DELETE FROM ${this.name(q, this.table)} WHERE run_id IN ${q(some)}`;
     }
+    // One lock row per thread that ever had a turn otherwise. Only free ones
+    // go; the lock's token is not used for fencing, so a new row is fine.
+    const locks = this.locks as LockStore & { pruneWindows?(prefix: string): Promise<number> };
+    if (typeof locks.pruneWindows === "function") await locks.pruneWindows(LOCK_PREFIX);
     return { deleted: ids.length };
   }
 
@@ -573,6 +690,7 @@ export class DatabaseRunRelay implements RunRelay {
   async close(): Promise<void> {
     const close = this.listenClose;
     this.listenClose = null;
+    this.listens = false;
     await close?.();
   }
 
@@ -581,36 +699,68 @@ export class DatabaseRunRelay implements RunRelay {
     const now = Date.now();
     if (now - this.lastSweep < this.sweepEveryMs) return;
     this.lastSweep = now;
-    await this.sweep({ now }).catch(() => undefined);
+    await this.sweep().catch(() => undefined);
   }
 
   // --- wake-ups ------------------------------------------------------------
 
-  /** Resolves after `timeout`, or sooner when a write (here or, on Postgres, anywhere) wakes it. */
-  private wait(timeout: number): Promise<void> {
+  /**
+   * Resolves after `timeout`, or sooner when news about `key` arrives (a
+   * write here or, on Postgres, anywhere), or `signal` aborts.
+   */
+  private wait(key: string, timeout: number, signal?: AbortSignal): Promise<void> {
     void this.listen();
     return new Promise<void>((resolve) => {
+      let waiters = this.wakers.get(key);
+      if (!waiters) {
+        waiters = new Set();
+        this.wakers.set(key, waiters);
+      }
       const done = () => {
         clearTimeout(timer);
-        this.wakers.delete(done);
+        signal?.removeEventListener("abort", done);
+        const current = this.wakers.get(key);
+        current?.delete(done);
+        if (current?.size === 0) this.wakers.delete(key);
         resolve();
       };
       const timer = setTimeout(done, timeout);
       // A reader is never the reason a process stays up.
       (timer as { unref?: () => void }).unref?.();
-      this.wakers.add(done);
+      waiters.add(done);
+      if (signal?.aborted) done();
+      else signal?.addEventListener("abort", done, { once: true });
     });
   }
 
-  private wake(): void {
-    for (const done of Array.from(this.wakers)) done();
+  private wakeKey(key: string): void {
+    for (const done of Array.from(this.wakers.get(key) ?? [])) done();
   }
 
-  private async notify(): Promise<void> {
-    this.wake();
+  /** News about `keys`, for this process's waiters and for the loops it concerns. */
+  private heard(keys: readonly string[]): void {
+    for (const key of keys) {
+      this.wakeKey(key);
+      const [kind, id] = splitKey(key);
+      if (kind === "run" && this.own.has(id)) this.wakeKey(OWN);
+      if (kind === "thread" && this.watched.has(id)) this.wakeKey(WATCHED);
+    }
+  }
+
+  private wakeAll(): void {
+    for (const key of Array.from(this.wakers.keys())) this.wakeKey(key);
+  }
+
+  private async notify(...keys: string[]): Promise<void> {
+    // With a `LISTEN` in place the `NOTIFY` comes back here as well, so this
+    // process is woken once, by it.
+    if (!this.listens) this.heard(keys);
     if (this.dialect !== "postgres") return;
     const q = this.sql;
-    await q`SELECT pg_notify(${this.notifyChannel}, '')`.catch(() => undefined);
+    // A payload of keys, far under Postgres's 8000 bytes for ids this size.
+    await q`SELECT pg_notify(${this.notifyChannel}, ${keys.join(" ")})`.catch(() => {
+      if (this.listens) this.heard(keys);
+    });
   }
 
   /** One `LISTEN` per relay, on Postgres, opened on the first wait. Polling when it cannot. */
@@ -622,9 +772,11 @@ export class DatabaseRunRelay implements RunRelay {
         const client = await this.listener(this.url);
         await client.listen(
           this.notifyChannel,
-          () => this.wake(),
-          () => this.wake(),
+          (payload) => this.heard(payload.split(" ").filter(Boolean)),
+          // (Re)connected: whatever was sent meanwhile was not heard.
+          () => this.wakeAll(),
         );
+        this.listens = true;
         this.listenClose = () => client.close();
       } catch {
         // No `LISTEN` here (Bun 1.3 without the `postgres` package): readers
@@ -636,22 +788,13 @@ export class DatabaseRunRelay implements RunRelay {
 
   // --- rows ----------------------------------------------------------------
 
-  private runOf(row: Row): RelayedRun {
-    return {
-      runId: String(row.run_id),
-      threadId: String(row.thread_id),
-      owner: row.owner == null ? null : String(row.owner),
-      clientRunId: row.client_run_id == null ? null : String(row.client_run_id),
-      startedAt: Number(row.started_at),
-      ended:
-        row.ended_at != null || Number(row.heartbeat_at) <= Date.now() - this.staleMs,
-    };
-  }
-
-  /** Going, or ended within `ttlMs`. */
-  private attachable(row: Row): boolean {
-    if (row.ended_at == null) return true;
-    return Number(row.ended_at) > Date.now() - this.ttlMs;
+  /** Every column, and the two answers that need the clock, read on the database's. */
+  private columns(q: SQL) {
+    const now = this.now(q);
+    return q`*,
+      CASE WHEN ended_at IS NOT NULL THEN 1
+           WHEN heartbeat_at <= ${now} - ${this.int(q, this.staleMs)} THEN 2 ELSE 0 END AS gemi_ended,
+      CASE WHEN ended_at IS NULL OR ended_at > ${now} - ${this.int(q, this.ttlMs)} THEN 1 ELSE 0 END AS gemi_attachable`;
   }
 
   private name(q: SQL, table: string) {
@@ -664,6 +807,55 @@ export class DatabaseRunRelay implements RunRelay {
     return this.dialect === "mysql" || this.dialect === "mariadb"
       ? q`CAST(${n} AS SIGNED)`
       : q`CAST(${n} AS BIGINT)`;
+  }
+
+  /** The database's clock in epoch milliseconds, as `DatabaseLockStore` reads it. */
+  private now(q: SQL) {
+    switch (this.dialect) {
+      case "postgres":
+        return q`floor(extract(epoch from statement_timestamp()) * 1000)::bigint`;
+      case "mysql":
+      case "mariadb":
+        return q`(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV 1000)`;
+      default:
+        return q`CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)`;
+    }
+  }
+}
+
+const LOCK_PREFIX = "gemi:agent-thread:";
+/** The wake-up keys of this process's two shared loops. */
+const OWN = "own";
+const WATCHED = "watched";
+
+function splitKey(key: string): [string, string] {
+  const colon = key.indexOf(":");
+  return colon < 0 ? [key, ""] : [key.slice(0, colon), key.slice(colon + 1)];
+}
+
+function runOf(row: Row): RelayedRun & { stale: boolean } {
+  const ended = Number(row.gemi_ended);
+  return {
+    runId: String(row.run_id),
+    threadId: String(row.thread_id),
+    owner: row.owner == null ? null : String(row.owner),
+    clientRunId: row.client_run_id == null ? null : String(row.client_run_id),
+    startedAt: Number(row.started_at),
+    ended: ended !== 0,
+    // Counted as ended because its instance went quiet, not because it ended.
+    stale: ended === 2,
+  };
+}
+
+/** `fn`, tried three times, 50 then 200 ms apart. */
+async function retried(fn: () => Promise<void>): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (attempt >= 2) throw error;
+      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 50 : 200));
+    }
   }
 }
 

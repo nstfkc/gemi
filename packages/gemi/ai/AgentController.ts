@@ -83,7 +83,7 @@ import { normalizeProviderError, ProviderHttpError } from "./providers/errors";
 import { redactError, unredactedError } from "./redact";
 import type { ErrorRedactionInfo } from "./redact";
 import { encodeFrame, sseHeaders, sseKeepalive, sseResponse } from "./store/sse";
-import type { RelayedRun, RunRelay } from "./store/RunRelay";
+import type { RelayedRun, RunRelay, ThreadLease } from "./store/RunRelay";
 import { decodeSSE } from "./client/sse";
 import { settleInterrupted, TurnJournal } from "./store/TurnJournal";
 import { AgentJobs } from "./jobs/AgentJob";
@@ -1006,6 +1006,14 @@ function stopByCaller(run: AgentRun, params?: { reason?: string }): void {
 
 /** What a stand-in for a run another instance holds stands for (#1416). See `remoteRun`. */
 const remoteRuns = new WeakMap<AgentRun, RelayedRun>();
+/**
+ * The stand-ins, by relay and run id, while their runs go: one object per
+ * run, so what is kept by run (`intakes`, a parallel turn's `waited`, a
+ * memoized end) holds across a turn's passes through the lock.
+ */
+const standIns = new WeakMap<RunRelay, Map<string, AgentRun>>();
+/** The thread's shared lease a turn holds while it starts its run, by its request. */
+const threadLeases = new WeakMap<HttpRequest<any, any>, ThreadLease>();
 
 /**
  * A stand-in for a run another instance holds, as `withThread` handles runs:
@@ -1014,19 +1022,33 @@ const remoteRuns = new WeakMap<AgentRun, RelayedRun>();
  * it has no `join`, so a turn that would join it waits for it instead.
  */
 function remoteRun(relay: RunRelay, info: RelayedRun): AgentRun {
-  let ended: Promise<void> | undefined;
+  let byId = standIns.get(relay);
+  if (!byId) {
+    byId = new Map();
+    standIns.set(relay, byId);
+  }
+  const known = byId.get(info.runId);
+  if (known) return known;
+  // Rejects when the relay stays unreachable: a supersede waiting on it fails
+  // rather than hangs.
+  const ended = relay.ended(info.runId);
   const run = {
     runId: info.runId,
     denials: [],
     stop(params?: { reason?: string }) {
       void relay.stop(info.runId, { reason: params?.reason, byCaller: false }).catch(noop);
     },
-    result: () => (ended ??= relay.ended(info.runId).catch(noop)),
+    result: () => ended,
     async *frames(from?: number) {
       yield* await relay.replay(info.runId, from);
     },
   } as unknown as AgentRun;
   remoteRuns.set(run, info);
+  byId.set(info.runId, run);
+  const forget = () => {
+    if (byId.get(info.runId) === run) byId.delete(info.runId);
+  };
+  ended.then(forget, forget);
   return run;
 }
 
@@ -2821,6 +2843,15 @@ export abstract class AgentController<
       // the next turn on any of them finds it.
       const relay = this.runRelay;
       if (relay && threadId) {
+        // The lease ran out while the turn set up (a long `context()`, a
+        // database that stopped answering renewals): another instance may
+        // have started a run on the thread meanwhile. This one is stopped,
+        // and still published, so the others wait for its end.
+        const lease = threadLeases.get(req);
+        if (lease && !(await lease.held().catch(() => false))) {
+          run.stop({ reason: "The thread's lock was lost before the run could start." });
+          this.reportHookFailure(new Error(`The run relay's lock on thread ${threadId} was lost.`));
+        }
         try {
           const { mirrored } = await relay.publish(run, {
             threadId,
@@ -2995,10 +3026,19 @@ export abstract class AgentController<
     await previous;
     // With a relay (#1416), the thread's lock is also taken across instances,
     // after this process's: one turn per process waits on the shared one.
-    let unlock: (() => Promise<void>) | null = null;
+    let lease: ThreadLease | null = null;
+    // A lease lost while this turn looked (renewals that failed through a
+    // database blip, or found another holder): another instance may be
+    // starting a run on the thread, so this turn takes the lock again and
+    // looks again rather than start beside it.
+    const lost = async () => lease !== null && !(await lease.held());
+    const again = { waitFor: Promise.resolve() };
     try {
       const relay = this.runRelay;
-      if (relay) unlock = await relay.lockThread(threadId);
+      if (relay) {
+        lease = await relay.lockThread(threadId);
+        threadLeases.set(busy.req, lease);
+      }
       const running = this.liveRuns
         .running({ threadId })
         .map((info) => ({ info, run: this.liveRuns.get(info.runId) }))
@@ -3021,6 +3061,7 @@ export abstract class AgentController<
         const live = await this.liveRuns.find({ threadId });
         const ended = live ? this.liveRuns.get(live.runId) : null;
         if (ended) await persisted.get(ended);
+        if (await lost()) return again;
         return { response: await fn(SOLO) };
       }
 
@@ -3093,6 +3134,7 @@ export abstract class AgentController<
             ),
           };
         }
+        if (await lost()) return again;
         const slot =
           busy.limitKey === null
             ? noop
@@ -3125,12 +3167,16 @@ export abstract class AgentController<
         run.stop({ reason: "superseded by a later turn on this thread" });
       }
       // Another instance's run is waited for until its messages are stored.
-      await Promise.all(running.map(({ run }) => (remoteRuns.has(run) ? ended(run) : persisted.get(run))));
+      await Promise.all(
+        running.map(({ run }) => (remoteRuns.has(run) ? run.result() : persisted.get(run))),
+      );
+      if (await lost()) return again;
       return { response: await fn(SOLO) };
     } finally {
-      if (unlock) {
+      if (lease) {
+        threadLeases.delete(busy.req);
         try {
-          await unlock();
+          await lease.release();
         } catch (error) {
           // Its lease runs out by itself.
           this.reportHookFailure(error);
@@ -3454,7 +3500,12 @@ export abstract class AgentController<
         if (remote.owner !== null && remote.owner !== (await this.runOwner(req))) return notYourRun();
         const cursor = named && named !== remote.runId ? undefined : resolveCursor(req, body);
         try {
-          return sseResponse(await this.runRelay.replay(remote.runId, cursor));
+          // Ended at shutdown like `watch`: it reads another instance's run,
+          // and would hold this one's drain until that run ends. The client
+          // attaches again, elsewhere.
+          return sseResponse(
+            await this.runRelay.replay(remote.runId, cursor, { signal: shutdownSignal() }),
+          );
         } catch (err) {
           if (!(err instanceof LiveRunNotFoundError)) throw err;
         }
@@ -3690,6 +3741,26 @@ export abstract class AgentController<
       // than one: the stop button stops the conversation. The caller's own
       // are stopped; refused only when none of them is its to stop.
       const going = this.liveRuns.running({ threadId: body.threadId });
+      // With a relay (#1416), the thread's runs on other instances too: the
+      // one going may well be there while a run that ended here is still
+      // kept for `ttlMs`.
+      const remote = this.runRelay
+        ? (await this.runRelay.running(body.threadId)).filter((run) => !this.liveRuns.get(run.runId))
+        : [];
+      if (remote.length > 0) {
+        const mine = going.filter((info) => this.liveRuns.mayAccess(info.runId, caller));
+        const theirs = remote.filter((run) => run.owner === null || run.owner === caller);
+        if (mine.length + theirs.length === 0) return notYourRun();
+        const reason = typeof body.reason === "string" ? body.reason : undefined;
+        for (const info of mine) {
+          const run = this.liveRuns.get(info.runId);
+          if (run) stopByCaller(run, { reason });
+        }
+        await Promise.all(
+          theirs.map((run) => this.runRelay!.stop(run.runId, { reason, byCaller: true })),
+        );
+        return { stopped: true };
+      }
       if (going.length > 1) {
         const mine = going.filter((info) => this.liveRuns.mayAccess(info.runId, caller));
         if (mine.length === 0) return notYourRun();
