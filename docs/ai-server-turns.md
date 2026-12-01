@@ -79,7 +79,7 @@ const turn = await ChatController.startTurn({
 
 A thread is busy while a run on it is going, or while another turn is setting up on it (for `"skip"`). Queued turns start in the order they were queued, each after the one before it has ended. A queued turn holds nothing while it waits: a person who sends from the chat meanwhile still supersedes the running run, and the queued turn then waits for their turn as well. A stop pressed in the chat stops the running run, and a queued turn starts after it.
 
-With `ifBusy: "skip"`, `startTurn` answers `AgentTurn | AgentTurnSkipped`; check `"skipped" in turn` first. Like the thread's lock, the policy is per process: a run going in another process does not make the thread busy here.
+With `ifBusy: "skip"`, `startTurn` answers `AgentTurn | AgentTurnSkipped`; check `"skipped" in turn` first. Like the thread's lock, the policy is per process: a run going in another process does not make the thread busy here, unless the controller has a [run relay](#more-than-one-instance).
 
 To continue a thread when a background job settles, call `startTurn` with `ifBusy: "queue"` from an [`AgentJobs.onSettled`](./ai-background-jobs.md#continuing-the-thread-when-a-job-settles) listener.
 
@@ -225,7 +225,7 @@ A chat that is open on the thread doesn't see a turn it didn't start unless it a
 const chat = useChat("/chat", { threadId, initialMessages, watch: true });
 ```
 
-A server turn's own message (its `text` or `event`) is sent on the run's stream, so the watching chat shows it before the answer. The watch route is mounted by `this.agent()` next to `/attach`. It takes `attach`'s middleware and is authorized as `attach` (`authorizeRequest` with `route: "attach"`), and it only names runs the caller could attach to. Like `attach`, it sees runs in its own process only. When the process starts shutting down, the watch stream ends, so a rollout doesn't wait on it, and `useChat` follows the thread again on an instance that stays. A run that is going then, `startTurn`'s included, holds the shutdown until it has ended and its messages are stored, within `GEMI_SHUTDOWN_TIMEOUT` (see [the drain](./configuration.md#background-work-during-the-drain)).
+A server turn's own message (its `text` or `event`) is sent on the run's stream, so the watching chat shows it before the answer. The watch route is mounted by `this.agent()` next to `/attach`. It takes `attach`'s middleware and is authorized as `attach` (`authorizeRequest` with `route: "attach"`), and it only names runs the caller could attach to. Like `attach`, it sees runs in its own process only, unless the controller has a [run relay](#more-than-one-instance). When the process starts shutting down, the watch stream ends, so a rollout doesn't wait on it, and `useChat` follows the thread again on an instance that stays. A run that is going then, `startTurn`'s included, holds the shutdown until it has ended and its messages are stored, within `GEMI_SHUTDOWN_TIMEOUT` (see [the drain](./configuration.md#background-work-during-the-drain)).
 
 ## Refusals
 
@@ -274,5 +274,83 @@ if (first.finishReason === "awaiting-input") {
 A run lives in the process that started it, so a turn started in a `gemi queue:work` worker runs in that worker:
 
 - Await `result()` in the job, so the worker does not move on, or shut down, with the run still going.
-- A browser on another process sees the turn through the store (the messages are written as the run goes) rather than through the live stream: `attach` finds runs in its own process only. The thread lock is per process as well, so a browser turn and a server turn on the same thread in two processes are not ordered against each other.
+- Without a [run relay](#more-than-one-instance), a browser on another process sees the turn through the store (the messages are written as the run goes) rather than through the live stream: `attach` finds runs in its own process only. The thread lock is per process as well, so a browser turn and a server turn on the same thread in two processes are not ordered against each other.
 - The run's duration is bounded by the agent's `maxRunDurationMs`, as for a chat turn.
+
+## More than one instance
+
+Runs, `watch`, `attach`, `stop` and the thread's lock are per process by default. On several instances (replicas behind a load balancer, or a worker and a web process), a turn started on one instance (by `startTurn`, a voice call, a typed message) isn't seen live by a chat whose `watch` stream landed on another, and a turn sent on the other instance meanwhile isn't ordered against it. Give the controller a shared `runRelay` and every instance sees every run (#1416):
+
+```ts
+import { AgentController, DatabaseRunRelay } from "gemi/ai";
+import { DatabaseManager } from "gemi/database";
+import { app } from "gemi/foundation";
+
+// Once, at module scope: a controller is constructed per request.
+export const runRelay = new DatabaseRunRelay(app(DatabaseManager).connection());
+
+export class ChatController extends AgentController {
+  runRelay = runRelay;
+}
+```
+
+With it:
+
+- **`watch`** on any instance announces runs started on any other, and **`attach`** streams them: the instance that holds the run writes its frames to the database as it goes, in small chunks, and the other reads them, from a cursor (`Last-Event-ID`, `from`) or from the start, until the run ends. An ended run can still be attached to for `ttlMs`.
+- **`stop`** reaches a run held elsewhere, by `runId`, `clientRunId` or `threadId`, with the same owner rule.
+- **The thread's lock** is taken across instances, and the busy policy sees every instance's runs. `"supersede"` stops them and waits until their messages are stored, `"queue"` waits for them, `"skip"` skips. `"join"` can't put a message into a run in another process, so it waits for that run, like `"queue"`. `"parallel"` starts beside it. The voice bridge waits for a run on any instance before a spoken turn.
+- **A crashed instance** doesn't leave its threads busy: the holder touches its runs every `heartbeatMs`, and a run not touched for `staleMs` counts as ended.
+
+The run itself still lives in the process that started it, as do `maxConcurrentRuns` and `maxThreadRuns`, which count this process's runs.
+
+`DatabaseRunRelay` is written for SQLite, Postgres and MySQL 8 or MariaDB 10.6+, in raw SQL like the other database stores. On Postgres every write is followed by a `NOTIFY`, and one `LISTEN` connection per process wakes the other instances at once (Bun 1.4 or later, or the `postgres` package on Bun 1.3, as for the [change feed](./change-feed.md)). Elsewhere, and when it can't `LISTEN`, the other instances poll every `pollMs`. The lock is a lease in the [`gemi_locks` table](./jobs-and-queues.md#locks--the-lock-facade); pass `locks` for another `LockStore`.
+
+The tables are yours to create. With Prisma, add these models (and `GemiLock` from the locks section, if you don't have it) and run `prisma migrate dev`:
+
+```prisma
+model GemiAgentRun {
+  runId           String  @id @map("run_id")
+  threadId        String  @map("thread_id")
+  owner           String?
+  clientRunId     String? @map("client_run_id")
+  instanceId      String  @map("instance_id")
+  startedAt       BigInt  @map("started_at")
+  heartbeatAt     BigInt  @map("heartbeat_at")
+  endedAt         BigInt? @map("ended_at")
+  stopRequestedAt BigInt? @map("stop_requested_at")
+  stopReason      String? @map("stop_reason")
+  stopByCaller    Int     @default(0) @map("stop_by_caller")
+
+  @@index([threadId, startedAt])
+  @@index([clientRunId])
+  @@map("gemi_agent_runs")
+}
+
+model GemiAgentRunFrames {
+  runId   String @map("run_id")
+  seq     BigInt
+  lastSeq BigInt @map("last_seq")
+  frames  String
+
+  @@id([runId, seq])
+  @@map("gemi_agent_run_frames")
+}
+```
+
+On MySQL, add `@db.Text` to `stopReason` and `@db.LongText` to `frames`. Without Prisma, `await runRelay.createTable()` creates both tables and the lock table if they don't exist.
+
+| Option | Default | |
+|---|---|---|
+| `table`, `framesTable` | `gemi_agent_runs`, `gemi_agent_run_frames` | The tables' names, plain identifiers. |
+| `locks` | a `DatabaseLockStore` on the connection | Where the thread's lock is kept. |
+| `pollMs` | 250 | How often another instance looks for news when nothing woke it. |
+| `flushMs` | 50 | How long the holder gathers frames before it writes them. |
+| `heartbeatMs` | 5000 | How often the holder touches its runs. |
+| `staleMs` | 30000 | A run not touched for this long counts as ended. |
+| `ttlMs` | 60000 | How long an ended run can still be attached to. |
+| `retainMs` | 10 minutes | Ended runs and their frames are deleted this long after they ended. |
+| `sweepEveryMs` | 10 minutes | A new run sweeps old ones at most this often per process. `0` turns that off; call `runRelay.sweep()` from a `CronJob` instead. |
+| `lockTtlMs` | 30000 | The lock's lease, renewed while it is held. |
+| `notifyChannel` | `gemi_agent_runs` | Postgres: the `NOTIFY` channel. |
+
+A relay that can't be reached when a turn takes the thread's lock fails the turn. One that fails after the run has started is reported to `onInternalError`, and the run goes on, seen by its own instance only. Implement `RunRelay` to keep runs elsewhere.

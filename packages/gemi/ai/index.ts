@@ -496,6 +496,13 @@ export { defaultVoiceStore, MemoryVoiceSessionStore } from "./voiceStore";
 export type { VoiceSessionRecord, VoiceSessionStore } from "./voiceStore";
 export { DatabaseVoiceSessionStore } from "./store/DatabaseVoiceSessionStore";
 export type { DatabaseVoiceSessionStoreOptions } from "./store/DatabaseVoiceSessionStore";
+export { DatabaseRunRelay } from "./store/RunRelay";
+export type {
+  DatabaseRunRelayOptions,
+  RelayedRun,
+  RelayPublishParams,
+  RunRelay,
+} from "./store/RunRelay";
 export type { VoiceConfig, VoiceSessionOptions, VoiceStartContext } from "./voiceConfig";
 export type { VoiceEndReason, VoiceStartResponse } from "./voice/wire";
 

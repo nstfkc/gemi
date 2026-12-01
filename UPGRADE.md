@@ -19,6 +19,34 @@ in `holdShutdown` itself can drop the wrapper. A run longer than
 `GEMI_SHUTDOWN_TIMEOUT` is still abandoned at the timeout; raise it (within
 your platform's grace period) if spoken or server turns run longer.
 
+## Runs across instances: `runRelay` (#1416)
+
+New on `AgentController`: `runRelay`, shared by every instance of the app.
+`DatabaseRunRelay` keeps it in two tables of the app's database (and the
+thread lock in `gemi_locks`):
+
+```ts
+export const runRelay = new DatabaseRunRelay(app(DatabaseManager).connection());
+
+class ChatController extends AgentController<typeof agent, Body> {
+  runRelay = runRelay;
+}
+```
+
+With it, `watch` and `attach` on any instance see and stream runs started on
+any other (a `startTurn`, a voice bridge's delegated turn), `stop` reaches
+them, and the thread's lock and busy policy hold across instances: a typed
+message on one instance supersedes, queues behind or skips a run going on
+another instead of running beside it. `join` waits for a run in another
+process, like `queue`. On Postgres a `NOTIFY` wakes the other instances at
+once; elsewhere they poll every `pollMs` (250 ms).
+
+Nothing to change in your app: without `runRelay` everything stays per
+process, as before. To turn it on, add the `GemiAgentRun` and
+`GemiAgentRunFrames` models (and `GemiLock`, if you don't have it) from
+[server turns](docs/ai-server-turns.md#more-than-one-instance), or call
+`runRelay.createTable()`.
+
 # 0.248.0
 
 ## `turnBody`: a spoken request's own body (#1414)
