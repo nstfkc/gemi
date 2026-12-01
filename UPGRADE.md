@@ -1,3 +1,24 @@
+# 0.249.0
+
+## Agent runs and the shutdown drain (#1417)
+
+Two changes to how an `AgentController` meets a graceful shutdown:
+
+- **The `watch` stream ends when the process starts shutting down.** It used
+  to stay open until the client closed it, so it counted as a request in
+  flight and every rollout with an open chat waited out the whole
+  `GEMI_SHUTDOWN_TIMEOUT`, then exited `1`. `useChat({ watch: true })`
+  reconnects after a dropped stream, now to an instance that stays.
+- **Every run is held by the drain** (`holdShutdown`) until it has ended and
+  its messages and hooks are done. A `startTurn` run (a job, a webhook, a voice
+  bridge's delegated turn) had no request holding it, so the process exited in
+  the middle of it; so did a route's run whose client had gone away.
+
+Nothing to change in your app. An app that wrapped `startTurn(...).result()`
+in `holdShutdown` itself can drop the wrapper. A run longer than
+`GEMI_SHUTDOWN_TIMEOUT` is still abandoned at the timeout; raise it (within
+your platform's grace period) if spoken or server turns run longer.
+
 # 0.248.0
 
 ## `turnBody`: a spoken request's own body (#1414)

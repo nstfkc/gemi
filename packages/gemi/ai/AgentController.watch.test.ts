@@ -1,9 +1,10 @@
 process.env.SECRET ??= "agent-controller-watch-test-secret";
 
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
 
 import { InsufficientPermissionsError } from "../http/errors";
 import { HttpRequest } from "../http/HttpRequest";
+import { heldWork, heldWorkSettled, markShuttingDown, resetShuttingDown } from "../server/shutdown";
 import { Agent } from "./Agent";
 import {
   AgentController,
@@ -137,5 +138,63 @@ describe("AgentController.watch", () => {
     const { Chat } = setup();
     const response = await new Chat().watch(jsonRequest("/watch", {}));
     expect(response.status).toBe(400);
+  });
+});
+
+describe("shutdown (#1417)", () => {
+  afterEach(() => resetShuttingDown());
+
+  test("the watch stream ends when the process starts shutting down", async () => {
+    const { store, Chat, open } = setup();
+    const { threadId } = await store.createThread({});
+    const response = await new Chat().watch(jsonRequest("/watch", { threadId }));
+    const reading = (async () => {
+      const runIds: string[] = [];
+      for await (const frame of decodeSSE(response.body)) {
+        if (frame.event.type === "run-start") runIds.push(frame.event.runId);
+      }
+      return runIds;
+    })();
+    const turn = await Chat.startTurn({ threadId, text: "hi" });
+    markShuttingDown();
+    // Ends by itself, after what it had already announced.
+    expect(await reading).toEqual([turn.runId]);
+    open();
+    await turn.result();
+  });
+
+  test("a watch opened while shutting down ends after announcing what is going", async () => {
+    const { store, Chat, open } = setup();
+    const { threadId } = await store.createThread({});
+    const turn = await Chat.startTurn({ threadId, text: "hi" });
+    markShuttingDown();
+    const response = await new Chat().watch(jsonRequest("/watch", { threadId }));
+    const runIds: string[] = [];
+    for await (const frame of decodeSSE(response.body)) {
+      if (frame.event.type === "run-start") runIds.push(frame.event.runId);
+    }
+    expect(runIds).toEqual([turn.runId]);
+    open();
+    await turn.result();
+  });
+
+  test("a startTurn run holds the shutdown until it has ended and is stored", async () => {
+    const { store, Chat, open } = setup();
+    const { threadId } = await store.createThread({});
+    resetShuttingDown();
+    const turn = await Chat.startTurn({ threadId, text: "hi" });
+    expect(heldWork()).toBe(1);
+    let settled = false;
+    const drained = heldWorkSettled().then(() => {
+      settled = true;
+    });
+    await Bun.sleep(10);
+    expect(settled).toBe(false);
+    open();
+    await drained;
+    expect(heldWork()).toBe(0);
+    const thread = await store.loadThread(threadId);
+    expect(thread?.map((message) => message.role)).toEqual(["user", "assistant"]);
+    await turn.result();
   });
 });

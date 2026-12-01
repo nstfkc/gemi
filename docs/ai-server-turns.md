@@ -225,7 +225,7 @@ A chat that is open on the thread doesn't see a turn it didn't start unless it a
 const chat = useChat("/chat", { threadId, initialMessages, watch: true });
 ```
 
-A server turn's own message (its `text` or `event`) is sent on the run's stream, so the watching chat shows it before the answer. The watch route is mounted by `this.agent()` next to `/attach`. It takes `attach`'s middleware and is authorized as `attach` (`authorizeRequest` with `route: "attach"`), and it only names runs the caller could attach to. Like `attach`, it sees runs in its own process only.
+A server turn's own message (its `text` or `event`) is sent on the run's stream, so the watching chat shows it before the answer. The watch route is mounted by `this.agent()` next to `/attach`. It takes `attach`'s middleware and is authorized as `attach` (`authorizeRequest` with `route: "attach"`), and it only names runs the caller could attach to. Like `attach`, it sees runs in its own process only. When the process starts shutting down, the watch stream ends, so a rollout doesn't wait on it, and `useChat` follows the thread again on an instance that stays. A run that is going then, `startTurn`'s included, holds the shutdown until it has ended and its messages are stored, within `GEMI_SHUTDOWN_TIMEOUT` (see [the drain](./configuration.md#background-work-during-the-drain)).
 
 ## Refusals
 

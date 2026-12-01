@@ -576,6 +576,7 @@ holdShutdown(runAgent(thread, { signal: shutdownSignal() }));
 - Work still running at the timeout is abandoned like a request, and the shutdown exits `1`. Save what's left in a service's `onShutdown()`.
 - A [`gemi queue:work`](./jobs-and-queues.md#worker-processes--gemi-queuework) worker waits for it too, after its running jobs, within the same timeout.
 - Outside a production shutdown (dev, a CLI command) it does nothing but return the promise.
+- An `AgentController` holds its own runs: a turn from a route, `startTurn` or voice is waited for until it has ended and its messages are stored, so nothing to wrap there (see [server turns](./ai-server-turns.md#showing-a-server-turn-in-an-open-chat)).
 
 ### Handling the signals yourself
 

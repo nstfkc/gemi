@@ -5,6 +5,7 @@ import { HttpRequest } from "../http/HttpRequest";
 import { RequestContext } from "../http/requestContext";
 import { mediaType } from "../http/mediaType";
 import { refusalKindForStatus } from "../http/refusal";
+import { holdShutdown, shutdownSignal } from "../server/shutdown";
 import type { MiddlewareInput } from "../http/middlewareList";
 import type { AgentResource } from "../http/ResourcePolicy";
 import type {
@@ -2768,6 +2769,11 @@ export abstract class AgentController<
       // ignored once it has ended, and the run settling can end it before a
       // single hook has been called.
       req.ctx?.()?.waitUntil(hooks);
+      // A graceful shutdown waits for the run, its transcript and its hooks
+      // (#1417), as it waits for a request in flight. A route's run is held by
+      // its streaming response only while the client reads it, and a
+      // `startTurn` run (a job, a voice bridge) by no request at all.
+      holdShutdown(hooks);
 
       return run.toResponse();
     };
@@ -3327,7 +3333,10 @@ export abstract class AgentController<
    * a run is announced only to a caller `attach` would let read it
    * (`runOwner`). Per process, like `LiveRuns`: a run started in another
    * process is not announced here (#459). The stream stays open until the
-   * client closes it, with keepalive comments while it is quiet.
+   * client closes it, with keepalive comments while it is quiet, or until
+   * this process starts shutting down (#1417): then it ends, so a drain does
+   * not wait on it, and the client follows the thread again on an instance
+   * that stays.
    */
   async watch(req: HttpRequest<any, any> = new HttpRequest()): Promise<Response> {
     const parsed = await readJsonBody(req, SMALL_BODY_BYTES);
@@ -3359,8 +3368,15 @@ export abstract class AgentController<
     let listener: ((runId: string) => void) | null = null;
     let keepalive: ReturnType<typeof sseKeepalive> | null = null;
     let seq = 0;
+    const shutdown = shutdownSignal();
+    let end: (() => void) | null = null;
+    // A stream that never ends by itself would hold the shutdown's drain to
+    // its timeout. Ended, not cancelled: the client sees a clean end and
+    // reconnects, to an instance that is staying.
+    const onShutdown = () => end?.();
     const close = () => {
       keepalive?.stop();
+      shutdown.removeEventListener("abort", onShutdown);
       if (!listener) return;
       const set = watchers.get(threadId);
       set?.delete(listener);
@@ -3369,6 +3385,14 @@ export abstract class AgentController<
     };
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
+        end = () => {
+          close();
+          try {
+            controller.close();
+          } catch {
+            // Cancelled by the client already.
+          }
+        };
         keepalive = sseKeepalive(controller);
         const send = (runId: string) => {
           // Someone else's run (#442): `attach` would refuse it, so it is not named.
@@ -3393,6 +3417,8 @@ export abstract class AgentController<
         set.add(send);
         // Every run going on it: more than one with parallel turns.
         for (const { runId } of liveRuns.running({ threadId })) send(runId);
+        if (shutdown.aborted) end();
+        else shutdown.addEventListener("abort", onShutdown, { once: true });
       },
       cancel() {
         close();
