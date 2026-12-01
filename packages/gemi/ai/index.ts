@@ -472,6 +472,7 @@ export type {
 export { DEFAULT_DELEGATE_NAME, VoiceBridge, VoiceHangup, voiceTools } from "./VoiceBridge";
 export type {
   VoiceBridgeParams,
+  VoiceBridgeSession,
   VoiceDelegate,
   VoiceLimits,
   VoiceLines,
@@ -493,6 +494,8 @@ export type {
 } from "./voiceMcp";
 export { defaultVoiceStore, MemoryVoiceSessionStore } from "./voiceStore";
 export type { VoiceSessionRecord, VoiceSessionStore } from "./voiceStore";
+export { DatabaseVoiceSessionStore } from "./store/DatabaseVoiceSessionStore";
+export type { DatabaseVoiceSessionStoreOptions } from "./store/DatabaseVoiceSessionStore";
 export type { VoiceConfig, VoiceSessionOptions, VoiceStartContext } from "./voiceConfig";
 export type { VoiceEndReason, VoiceStartResponse } from "./voice/wire";
 

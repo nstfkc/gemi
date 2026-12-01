@@ -647,6 +647,15 @@ jobs:
         env:
           VITEST_MIN_PASSED: "10"
 
+      # The voice session store (#1411): column-wise updates from two clients,
+      # the sweep, and the voice routes' PATCH and DELETE on an instance that
+      # does not hold the call.
+      - name: Voice session store on Postgres and MySQL
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/vitest.sh" ai/store/DatabaseVoiceSessionStore.test.ts -t "postgres|mysql"
+        working-directory: packages/gemi
+        env:
+          VITEST_MIN_PASSED: "16"
+
       # `DB.readOnly`: READ ONLY, the SET LOCAL timeouts and role, and that
       # none of them is left on the pooled connection afterwards (#1064).
       - name: Read-only transactions on Postgres

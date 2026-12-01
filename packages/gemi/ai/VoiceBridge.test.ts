@@ -508,6 +508,47 @@ describe("VoiceBridge: limits, usage and the end", () => {
     ).toBe(true);
   });
 
+  test("endAll with a function says each call's own line", async () => {
+    const limits = { closingLineMs: 20 };
+    const en = await setup({ body: { pageId: "p_1", locale: "en" }, limits });
+    const de = await setup({ body: { pageId: "p_2", locale: "de" }, limits, sessionId: "s_de" });
+    const asked = new Map<string, unknown>();
+    await VoiceBridge.endAll((session) => {
+      asked.set(session.sessionId, session);
+      return session.body.locale === "de" ? "Sprache pausiert." : "Voice paused.";
+    });
+    const line = (t: typeof en) =>
+      t.sent().find((e) => e.type === "response.create")?.response?.instructions;
+    expect(line(en)).toBe('Say exactly this to the user, and nothing else: "Voice paused."');
+    expect(line(de)).toBe('Say exactly this to the user, and nothing else: "Sprache pausiert."');
+    expect(asked.get("s_de")).toEqual({
+      sessionId: "s_de",
+      threadId: "thread_1",
+      callId: "rtc_1",
+      body: { pageId: "p_2", locale: "de" },
+      user: { id: 1 },
+    });
+    expect((await en.bridge.ended).reason).toBe("hangup");
+    expect((await de.bridge.ended).reason).toBe("hangup");
+  });
+
+  test("endAll: a line function that throws or answers nothing ends the call without a line", async () => {
+    const quiet = await setup({ limits: { closingLineMs: 20 } });
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await VoiceBridge.endAll(() => {
+      throw new Error("no locale");
+    });
+    expect(quiet.sent().some((e) => e.type === "response.create")).toBe(false);
+    expect((await quiet.bridge.ended).reason).toBe("hangup");
+    expect(error).toHaveBeenCalled();
+    error.mockRestore();
+
+    const silent = await setup({ limits: { closingLineMs: 20 } });
+    await VoiceBridge.endAll(() => undefined);
+    expect(silent.sent().some((e) => e.type === "response.create")).toBe(false);
+    expect((await silent.bridge.ended).reason).toBe("hangup");
+  });
+
   test("a client changing the instructions or tools hangs up", async () => {
     const t = await setup({ session: { instructions: "Be the builder." } });
     await t.send({
