@@ -72,11 +72,13 @@ async function flush(): Promise<void> {
   for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
 }
 
-function setup(options: { voice?: boolean } = {}) {
+function setup(options: { voice?: boolean; scripts?: ProviderEvent[][] } = {}) {
   const store = new MemoryAgentStore();
   const liveRuns = new MemoryLiveRuns();
   const voiceStore = new MemoryVoiceSessionStore();
-  const provider = fakeProvider([{ type: "text-delta", delta: "Darker now." }, finish()]);
+  const provider = fakeProvider(
+    ...(options.scripts ?? [[{ type: "text-delta", delta: "Darker now." }, finish()]]),
+  );
   const realtime = new RealtimeClient(openAITarget({ apiKey: "sk-test" }), {
     model: "gpt-realtime-mini",
     webSocket: fakeSocketFactory,
@@ -86,7 +88,18 @@ function setup(options: { voice?: boolean } = {}) {
     starts: [] as any[],
     ends: [] as VoiceSummary[],
     instructions: [] as PageBody[],
+    trailing: [] as PageBody[],
+    toolBodies: [] as unknown[],
   };
+  const readPage = AgentTool.create({
+    name: "readPage",
+    description: "Read the page",
+    inputSchema: s.object({}),
+    execute: async (_input, ctx) => {
+      seen.toolBodies.push(ctx.body);
+      return "ok";
+    },
+  });
 
   const voice: VoiceConfig<PageBody> = {
     realtime,
@@ -106,7 +119,7 @@ function setup(options: { voice?: boolean } = {}) {
   };
 
   class PageChat extends AgentController<any, PageBody> {
-    agent = Agent.create({ name: "page-chat", provider }) as any;
+    agent = Agent.create({ name: "page-chat", provider, tools: [readPage] }) as any;
     store = store;
     liveRuns = liveRuns;
     voiceStore = voiceStore;
@@ -123,6 +136,10 @@ function setup(options: { voice?: boolean } = {}) {
     instructions(_req: HttpRequest<any, any>, { body }: { body: PageBody }) {
       seen.instructions.push(body);
       return `You edit page ${body.pageId}.`;
+    }
+
+    protected trailingContext(_req: HttpRequest<any, any>, { body }: { body: PageBody }) {
+      seen.trailing.push(body);
     }
   }
 
@@ -243,6 +260,46 @@ describe("AgentController voice routes", () => {
       { sessionId: started.sessionId },
     )) as Response;
     expect(refused.status).toBe(409);
+  });
+
+  test("turnBody: a spoken request's own body reaches authorizeRequest, trailingContext and the tools; the session body stays", async () => {
+    extraOptions = {
+      turnBody: ({ body, text }: { body: PageBody; text: string }) => ({
+        ...body,
+        tone: text.includes("darker") ? "dark" : "plain",
+      }),
+    };
+    const { store, voiceStore, seen, call, provider } = setup({
+      scripts: [
+        [{ type: "tool-call", toolCallId: "t1", name: "readPage", args: "{}" }, finish()],
+        [{ type: "text-delta", delta: "Darker now." }, finish()],
+      ],
+    });
+    const { threadId } = await store.createThread({ userId: 1 });
+    const started = (await call("voiceStart", { sdp: OFFER, threadId, pageId: "p_1" })) as any;
+    await flush();
+    const socket = FakeSocket.last();
+    socket.serverOpen();
+    socket.serverSend({
+      type: "response.function_call_arguments.done",
+      response_id: "r1",
+      item_id: "i1",
+      call_id: "call_1",
+      name: "ask_agent",
+      arguments: JSON.stringify({ request: "Make the hero darker." }),
+    });
+    await vi.waitFor(() =>
+      expect(socket.sent.some((e) => e.item?.type === "function_call_output")).toBe(true),
+    );
+    const turnBody = { pageId: "p_1", tone: "dark" };
+    expect(seen.authorize.at(-1)).toEqual({ route: "stream", threadId, body: turnBody });
+    expect(seen.trailing).toEqual([turnBody]);
+    expect(seen.instructions).toEqual([turnBody]);
+    expect(seen.toolBodies).toEqual([turnBody]);
+    expect(provider.calls).toHaveLength(2);
+    expect((await voiceStore.get(started.sessionId))!.body).toEqual({ pageId: "p_1" });
+
+    await call("voiceEnd", undefined, { sessionId: started.sessionId });
   });
 
   test("another user's session is refused, and an unknown one is a 404", async () => {

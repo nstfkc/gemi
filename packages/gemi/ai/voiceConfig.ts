@@ -62,6 +62,7 @@ export type VoiceSessionOptions<Body extends object> = Pick<
   | "lines"
   | "progress"
   | "contextNote"
+  | "turnBody"
   | "onUsage"
   | "onTranscriptionUsage"
   | "onTick"

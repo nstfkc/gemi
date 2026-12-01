@@ -1,3 +1,28 @@
+# 0.248.0
+
+## `turnBody`: a spoken request's own body (#1414)
+
+New in the options `VoiceConfig.start` returns (and on `VoiceBridge.start`):
+`turnBody({ body, text, session })` answers the body of one spoken request's
+turn, from what was said, such as a `tone` hint or the item the request is
+about. Until now a delegated turn always ran with the session's body, so the
+spoken text never reached `authorizeRequest`, `trailingContext` or the tools.
+
+```ts
+start: async ({ body }) => ({
+  session: { instructions: voiceFrontPrompt(body) },
+  turnBody: ({ body, text }) => ({ ...body, tone: /\bformal\b/i.test(text) ? "formal" : "casual" }),
+}),
+```
+
+Its answer is that turn's body only: the session body (and what `PATCH`
+stores) doesn't change, and `authorizeRequest` still checks it. It isn't called
+for `answer_question`'s answers. If it throws, the turn runs on the session
+body and the call's first failure is logged.
+
+Nothing to change in your app: without `turnBody`, delegated turns run on the
+session body as before.
+
 # 0.247.0
 
 ## `useVoiceSession().end()` cancels a call that is still connecting (#1412)
