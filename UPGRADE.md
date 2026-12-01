@@ -1,3 +1,32 @@
+# 0.247.0
+
+## `useVoiceSession().end()` cancels a call that is still connecting (#1412)
+
+`end()` did nothing while `status` was `"connecting"` (the microphone prompt
+open, or the offer still posting), and the call then came up anyway. Now it
+cancels the start: the status is `"ended"` at once, the microphone and the peer
+connection are released, the offer is not posted if it hasn't been, and a call
+the route already created is hung up with the same `DELETE` as a normal
+`end()`, so the server runs `onEnd`. The hook's `onEnd` runs once, and no
+`error` is set. Unmounting during `connecting` now cancels the same way.
+
+Nothing to change in your app. An app that hid its End button while connecting
+to work around this can show it again.
+
+## `DatabaseVoiceSessionStore`, a shared `voiceStore` (#1411)
+
+New in `gemi/ai`: `voiceStore = new DatabaseVoiceSessionStore(connection)`
+keeps voice sessions in a table, so a `PATCH` or `DELETE` on the voice route
+that lands on another instance finds the call. Add the Prisma model from
+[ai-voice.md](./docs/ai-voice.md#more-than-one-instance), or call
+`createTable()`. Single-instance apps need nothing.
+
+## `VoiceBridge.endAll` takes a function
+
+`VoiceBridge.endAll((session) => line)` picks each call's closing line, so it
+can be said in the caller's language. `session` is `{ sessionId, threadId,
+callId, body, user }`. A string works as before.
+
 # 0.246.0
 
 ## `regenerate` re-runs the last person's turn, and only removes that turn (#1405)

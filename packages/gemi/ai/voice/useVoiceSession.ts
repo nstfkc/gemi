@@ -103,8 +103,9 @@ export function useVoiceSession<P extends keyof VoiceRoutes>(
   const [pushToTalk, setPushToTalkState] = useState(params.pushToTalk === true);
   const [call, setCall] = useState<VoiceCall | null>(null);
   const callRef = useRef<VoiceCall | null>(null);
-  /** A `start()` in flight: a second click must not start a second call. */
-  const startingRef = useRef(false);
+  /** A `start()` in flight: a second click must not start a second call, and
+   *  `end()` aborts it (#1412). */
+  const startingRef = useRef<AbortController | null>(null);
   const latest = useRef(params);
   latest.current = params;
   const delegateRef = useRef("ask_agent");
@@ -115,6 +116,8 @@ export function useVoiceSession<P extends keyof VoiceRoutes>(
     return () => {
       mounted.current = false;
       // Leaving the page ends the call: minutes are billed while it is up.
+      startingRef.current?.abort();
+      startingRef.current = null;
       void callRef.current?.end().catch(() => undefined);
       callRef.current = null;
     };
@@ -122,7 +125,8 @@ export function useVoiceSession<P extends keyof VoiceRoutes>(
 
   const start = useCallback(async () => {
     if (callRef.current || startingRef.current) return;
-    startingRef.current = true;
+    const abort = new AbortController();
+    startingRef.current = abort;
     setError(null);
     setState({ ...initialVoiceState(), phase: "connecting" });
     try {
@@ -133,8 +137,9 @@ export function useVoiceSession<P extends keyof VoiceRoutes>(
         body,
         headers,
         pushToTalk,
+        signal: abort.signal,
         onEvent: (event) => {
-          if (!mounted.current) return;
+          if (!mounted.current || abort.signal.aborted) return;
           setState((current) =>
             current.phase === "connecting"
               ? applyVoiceEvent({ ...current, phase: "live" }, event, delegateRef.current)
@@ -153,11 +158,11 @@ export function useVoiceSession<P extends keyof VoiceRoutes>(
           latest.current.onEnd?.();
         },
       });
-      delegateRef.current = started.delegate;
-      if (!mounted.current) {
+      if (!mounted.current || abort.signal.aborted) {
         await started.end().catch(() => undefined);
         return;
       }
+      delegateRef.current = started.delegate;
       callRef.current = started;
       setCall(started);
       setState((current) =>
@@ -165,16 +170,28 @@ export function useVoiceSession<P extends keyof VoiceRoutes>(
       );
     } catch (failure) {
       const reported = failure instanceof Error ? failure : new Error(String(failure));
-      if (!mounted.current) return;
+      // Cancelled by `end()` or unmounting: the user's choice, not an error.
+      if (!mounted.current || abort.signal.aborted) return;
       setState((current) => ({ ...current, phase: "ended" }));
       setError(reported);
       latest.current.onError?.(reported);
     } finally {
-      startingRef.current = false;
+      if (startingRef.current === abort) startingRef.current = null;
     }
   }, [url, pushToTalk]);
 
   const end = useCallback(async () => {
+    const starting = startingRef.current;
+    if (starting && !callRef.current) {
+      // Still connecting (#1412): cancel the start. It releases the microphone
+      // and hangs up a call the route already created; the call is over now.
+      startingRef.current = null;
+      starting.abort();
+      setCall(null);
+      setState((current) => ({ ...current, phase: "ended", speaking: false, thinking: false }));
+      latest.current.onEnd?.();
+      return;
+    }
     const current = callRef.current;
     callRef.current = null;
     await current?.end();

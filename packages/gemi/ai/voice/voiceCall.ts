@@ -26,6 +26,13 @@ export type VoiceCallOptions = {
   onClose: (error?: Error) => void;
   /** What push-to-talk turns detection back on to. Default semantic VAD. */
   turnDetection?: Record<string, unknown>;
+  /**
+   * Cancels the start (#1412). The microphone and the peer connection are
+   * released at once, the offer is not posted if it hasn't been, and a call
+   * the route already created is hung up through it. The start then rejects
+   * with a `VoiceCallError` whose `code` is `aborted`; `onClose` is not called.
+   */
+  signal?: AbortSignal;
 };
 
 export type VoiceCall = {
@@ -58,7 +65,11 @@ export class VoiceCallError extends Error {
   }
 }
 
+const aborted = () => new VoiceCallError("The voice call was cancelled.", { code: "aborted" });
+
 export async function startVoiceCall(options: VoiceCallOptions): Promise<VoiceCall> {
+  const signal = options.signal;
+  if (signal?.aborted) throw aborted();
   if (typeof RTCPeerConnection === "undefined" || !navigator.mediaDevices?.getUserMedia) {
     throw new VoiceCallError("This browser can't make voice calls.", { code: "unsupported" });
   }
@@ -73,6 +84,10 @@ export async function startVoiceCall(options: VoiceCallOptions): Promise<VoiceCa
       code: "microphone_denied",
       cause: error,
     });
+  }
+  if (signal?.aborted) {
+    for (const t of stream.getTracks()) t.stop();
+    throw aborted();
   }
   const track = stream.getAudioTracks()[0]!;
   let pushToTalk = options.pushToTalk === true;
@@ -100,8 +115,11 @@ export async function startVoiceCall(options: VoiceCallOptions): Promise<VoiceCa
     pc.close();
     for (const t of stream.getTracks()) t.stop();
     audio.srcObject = null;
-    options.onClose(error);
+    if (!signal?.aborted) options.onClose(error);
   };
+  // Cancelled while connecting: the microphone and the connection go at once,
+  // whatever the start is waiting on.
+  signal?.addEventListener("abort", () => close(), { once: true });
 
   channel.addEventListener("message", (message) => {
     let event: unknown;
@@ -147,6 +165,7 @@ export async function startVoiceCall(options: VoiceCallOptions): Promise<VoiceCa
   try {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
+    if (signal?.aborted) throw aborted();
     const response = await request("POST", options.url, {
       ...(options.body && typeof options.body === "object" ? options.body : {}),
       sdp: offer.sdp,
@@ -161,9 +180,21 @@ export async function startVoiceCall(options: VoiceCallOptions): Promise<VoiceCa
       );
     }
     started = await response.json();
+    if (signal?.aborted) {
+      // The route has created the call: hang it up there, as `end()` does, so
+      // the vendor stops billing and the server runs `onEnd`.
+      await request(
+        "DELETE",
+        `${options.url}/${encodeURIComponent(started.sessionId)}`,
+        undefined,
+        { keepalive: true },
+      ).catch(() => undefined);
+      throw aborted();
+    }
     await pc.setRemoteDescription({ type: "answer", sdp: started.sdp });
   } catch (error) {
     close();
+    if (signal?.aborted) throw aborted();
     throw error instanceof VoiceCallError
       ? error
       : new VoiceCallError("The voice call could not be started.", { cause: error });

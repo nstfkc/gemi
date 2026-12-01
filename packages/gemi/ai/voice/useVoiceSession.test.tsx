@@ -68,11 +68,14 @@ class FakePeer {
 
 let requests: { url: string; method: string; body?: any; keepalive?: boolean }[] = [];
 let startStatus = 200;
+/** Set to hold the POST's answer until the test releases it. */
+let holdPost: Promise<void> | null = null;
 
 beforeEach(() => {
   pcs = [];
   requests = [];
   startStatus = 200;
+  holdPost = null;
   track = new FakeTrack();
   (globalThis as any).RTCPeerConnection = FakePeer;
   (globalThis as any).MediaStream = class {
@@ -95,6 +98,7 @@ beforeEach(() => {
       keepalive: init.keepalive,
     });
     if (init.method === "POST") {
+      if (holdPost) await holdPost;
       return startStatus === 200
         ? new Response(
             JSON.stringify({
@@ -239,6 +243,102 @@ describe("useVoiceSession", () => {
     await act(() => Promise.all([result.current.start(), result.current.start()]));
     expect(requests.filter((r) => r.method === "POST")).toHaveLength(1);
     expect(pcs).toHaveLength(1);
+  });
+
+  test("end() while connecting cancels the start, and hangs up the call the route created (#1412)", async () => {
+    let answer!: () => void;
+    holdPost = new Promise((resolve) => (answer = resolve));
+    const onEnd = vi.fn();
+    const onError = vi.fn();
+    const { result } = hook({ onEnd, onError });
+
+    let starting!: Promise<void>;
+    act(() => {
+      starting = result.current.start();
+    });
+    expect(result.current.status).toBe("connecting");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(requests.filter((r) => r.method === "POST")).toHaveLength(1);
+
+    await act(() => result.current.end());
+    // Over at once: the microphone and the connection are released.
+    expect(result.current.status).toBe("ended");
+    expect(track.stopped).toBe(true);
+    expect(pcs[0]!.closed).toBe(true);
+    expect(requests.filter((r) => r.method === "DELETE")).toHaveLength(0);
+
+    // The route answers: the call it created is hung up through it.
+    await act(async () => {
+      answer();
+      await starting;
+    });
+    const deletes = requests.filter((r) => r.method === "DELETE");
+    expect(deletes).toEqual([
+      { url: "/api/chat/voice/s1", method: "DELETE", body: undefined, keepalive: true },
+    ]);
+    expect(pcs[0]!.remote).toBeUndefined();
+    expect(result.current.status).toBe("ended");
+    expect(result.current.sessionId).toBeUndefined();
+    expect(result.current.error).toBeNull();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onEnd).toHaveBeenCalledOnce();
+  });
+
+  test("end() before the microphone is granted posts nothing", async () => {
+    let grant!: () => void;
+    (navigator.mediaDevices.getUserMedia as any).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          grant = () => resolve({ getAudioTracks: () => [track], getTracks: () => [track] });
+        }),
+    );
+    const onEnd = vi.fn();
+    const { result } = hook({ onEnd });
+    let starting!: Promise<void>;
+    act(() => {
+      starting = result.current.start();
+    });
+    await act(() => result.current.end());
+    expect(result.current.status).toBe("ended");
+
+    await act(async () => {
+      grant();
+      await starting;
+    });
+    expect(requests).toEqual([]);
+    expect(pcs).toHaveLength(0);
+    expect(track.stopped).toBe(true);
+    expect(result.current.error).toBeNull();
+    expect(onEnd).toHaveBeenCalledOnce();
+  });
+
+  test("start() after a cancelled start starts a new call", async () => {
+    let answer!: () => void;
+    holdPost = new Promise((resolve) => (answer = resolve));
+    const { result } = hook();
+    let first!: Promise<void>;
+    act(() => {
+      first = result.current.start();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await act(() => result.current.end());
+    holdPost = null;
+    await act(() => result.current.start());
+    expect(result.current.status).toBe("listening");
+    await act(async () => {
+      answer();
+      await first;
+    });
+    expect(result.current.status).toBe("listening");
+    expect(result.current.sessionId).toBe("s1");
+    expect(requests.filter((r) => r.method === "POST")).toHaveLength(2);
+    expect(requests.filter((r) => r.method === "DELETE")).toHaveLength(1);
+    expect(pcs[0]!.closed).toBe(true);
+    expect(pcs[1]!.closed).toBe(false);
   });
 
   test("unmounting ends the call", async () => {

@@ -252,6 +252,18 @@ export type VoiceBridgeParams<Body extends object = Record<string, unknown>> = {
   onToolCall?: (call: VoiceToolCallRecord, info: VoiceUsageInfo) => void | Promise<void>;
 };
 
+/** A call `VoiceBridge.endAll`'s line function is asked about. */
+export type VoiceBridgeSession = {
+  sessionId: string;
+  threadId: string;
+  callId?: string;
+  /** The body as this process last saw it (`setBody`, or the store's before
+   *  the last delegated turn). */
+  body: Record<string, unknown>;
+  /** Who delegated turns run as, as `VoiceBridge.start` was given it. */
+  user?: unknown;
+};
+
 export const DEFAULT_DELEGATE_NAME = "ask_agent";
 
 const DEFAULT_LIMITS = {
@@ -388,10 +400,45 @@ export class VoiceBridge<Body extends object = Record<string, unknown>> {
     return live.get(sessionId);
   }
 
-  /** Ends every call this process holds, e.g. on shutdown, with an optional
-   *  line ("Voice paused, tap to resume."). */
-  static async endAll(line?: string | null): Promise<void> {
-    await Promise.all([...live.values()].map((bridge) => bridge.end("hangup", line)));
+  /**
+   * Ends every call this process holds, e.g. on shutdown, with an optional
+   * line ("Voice paused, tap to resume."). A function picks each call's line,
+   * so it can be said in the caller's language:
+   *
+   *     await VoiceBridge.endAll(({ body }) => (body.locale === "de" ? "Pausiert." : "Paused."));
+   *
+   * A function that throws, or answers nothing, ends that call without a line.
+   */
+  static async endAll(
+    line?: string | null | ((session: VoiceBridgeSession) => string | null | undefined),
+  ): Promise<void> {
+    await Promise.all(
+      [...live.values()].map((bridge) => {
+        let said: string | null | undefined;
+        if (typeof line === "function") {
+          try {
+            said = line(bridge.sessionInfo());
+          } catch (error) {
+            console.error("[gemi/ai] VoiceBridge.endAll's line function threw.", error);
+            said = null;
+          }
+        } else {
+          said = line;
+        }
+        return bridge.end("hangup", said ?? null);
+      }),
+    );
+  }
+
+  /** What `endAll`'s line function is given about a call. */
+  private sessionInfo(): VoiceBridgeSession {
+    return {
+      sessionId: this.sessionId,
+      threadId: this.threadId,
+      callId: this.callId,
+      body: this.body as Record<string, unknown>,
+      user: this.params.user,
+    };
   }
 
   private constructor(params: VoiceBridgeParams<Body>) {
