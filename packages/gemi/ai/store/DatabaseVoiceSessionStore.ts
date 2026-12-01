@@ -149,9 +149,12 @@ export class DatabaseVoiceSessionStore implements VoiceSessionStore {
     return { deleted: affected(result) };
   }
 
-  /** `create`'s sweep: at most every `sweepEveryMs` per process, never fatal. */
+  /**
+   * `create`'s sweep: at most every `sweepEveryMs` per process, never fatal.
+   * Not inside the app's transaction, where a failed statement would abort it.
+   */
   private async sweepNow(): Promise<void> {
-    if (this.sweepEveryMs === 0) return;
+    if (this.sweepEveryMs === 0 || this.joinable()) return;
     const now = Date.now();
     if (now - this.lastSweep < this.sweepEveryMs) return;
     this.lastSweep = now;
