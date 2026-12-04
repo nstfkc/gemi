@@ -393,6 +393,20 @@ export class ApiRouteDispatcher {
     return { params, path };
   }
 
+  /**
+   * Hands `onRequestFail` an error a route caught and answered itself, so the
+   * app's error reporting sees it as it sees a handler's throw. `McpEndpoint`
+   * answers a tool's failure as an MCP result rather than a 500 (#1428). A
+   * hook that throws or rejects is logged; it never changes the response.
+   */
+  reportFailure(req: HttpRequest, err: unknown) {
+    try {
+      Promise.resolve(this.onRequestFail(req, err)).catch((hookErr) => console.error(hookErr));
+    } catch (hookErr) {
+      console.error(hookErr);
+    }
+  }
+
   async runRouteMiddleware(path: string, httpRequest: HttpRequest) {
     const routeHandler = this.flatRoutes[path];
     const middlewares = routeHandler[httpRequest.rawRequest.method].middleware;
