@@ -1,3 +1,34 @@
+# 0.254.0
+
+## McpEndpoint: a tool's `_meta` and static resources, for an MCP Apps UI (#1432)
+
+A tool of an `McpEndpoint` takes `_meta`, listed as written in `tools/list`,
+and the class takes `resources` beside `tools`: a URI to
+`{ name, title?, description?, mimeType, _meta?, offered?, read(context, req) }`.
+With resources, the endpoint declares the `resources` capability and answers
+`resources/list` and `resources/read`; an unknown URI, or one whose `offered`
+answers false, is `-32002 Resource not found`. That is what an MCP Apps UI
+needs: the tool's `_meta.ui.resourceUri` names a `ui://` resource whose HTML
+(MIME `text/html;profile=mcp-app`, `_meta.ui.csp`) the host renders.
+
+```ts
+tools = {
+  search: this.tool({ ..., _meta: { ui: { resourceUri: "ui://shop/card.html" } } }),
+};
+resources = {
+  "ui://shop/card.html": {
+    name: "card",
+    mimeType: "text/html;profile=mcp-app",
+    read: (shop) => renderCard(shop),
+  },
+};
+```
+
+A throw in `read` goes to `onRequestFail` like a tool's, and is answered as a
+500 `Internal error.`. Nothing changes for an endpoint without resources:
+`resources/list` and `resources/read` still answer `Method not found`. See
+[Resources and an MCP Apps UI](docs/mcp.md#resources-and-an-mcp-apps-ui).
+
 # 0.253.0
 
 ## Api routes outside `/api`: `unprefixedRouter` (#1426)

@@ -35,6 +35,9 @@ const DEFAULT_RATE_LIMIT = { limit: 600, window: 60 };
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 const TWIN = /^(GET|POST|PUT|PATCH|DELETE) (\/\S*)$/;
 const TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
+const RESOURCE_URI = /^[A-Za-z][A-Za-z0-9+.-]*:\S+$/;
+/** MCP's error for a URI the server has no resource at. */
+const RESOURCE_NOT_FOUND = -32002;
 
 /**
  * Who may call an `McpEndpoint`. Only `"anonymous"` for now: anyone, with no
@@ -78,6 +81,11 @@ export type McpEndpointTool<C, A = any> = {
   /** MCP's hints for a client. Advice, never a defence. */
   annotations?: McpToolAnnotations;
   /**
+   * The descriptor's `_meta`, listed as written in `tools/list`: an MCP Apps
+   * UI's `{ ui: { resourceUri: "ui://..." } }`, say (#1432).
+   */
+  _meta?: Record<string, unknown>;
+  /**
    * Whether this request offers the tool. Decides `tools/list` and
    * `tools/call` alike: a tool not offered is left out of the list, and a
    * call to it is answered as one to a tool that does not exist. Without it
@@ -113,6 +121,32 @@ export type McpEndpointTool<C, A = any> = {
    * answered as an error result that says only that the tool failed.
    */
   run: (args: A, call: McpEndpointCall<C>) => unknown | Promise<unknown>;
+};
+
+/**
+ * One static resource of an `McpEndpoint`, served at its URI by
+ * `resources/list` and `resources/read` (#1432): the HTML of an MCP Apps UI
+ * (`ui://...`, MIME `text/html;profile=mcp-app`, `_meta.ui.csp`), say.
+ */
+export type McpEndpointResource<C> = {
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType: string;
+  /** Listed in `resources/list` and answered with the contents of `resources/read`. */
+  _meta?: Record<string, unknown>;
+  /**
+   * Whether this request offers the resource, as a tool's `offered`: one not
+   * offered is left out of the list, and reading it is answered as reading a
+   * URI there is nothing at (-32002). Without it the resource is always offered.
+   */
+  offered?: (context: C, req: HttpRequest<any, any>) => boolean | Promise<boolean>;
+  /**
+   * The resource's text. Throw an `McpEndpointError` to answer a JSON-RPC
+   * error of your own; anything else thrown is reported and logged, and
+   * answered as an internal error.
+   */
+  read: (context: C, req: HttpRequest<any, any>) => string | Promise<string>;
 };
 
 /**
@@ -183,7 +217,8 @@ type ExplicitResult = {
  * The transport is Streamable HTTP, stateless: every POST is answered with
  * one JSON response. No session id is issued, no SSE stream is opened (a
  * progress token is ignored), and GET and DELETE answer 405. Both protocol
- * eras are spoken: `initialize`, `ping`, `tools/list`, `tools/call`, and the
+ * eras are spoken: `initialize`, `ping`, `tools/list`, `tools/call`,
+ * `resources/list` and `resources/read` (when there are `resources`), and the
  * 2026-07-28 stateless requests (`server/discover`, `_meta`).
  */
 export abstract class McpEndpoint<C = undefined> {
@@ -208,6 +243,13 @@ export abstract class McpEndpoint<C = undefined> {
 
   /** The tools, by name. */
   abstract tools: Record<string, McpEndpointTool<C>>;
+
+  /**
+   * Static resources, by URI (#1432). When there are any, the endpoint
+   * declares the `resources` capability and answers `resources/list` and
+   * `resources/read`; no subscriptions, templates or list changes.
+   */
+  resources?: Record<string, McpEndpointResource<C>>;
 
   /**
    * Once per POST, before the body is read: what this request's tools work
@@ -279,6 +321,29 @@ export abstract class McpEndpoint<C = undefined> {
         }
       } else if (limit !== undefined && !isBudget(limit)) {
         throw new Error(`${at}: rateLimit must be "METHOD /path" or { limit, window } in positive numbers.`);
+      }
+    }
+    if (this.resources !== undefined) {
+      if (!isObject(this.resources) || Array.isArray(this.resources)) {
+        throw new Error(`${where}: resources must be an object of resources, by URI.`);
+      }
+      for (const [uri, resource] of Object.entries(this.resources)) {
+        const at = `${where}: resource "${uri}"`;
+        if (!RESOURCE_URI.test(uri)) {
+          throw new Error(`${at}: the key must be a URI, like "ui://shop/card.html".`);
+        }
+        if (!isObject(resource) || typeof resource.read !== "function") {
+          throw new Error(`${at} needs a read().`);
+        }
+        if (typeof resource.name !== "string" || resource.name === "") {
+          throw new Error(`${at} needs a name.`);
+        }
+        if (typeof resource.mimeType !== "string" || resource.mimeType === "") {
+          throw new Error(`${at} needs a mimeType.`);
+        }
+        if (resource.offered !== undefined && typeof resource.offered !== "function") {
+          throw new Error(`${at}: offered must be a function.`);
+        }
       }
     }
     if (this.rateLimit !== undefined && this.rateLimit !== false && !isBudget(this.rateLimit)) {
@@ -403,7 +468,7 @@ export abstract class McpEndpoint<C = undefined> {
         const requested = params.protocolVersion;
         return {
           protocolVersion: (LEGACY_VERSIONS as readonly unknown[]).includes(requested) ? requested : LEGACY_VERSIONS[0],
-          capabilities: { tools: { listChanged: false } },
+          capabilities: { tools: { listChanged: false }, ...(this.hasResources() ? { resources: {} } : {}) },
           serverInfo: this.serverInfo(),
           ...(this.server?.instructions ? { instructions: this.server.instructions } : {}),
         };
@@ -412,7 +477,7 @@ export abstract class McpEndpoint<C = undefined> {
         if (!modern) break;
         return {
           supportedVersions: SUPPORTED_VERSIONS,
-          capabilities: { tools: {} },
+          capabilities: { tools: {}, ...(this.hasResources() ? { resources: {} } : {}) },
           ...(this.server?.instructions ? { instructions: this.server.instructions } : {}),
         };
       case "ping":
@@ -427,6 +492,17 @@ export abstract class McpEndpoint<C = undefined> {
       }
       case "tools/call":
         return await this.call(req, context, params, meta);
+      case "resources/list": {
+        if (!this.hasResources()) break;
+        const resources: Record<string, unknown>[] = [];
+        for (const [uri, resource] of Object.entries(this.resources!)) {
+          if (await this.offers(resource, context, req)) resources.push(resourceJson(uri, resource));
+        }
+        return modern ? { resources, ttlMs: 60_000, cacheScope: "private" } : { resources };
+      }
+      case "resources/read":
+        if (!this.hasResources()) break;
+        return await this.read(req, context, params);
     }
     throw new JsonRpcError(ErrorCode.MethodNotFound, `Method not found: ${method.slice(0, 100)}`);
   }
@@ -489,8 +565,51 @@ export abstract class McpEndpoint<C = undefined> {
     return toolResult(value);
   }
 
-  private async offers(tool: McpEndpointTool<C>, context: C, req: HttpRequest<any, any>) {
-    return tool.offered ? (await tool.offered(context, req)) === true : true;
+  private async read(
+    req: HttpRequest<any, any>,
+    context: C,
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const uri = params.uri;
+    const resource =
+      typeof uri === "string" && Object.hasOwn(this.resources!, uri) ? this.resources![uri] : undefined;
+    // A resource this host does not offer is answered as one there is none of.
+    if (!resource || !(await this.offers(resource, context, req))) {
+      throw new JsonRpcError(
+        RESOURCE_NOT_FOUND,
+        "Resource not found",
+        typeof uri === "string" ? { uri: uri.slice(0, 2048) } : undefined,
+      );
+    }
+    let text: unknown;
+    try {
+      text = await resource.read(context, req);
+      if (typeof text !== "string") {
+        throw new Error(`read() must answer a string, and answered ${text === null ? "null" : typeof text}.`);
+      }
+    } catch (error) {
+      if (error instanceof McpEndpointError || error instanceof JsonRpcError) throw error;
+      this.report(req, error);
+      console.error(`[gemi/mcp] ${this.checked}: resource "${uri}" failed:`, error);
+      throw new JsonRpcError(ErrorCode.InternalError, "Internal error.", undefined, 500);
+    }
+    return {
+      contents: [
+        { uri, mimeType: resource.mimeType, text, ...(resource._meta ? { _meta: resource._meta } : {}) },
+      ],
+    };
+  }
+
+  private hasResources() {
+    return this.resources !== undefined && Object.keys(this.resources).length > 0;
+  }
+
+  private async offers(
+    offer: { offered?: (context: C, req: HttpRequest<any, any>) => boolean | Promise<boolean> },
+    context: C,
+    req: HttpRequest<any, any>,
+  ) {
+    return offer.offered ? (await offer.offered(context, req)) === true : true;
   }
 
   /** The tool's budget: the seconds to wait when it is spent, else `null`. */
@@ -594,6 +713,18 @@ function toolJson(name: string, tool: McpEndpointTool<any>): Record<string, unkn
     ...(tool.annotations || tool.title
       ? { annotations: { ...(tool.title ? { title: tool.title } : {}), ...tool.annotations } }
       : {}),
+    ...(tool._meta ? { _meta: tool._meta } : {}),
+  };
+}
+
+function resourceJson(uri: string, resource: McpEndpointResource<any>): Record<string, unknown> {
+  return {
+    uri,
+    name: resource.name,
+    ...(resource.title ? { title: resource.title } : {}),
+    ...(resource.description ? { description: resource.description } : {}),
+    mimeType: resource.mimeType,
+    ...(resource._meta ? { _meta: resource._meta } : {}),
   };
 }
 

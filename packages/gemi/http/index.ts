@@ -47,6 +47,7 @@ export {
   type McpEndpointCall,
   type McpEndpointCaller,
   type McpEndpointTool,
+  type McpEndpointResource,
 } from "./McpEndpoint";
 export type { McpGrant, ProgressUpdate } from "./modelOriginated";
 export {
