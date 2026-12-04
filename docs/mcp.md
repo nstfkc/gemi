@@ -210,7 +210,42 @@ export class ShopMcp extends McpEndpoint<Shop> {
 - **Arguments.** An `s` schema is listed as JSON Schema and parses the arguments, and a failure is an error result the model can act on. A JSON Schema object is listed exactly as written and not checked, for a protocol that fixes its schemas in its own document. Either way the arguments must be an object.
 - **Results.** An object is `structuredContent`, with the same JSON as text. A string is text. `McpEndpoint.result(body, { isError: true })` is a business outcome (not found, invalid) as an error result, `structuredContent` included. Throw `McpEndpointError(code, message, { status, data, headers })` to answer a JSON-RPC error with that HTTP status instead. Anything else thrown is logged, and the client is only told that the tool failed.
 - **Errors and `onRequestFail`.** An unexpected error is handed to the api router's `onRequestFail` (the host group's own when it sets one) with the request, as a controller's throw is, before it is answered: a tool's `run` that throws something other than `McpEndpointError`, and anything else thrown while the message is dispatched (a tool's `offered`, a twin that is not a route), which answers a 500 `Internal error.`. The client's answer is unchanged, and a hook that throws is logged without changing it. An `McpEndpointError`, an unknown tool or method and a malformed request are answers, not failures, and are not reported. A throw in `context(req)` leaves the route like a controller's throw.
-- **Transport.** Streamable HTTP, stateless: one JSON response per POST. No session id is issued, no SSE stream is opened and a progress token is ignored. It speaks `initialize`, `ping`, `tools/list` and `tools/call`, plus the 2026-07-28 stateless requests (`server/discover`, `_meta`, the `Mcp-Method` and `Mcp-Name` headers checked against the body). Notifications answer 202, batches 400, a body that is not `application/json` 415, an unknown `MCP-Protocol-Version` 400. `maxBodyBytes` defaults to 1 MiB.
+- **Transport.** Streamable HTTP, stateless: one JSON response per POST. No session id is issued, no SSE stream is opened and a progress token is ignored. It speaks `initialize`, `ping`, `tools/list` and `tools/call`, `resources/list` and `resources/read` when it has [resources](#resources-and-an-mcp-apps-ui), plus the 2026-07-28 stateless requests (`server/discover`, `_meta`, the `Mcp-Method` and `Mcp-Name` headers checked against the body). Notifications answer 202, batches 400, a body that is not `application/json` 415, an unknown `MCP-Protocol-Version` 400. `maxBodyBytes` defaults to 1 MiB.
+
+### Resources and an MCP Apps UI
+
+An `McpEndpoint` can serve static resources beside its tools: `resources` maps a URI to `{ name, title?, description?, mimeType, _meta?, offered?, read(context, req) }`, where `read` answers the text. A tool's `_meta` is listed in `tools/list` exactly as written. Together they serve an [MCP Apps](https://modelcontextprotocol.io/extensions/apps) UI (`io.modelcontextprotocol/ui`): the tool's `_meta.ui.resourceUri` names a `ui://` resource, the host reads its HTML with `resources/read`, renders it in a sandboxed iframe and hands it the tool's result.
+
+```ts
+export class ShopMcp extends McpEndpoint<Shop> {
+  caller = "anonymous" as const;
+
+  tools = {
+    search_catalog: this.tool({
+      description: "Searches the catalog.",
+      inputSchema: s.object({ query: s.string() }),
+      _meta: { ui: { resourceUri: "ui://shop/product-card.html" } },
+      run: ({ query }, { context }) => context.search(query),
+    }),
+  };
+
+  resources = {
+    "ui://shop/product-card.html": {
+      name: "product-card",
+      mimeType: "text/html;profile=mcp-app",
+      _meta: { ui: { csp: { resourceDomains: ["https://cdn.example.com"] } } },
+      offered: (shop: Shop) => shop.hasCatalog,
+      read: (shop: Shop) => renderProductCard(shop),
+    },
+  };
+}
+```
+
+- **Capability.** `initialize` (and `server/discover`) declares `resources` only when the map is not empty. Without resources, `resources/list` and `resources/read` answer `-32601 Method not found`, as before.
+- **`resources/list`** lists the resources this host is offered, each with its `_meta`. `read` does not run for it.
+- **`resources/read`** answers `{ contents: [{ uri, mimeType, text, _meta? }] }`. A URI that is not in the map, or whose `offered(context, req)` answers false, answers `-32002 Resource not found` with `data: { uri }`, and its `read` does not run.
+- **Errors.** `read` follows a tool's path: an `McpEndpointError` is answered as the JSON-RPC error it names, and anything else thrown (or a `read` that answers no string) is handed to `onRequestFail`, logged and answered with a 500 `Internal error.`.
+- **Not served:** subscriptions, `listChanged`, resource templates and prompts.
 
 ### Rate limits of a public endpoint
 
