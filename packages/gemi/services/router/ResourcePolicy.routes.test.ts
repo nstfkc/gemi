@@ -181,7 +181,8 @@ describe("on view routes, a refusal renders the app's 404 view", () => {
   test("a navigation gets is404, so the client router shows the 404 view", async () => {
     for (const path of ["/pages/p2", "/guarded/p2"]) {
       const res = await navigate(path, "alice");
-      expect(res.status).toBe(200);
+      // The page load's status, as the document answers it (#1427).
+      expect(res.status).toBe(404);
       const text = await res.text();
       expect(JSON.parse(text.split("\n")[0]).is404).toBe(true);
       expect(text).not.toContain("Bob's page");
