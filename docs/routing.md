@@ -481,7 +481,7 @@ A page's address has no trailing slash. A document request for `/about/` (or `/a
 
 ### The 404 view
 
-`app/views/404.tsx` renders whenever a request has no page to show: a path no route matches, a missing record (`findUniqueOrThrow`, `FileNotFoundError`), a refusal (see [Authorization](./authorization.md)) or a gated [feature](./feature-flags.md). It gets the app stylesheet and its own CSS, like any view.
+`app/views/404.tsx` renders whenever a request has no page to show: a path no route matches, a missing record (`findUniqueOrThrow`, `FileNotFoundError`), a refusal (see [Authorization](./authorization.md)) or a gated [feature](./feature-flags.md). It gets the app stylesheet and its own CSS, like any view. The page's `.json` navigation data (`/<path>.json`, what the client router fetches) answers the same status as the page, `404` or `403`, with `is404` in it, so nothing probing a `.json` address reads a missing page as a `200`.
 
 It has no handler, so it reads what it needs from the request. `useLocation()` gives the path that was requested (without its locale segment) and its query, in the server render and after hydration:
 

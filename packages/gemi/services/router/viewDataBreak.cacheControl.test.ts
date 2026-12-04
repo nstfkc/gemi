@@ -165,7 +165,7 @@ describe("a break answered to a .json navigation", () => {
 
   test("a 403 refusal, answered as the 404 view (#726), is not cached either", async () => {
     const res = await request("/forbidden.json");
-    expect([res.status, res.headers.get("Cache-Control")]).toEqual([200, "no-store"]);
+    expect([res.status, res.headers.get("Cache-Control")]).toEqual([403, "no-store"]);
   });
 
   test("keeps a Cache-Control the breaker sets itself", async () => {

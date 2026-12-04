@@ -2,6 +2,20 @@
 export type RouteQueryPayload = [string, string, any];
 
 /**
+ * Whether a `.json` navigation response carries a page payload to render.
+ *
+ * A 2xx does, and so does the NDJSON envelope of a page that became the `404`
+ * view (an unmatched path, a missing record, a refusal): it answers the status
+ * the page load would, 404 or 403 (#1427), with `is404` in the envelope. Any
+ * other error (a request breaker's JSON body, a proxy's error page) does not.
+ */
+export function isRoutePayloadResponse(response: Response): boolean {
+  if (response.ok) return true;
+  const type = response.headers?.get?.("Content-Type") ?? "";
+  return type.startsWith("application/x-ndjson");
+}
+
+/**
  * Reads a navigation payload response (#290).
  *
  * The body is NDJSON: the first line is the envelope (route data, meta,
