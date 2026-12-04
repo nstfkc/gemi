@@ -21,7 +21,7 @@ import { PrefetchCache } from "./PrefetchCache";
 import { routeDataUrl } from "./helpers/routeDataUrl";
 import { splitLocalePrefix } from "../i18n/localePrefix";
 import { applyParams } from "../utils/applyParams";
-import { readSettledRoutePayload } from "./helpers/readRoutePayload";
+import { isRoutePayloadResponse, readSettledRoutePayload } from "./helpers/readRoutePayload";
 import { loadViewModule } from "./ComponentContext";
 import { otherBuild } from "./chunkLoadRecovery";
 import { ServerDataContext } from "./ServerDataProvider";
@@ -408,7 +408,7 @@ export const ClientRouterProvider = (
       });
       // Another build's data is not kept: the navigation fetches it again and
       // meets the mismatch there (#1056).
-      if (!response.ok || otherBuild(response, buildId)) {
+      if (!isRoutePayloadResponse(response) || otherBuild(response, buildId)) {
         return null;
       }
       // The settled aggregate: every streamed query result merged back into

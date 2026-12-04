@@ -1880,6 +1880,11 @@ export class ViewRouteDispatcher {
             ),
             {
               headers,
+              // The status the page load answers (#1427): a path no route
+              // has, a missing record or a refusal is not a 200 to whoever
+              // probes the `.json` address. The client router reads an NDJSON
+              // body whatever its status; `is404` is what it renders by.
+              status: currentPathName ? 200 : (refusedStatus ?? 404),
             },
           );
         }
