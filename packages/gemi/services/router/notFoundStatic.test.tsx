@@ -212,7 +212,7 @@ describe("a group's static notFound", () => {
   test("a .json navigation still answers the client's is404 envelope", async () => {
     const res = await app.fetch(new Request("http://acme.example.test/account/1.json"));
     const body = await (res as Response).text();
-    expect((res as Response).status).toBe(200);
+    expect((res as Response).status).toBe(404);
     expect(JSON.parse(body.split("\n")[0]).is404).toBe(true);
   });
 

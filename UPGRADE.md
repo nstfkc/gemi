@@ -15,6 +15,22 @@ api: { rootRouter: ShopHomeApiRouter, unprefixedRouter: ShopHomeRootApi },
 Nothing changes for an app that does not set it. See
 [API routes outside /api](docs/routing.md#api-routes-outside-api).
 
+# 0.252.0
+
+## A `.json` navigation to a missing page answers its status (#1427)
+
+A view's navigation data (`GET /<path>.json`, what the client router fetches)
+now answers the status the page load answers whenever the page renders the
+`404` view: `404` for a path no route matches, a missing record or a gated
+feature, and `403` for a permission refusal. It used to answer `200`, with
+`is404` in the body as the only sign, so anything probing a `.json` address
+(`/.well-known/<x>.json`) read a missing page as one that exists.
+
+The body is unchanged: the same NDJSON envelope with `is404: true`. The client
+router reads it whatever the status, so navigating to a missing page still
+shows the `404` view. Nothing to change in your app, unless your own code,
+tests or monitoring fetch `/<path>.json` and expect a `200` for a missing page.
+
 # 0.251.0
 
 ## The run in progress: `AgentRun.current()` (#1421)

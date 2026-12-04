@@ -2,7 +2,11 @@ import {
   PARTIAL_RENDER_HEADER,
   type PartialRenderInfo,
 } from "../../utils/partialRender";
-import { readRoutePayload, type RouteQueryPayload } from "./readRoutePayload";
+import {
+  isRoutePayloadResponse,
+  readRoutePayload,
+  type RouteQueryPayload,
+} from "./readRoutePayload";
 import { otherBuild } from "../chunkLoadRecovery";
 
 interface LoadRoutePayloadOptions {
@@ -72,7 +76,7 @@ export async function loadRoutePayload(
     return null;
   }
 
-  if (!response.ok || fromOtherBuild(response)) {
+  if (!isRoutePayloadResponse(response) || fromOtherBuild(response)) {
     return null;
   }
 
@@ -87,7 +91,7 @@ export async function loadRoutePayload(
   if (claimed && claimed.from !== renderedRoute()) {
     try {
       const full = await fetch(url);
-      if (full.ok) {
+      if (isRoutePayloadResponse(full)) {
         if (fromOtherBuild(full)) return null;
         return await readRoutePayload(full, onQueryPayload);
       }
