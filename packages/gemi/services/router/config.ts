@@ -17,6 +17,19 @@ export interface ApiRouteConfig {
   // does not carry.
   rootRouter: typeof ApiRouter;
 
+  /**
+   * An api router whose routes are served at their own path, outside `/api`
+   * (#1426): its `"/mcp": this.mcp(Endpoint)` answers `POST /mcp`, its
+   * `"/search": this.get(...)` answers `GET /search`. They are api routes in
+   * every other way: per-method handlers and middleware, CORS, the hooks
+   * below. A path one of them declares belongs to the api for every method
+   * (one it does not declare answers 405), ahead of the views; every other
+   * path still goes to the views. Its paths may not be under `/api`,
+   * `/assets` or `/__gemi__`. Not inherited by a `route.domains` group that
+   * brings its own `api`.
+   */
+  unprefixedRouter?: typeof ApiRouter;
+
   onRequestStart?: (req: HttpRequest) => void | Promise<void>;
   onRequestEnd?: (req: HttpRequest) => void | Promise<void>;
   onRequestFail?: (req: HttpRequest, error: any) => void | Promise<void>;
@@ -538,10 +551,10 @@ export function defineRouteConfig(config: RouteConfig): RouteConfig {
   return config;
 }
 
-// `rootRouter` / `root` have no defaults — the app must supply them.
+// `rootRouter` / `root` have no defaults — the app must supply them; `unprefixedRouter` is optional.
 export function apiRouteConfigDefaults(): Omit<
   Required<ApiRouteConfig>,
-  "rootRouter"
+  "rootRouter" | "unprefixedRouter"
 > {
   return {
     onRequestStart: () => {},

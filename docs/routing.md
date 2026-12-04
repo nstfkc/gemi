@@ -371,6 +371,28 @@ class PagesRouter extends ApiRouter {
 
 Both spellings work, `"/(builds)"` and `"(builds)/"`, and groups at several levels are all stripped. Two groups may answer different methods on the same path. Parentheses right after a `:param` are its URLPattern regex (`"/:id(\\d+)"`), not a group. The client's types (`CreateRPC`) already left groups out of the path; the server now serves the same path.
 
+### API routes outside `/api`
+
+Every route of `rootRouter` is served under `/api`. A route that must answer at its own path, such as an MCP endpoint at `POST /mcp` or a public `GET /search` an outside client calls, goes in a second api router, `unprefixedRouter`, next to `rootRouter` in `route.api` or in a [`route.domains` group's](./domains.md#api-routes-at-the-root-of-a-group) `api`:
+
+```typescript
+class PublicApiRouter extends ApiRouter {
+  routes = {
+    "/mcp": this.mcp(StoreMcp),                                      // POST /mcp; GET and DELETE 405
+    "/search": this.get(SearchController, "index").middleware(["rate-limit:60"]), // GET /search
+  };
+}
+
+// app/config/route.ts
+api: { rootRouter: AppApiRouter, unprefixedRouter: PublicApiRouter },
+```
+
+- They are api routes in every way but the prefix: per-method handlers, per-route and router middleware, `.cors()`, `onRequestStart`/`onRequestEnd`/`onRequestFail`, `req.routePath` (`"/search"`, which a `rate-limit` key reads), and an `McpEndpoint` tool's `rateLimit: "GET /search"` twin.
+- A path one of them declares is the api's for every method, ahead of the views: a method it does not declare answers `405` with `Allow`. Every other path still goes to the views. A view at the same path is never reached, so keep the two apart.
+- They are not served under `/api` too (`/api/search` stays a 404 unless `rootRouter` has it), and `CreateRPC`/`useQuery`, which call `/api`, do not see them.
+- A path under `/api`, `/assets` or `/__gemi__` fails the boot: it would never be reached, or would take a path gemi serves.
+- Global middleware and an uncaught error's 500 are shaped by the URL, as for a page: a global middleware's break answers its `view` payload, and the server's last-resort 500 is the HTML page rather than JSON. The route's own middleware and handlers answer as on any api route.
+
 ## ViewRouter
 
 A `ViewRouter` maps URLs to server-rendered React views. The string you pass to `this.view(...)` is the **view component name** (resolved against `app/views`), which is independent of the URL — you decide the mapping.

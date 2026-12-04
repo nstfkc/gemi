@@ -85,7 +85,11 @@ export class DomainRouter {
     this.resolver = new DomainResolver(domains);
 
     const build = (routers: DomainGroupRouters): DomainDispatchers => ({
-      api: routers.api ? new ApiRouteDispatcher({ ...config.api, ...routers.api }) : root.api,
+      // The root's hooks carry over, its unprefixed routes do not: they are
+      // the root api's paths, as its rootRouter is (#1426).
+      api: routers.api
+        ? new ApiRouteDispatcher({ ...config.api, unprefixedRouter: undefined, ...routers.api })
+        : root.api,
       view: routers.view ? new ViewRouteDispatcher({ ...config.view, ...routers.view }, config.auth) : root.view,
     });
     for (const group of domains.groups ?? []) {
