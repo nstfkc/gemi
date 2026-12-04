@@ -357,9 +357,19 @@ export abstract class McpEndpoint<C = undefined> {
       if (error instanceof JsonRpcError) {
         return json(errorResponse(id, error), error.status);
       }
+      this.report(req, error);
       console.error(`[gemi/mcp] ${this.checked} failed:`, error);
       return json(errorResponse(id, new JsonRpcError(ErrorCode.InternalError, "Internal error.")), 500);
     }
+  }
+
+  /**
+   * An unexpected error, answered here, goes to the api router's
+   * `onRequestFail` first (#1428): the one a controller's throw reaches, the
+   * host group's own when it has one.
+   */
+  private report(req: HttpRequest<any, any>, error: unknown) {
+    app(DOMAIN_ROUTER).dispatchers(req.domain).api.reportFailure(req, error);
   }
 
   private async dispatch(req: HttpRequest<any, any>, context: C, body: unknown): Promise<Response> {
@@ -472,6 +482,7 @@ export abstract class McpEndpoint<C = undefined> {
       });
     } catch (error) {
       if (error instanceof McpEndpointError || error instanceof JsonRpcError) throw error;
+      this.report(req, error);
       console.error(`[gemi/mcp] ${this.checked}: "${name}" failed:`, error);
       return { content: [{ type: "text", text: `"${name}" failed on the server.` }], isError: true };
     }
