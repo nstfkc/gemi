@@ -15,6 +15,20 @@ api: { rootRouter: ShopHomeApiRouter, unprefixedRouter: ShopHomeRootApi },
 Nothing changes for an app that does not set it. See
 [API routes outside /api](docs/routing.md#api-routes-outside-api).
 
+# 0.252.1
+
+## McpEndpoint reports unexpected errors to `onRequestFail` (#1428)
+
+An unexpected error inside an `McpEndpoint` now reaches the api router's
+`onRequestFail` (the host group's own when it sets one), with the request: a
+tool's `run` that throws something other than `McpEndpointError`, and any
+other throw while the message is dispatched (a tool's `offered`, say). Before,
+it was only logged. The client's answer is unchanged: an `isError` result for
+the tool, a 500 `Internal error.` otherwise.
+
+An app that catches and reports inside its own `run` and then rethrows can
+drop that, or it reports the error twice.
+
 # 0.252.0
 
 ## A `.json` navigation to a missing page answers its status (#1427)
