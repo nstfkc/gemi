@@ -8,7 +8,6 @@ import { Socket } from "node:net";
 import type { RunnableDevEnvironment, ViteDevServer } from "vite";
 
 import type { App } from "../app";
-import { isApiPath } from "../services/router/apiPath";
 import { renderErrorPage } from "./renderErrorPage";
 import { createDevStyles } from "./styles";
 import type { Instrumentation } from "./types";
@@ -270,7 +269,7 @@ export function createDevFetch(
 
   return async (req) => {
     const { pathname } = new URL(req.url);
-    const errorResponse = (err: any): Response => {
+    const errorResponse = async (err: any): Promise<Response> => {
       // Errors thrown *while handling a request* (a controller throwing, a
       // failing view import, ...) never hit `httpDev`'s module-load hooks,
       // so surface them here: forward to the overlay for any already-open
@@ -280,7 +279,8 @@ export function createDevFetch(
       vite.ssrFixStacktrace?.(err);
       sendErrorToClient(err);
 
-      if (isApiPath(pathname)) {
+      // A path an `unprefixedRouter` declares is the api's too (#1434).
+      if (await app.servesApi(req)) {
         return new Response(
           JSON.stringify({
             error: stringEraRefusal("server_error", err?.message ?? String(err), 500),
@@ -369,7 +369,7 @@ export function createDevFetch(
           cssManifest: {},
         });
       } catch (err: any) {
-        return errorResponse(err);
+        return await errorResponse(err);
       }
     };
 

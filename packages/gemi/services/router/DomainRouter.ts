@@ -1,5 +1,6 @@
 import { ApiRouteDispatcher } from "./ApiRouteDispatcher";
 import { ViewRouteDispatcher } from "./ViewRouteDispatcher";
+import { isApiPath } from "./apiPath";
 import {
   DomainResolver,
   FALLBACK_GROUP,
@@ -195,6 +196,24 @@ export class DomainRouter {
     const host = url.searchParams.get("domain");
     const allowed = host ? await this.resolver.allows(host, req) : false;
     return new Response(null, { status: allowed ? 200 : 404 });
+  }
+
+  /**
+   * Whether `req` is answered by the api: a path under `/api`, or one its
+   * host group's `unprefixedRouter` declares (#1426). What shapes a global
+   * middleware's break and the server's last-resort 500 (#1434), with the
+   * same rule `App.fetch` routes by. The host is resolved only when some
+   * group declares the path, so a page or a file costs nothing more.
+   */
+  async servesApi(req: Request): Promise<boolean> {
+    const { pathname } = new URL(req.url);
+    if (isApiPath(pathname)) {
+      return true;
+    }
+    if (!Array.from(this.groups.values()).some((group) => group.api.servesUnprefixed(pathname))) {
+      return false;
+    }
+    return (await this.route(req))?.api.servesUnprefixed(pathname) ?? false;
   }
 
   /** The dispatchers of `domain`'s group; the root's for `null`. */

@@ -29,10 +29,16 @@ const GENERIC_500_HTML = `<!DOCTYPE html>
   </body>
 </html>`;
 
+/**
+ * `api` is whether the api answers the request: `app.servesApi(req)`, which
+ * counts a path an `unprefixedRouter` declares (#1434). Without it, the
+ * pathname decides, `/api` alone.
+ */
 export function unhandledErrorResponse(
   err: unknown,
   pathname: string,
   onException?: (error: Error) => void,
+  api: boolean = isApiPath(pathname),
 ): Response {
   // `onException` is the report, and the default one `App` installs is a
   // `console.error`, so logging here as well printed every failure twice
@@ -57,7 +63,7 @@ export function unhandledErrorResponse(
     }
   }
 
-  if (isApiPath(pathname)) {
+  if (api) {
     return new Response(
       JSON.stringify({ error: stringEraRefusal("server_error", "Internal Server Error", 500) }),
       {
