@@ -374,7 +374,7 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
         });
       }
     } catch (err) {
-      return unhandledErrorResponse(err, pathname, app.onException);
+      return unhandledErrorResponse(err, pathname, app.onException, await app.servesApi(req));
     }
   }
 
@@ -417,8 +417,8 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
       // The app's global middleware goes in front of the static handler as well
       // as the router, so it can refuse `/assets/*` too.
       const res = await instrumentation(req, (req) =>
-        app.withGlobalMiddleware(req, requestHandler, (err) =>
-          unhandledErrorResponse(err, new URL(req.url).pathname, app.onException),
+        app.withGlobalMiddleware(req, requestHandler, async (err) =>
+          unhandledErrorResponse(err, new URL(req.url).pathname, app.onException, await app.servesApi(req)),
         ),
       );
       // Applied at the very edge, after instrumentation, so every HTML response

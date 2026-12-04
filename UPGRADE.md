@@ -29,6 +29,19 @@ A throw in `read` goes to `onRequestFail` like a tool's, and is answered as a
 `resources/list` and `resources/read` still answer `Method not found`. See
 [Resources and an MCP Apps UI](docs/mcp.md#resources-and-an-mcp-apps-ui).
 
+## A declared unprefixed path answers the api's 500 and break (#1434)
+
+A path an `unprefixedRouter` declares (#1426) is now an api path for the
+server's last-resort 500 and for a global middleware's break, as `/api` is:
+an uncaught error there (a controller's throw, a throw in an `McpEndpoint`'s
+`context(req)` on `POST /mcp`) answers the JSON 500 instead of the HTML page,
+and a global middleware's break answers its `api` payload instead of its
+`view` one. Paths no `unprefixedRouter` of the host's group declares are
+unchanged.
+
+A rewrite in front of the app that moved such a path onto its `/api` twin
+only to get JSON errors can be dropped.
+
 # 0.253.0
 
 ## Api routes outside `/api`: `unprefixedRouter` (#1426)
