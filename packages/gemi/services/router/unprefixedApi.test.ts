@@ -186,8 +186,30 @@ describe("a group's unprefixedRouter", () => {
   test("answers 405 with Allow for a method its path does not declare", async () => {
     const res = await fetchApp("https://zone.test/search", { method: "POST" });
     expect(res.status).toBe(405);
-    expect(res.headers.get("Allow")).toBe("GET");
+    expect(res.headers.get("Allow")).toBe("GET, HEAD");
     expect(ran).toEqual([]);
+  });
+
+  test("answers HEAD on a GET route with the GET route's status and headers, and no body", async () => {
+    const res = await fetchApp("https://zone.test/search?q=shoes", {
+      method: "HEAD",
+      headers: { "x-forwarded-for": "198.51.100.11" },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toContain("application/json");
+    expect(await res.text()).toBe("");
+    // GET's middleware ran, as for GET.
+    expect(ran).toEqual(["search"]);
+  });
+
+  test("leaves HEAD under /api as it was: a plain GET route there has no HEAD", async () => {
+    expect((await fetchApp("https://zone.test/api/who", { method: "HEAD" })).status).toBe(404);
+  });
+
+  test("answers HEAD on a path with no GET with 405", async () => {
+    const res = await fetchApp("https://zone.test/boom", { method: "HEAD" });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("Allow")).toBe("POST");
   });
 
   test("hands a handler's throw to the group api's onRequestFail", async () => {

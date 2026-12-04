@@ -388,7 +388,7 @@ api: { rootRouter: AppApiRouter, unprefixedRouter: PublicApiRouter },
 ```
 
 - They are api routes in every way but the prefix: per-method handlers, per-route and router middleware, `.cors()`, `onRequestStart`/`onRequestEnd`/`onRequestFail`, `req.routePath` (`"/search"`, which a `rate-limit` key reads), and an `McpEndpoint` tool's `rateLimit: "GET /search"` twin.
-- A path one of them declares is the api's for every method, ahead of the views: a method it does not declare answers `405` with `Allow`. Every other path still goes to the views. A view at the same path is never reached, so keep the two apart.
+- A path one of them declares is the api's for every method, ahead of the views: a method it does not declare answers `405` with `Allow`. A `HEAD` to a `GET` route runs that route (its middleware included) and answers its status and headers without the body. Under `/api`, only a stream route answers `HEAD`. Every other path still goes to the views. A view at the same path is never reached, so keep the two apart.
 - They are not served under `/api` too (`/api/search` stays a 404 unless `rootRouter` has it), and `CreateRPC`/`useQuery`, which call `/api`, do not see them.
 - A path under `/api`, `/assets` or `/__gemi__` fails the boot: it would never be reached, or would take a path gemi serves.
 - Global middleware and an uncaught error's 500 are shaped by the URL, as for a page: a global middleware's break answers its `view` payload, and the server's last-resort 500 is the HTML page rather than JSON. The route's own middleware and handlers answer as on any api route.

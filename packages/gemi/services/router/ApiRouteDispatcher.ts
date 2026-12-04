@@ -405,6 +405,11 @@ export class ApiRouteDispatcher {
       // The app's routes alone: gemi's own (`/auth`, `/__gemi__`) stay under `/api`.
       this.flatRoutes = createFlatApiRoutes({ "/": config.rootRouter });
       assertUnprefixedPaths(Object.keys(this.flatRoutes));
+      // A HEAD to a GET route runs the GET route, answered without its body,
+      // as HTTP has it: these paths are called by clients outside the app.
+      for (const methods of Object.values(this.flatRoutes)) {
+        if (methods.GET && !methods.HEAD) methods.HEAD = methods.GET;
+      }
       return;
     }
 
@@ -636,7 +641,14 @@ export class ApiRouteDispatcher {
     }
 
     const cors = routeHandler[req.method].cors;
-    const response = await this.dispatchRoute(req, params, path, carried);
+    let response = await this.dispatchRoute(req, params, path, carried);
+    // The GET route a HEAD ran outside `/api` (see the constructor): its
+    // status and headers, no body. Bun.serve would drop it; an in-process
+    // caller of `App.fetch` must not get it either.
+    if (!this.underApi && req.method === "HEAD" && response.body) {
+      void response.body.cancel().catch(() => {});
+      response = new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }
     // Every answer the route gives — the handler's, a middleware's refusal,
     // a policy denial, a 404 for a missing record — carries the policy's
     // headers, so the browser shows the status instead of a CORS failure.
