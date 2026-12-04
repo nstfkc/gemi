@@ -530,7 +530,8 @@ export abstract class McpEndpoint<C = undefined> {
    */
   private twinLimits(req: HttpRequest<any, any>, name: string, method: string, path: string) {
     const api = app(DOMAIN_ROUTER).dispatchers(req.domain).api;
-    const route = api.flatRoutes[path]?.[method];
+    // Under `/api` first, then the group's routes outside it (#1426).
+    const route = api.flatRoutes[path]?.[method] ?? api.unprefixed?.flatRoutes[path]?.[method];
     if (!route) {
       throw new Error(
         `${this.checked}: tool "${name}" spends the rate limits of ${method} ${path}, and this host's api has no such route. Name the route by its full path, without /api.`,

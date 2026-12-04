@@ -193,9 +193,13 @@ export class App {
         const unknown = new Response("Unknown host", { status: 404 });
         return outcome ? outcome.apply(unknown) : unknown;
       }
+      // `/api`, then the paths the group's `unprefixedRouter` declares, ahead
+      // of its views (#1426), then the views.
       const result = isApiPath(url.pathname)
         ? await dispatchers.api.handleApiRequest(req, carried)
-        : await dispatchers.view.handleViewRequest(req, carried);
+        : dispatchers.api.servesUnprefixed(url.pathname)
+          ? await dispatchers.api.unprefixed!.handleApiRequest(req, carried)
+          : await dispatchers.view.handleViewRequest(req, carried);
       if (!outcome) {
         return result;
       }

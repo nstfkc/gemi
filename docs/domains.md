@@ -133,6 +133,27 @@ domains: {
 
 A named group can also be `custom.group` itself, which gives an app a domain family that only `custom.resolve` reaches. Without one, a `:param` group with `exists: () => false` was the workaround.
 
+### Api routes at the root of a group
+
+A group's api lives under `/api`, and every other path goes to its views. When a host must answer a method-scoped address at its root, say `POST /mcp` for an MCP client and `GET /search` for a catalog search, give the group's `api` an `unprefixedRouter` ([API routes outside `/api`](./routing.md#api-routes-outside-api)):
+
+```typescript
+class ShopHomeRootApi extends ApiRouter {
+  routes = {
+    "/mcp": this.mcp(ShopHomeMcp).middleware(["rate-limit:120"]), // POST /mcp; GET and DELETE 405
+    "/search": this.get(SearchController, "index").middleware(["rate-limit:60"]), // GET /search
+  };
+}
+
+{
+  name: "shop-home",
+  api: { rootRouter: ShopHomeApiRouter, unprefixedRouter: ShopHomeRootApi },
+  view: { rootRouter: ShopHomeViewRouter },
+}
+```
+
+The group's `/api` routes, its views at every other path and the tenant hosts of `:shop` are unchanged. A group that brings its own `api` does not inherit the root `route.api`'s `unprefixedRouter`; a group that shares the root's api serves it too.
+
 ## Reading the domain in a handler
 
 `req.domain` holds what the host said. `domain.params` is kept apart from `req.params`, which only ever holds the path's params:

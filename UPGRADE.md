@@ -1,3 +1,20 @@
+# 0.253.0
+
+## Api routes outside `/api`: `unprefixedRouter` (#1426)
+
+New on `route.api` and on a `route.domains` group's `api`: `unprefixedRouter`,
+an `ApiRouter` whose routes are served at their own path instead of under
+`/api`, ahead of the views. A host can now answer `POST /mcp` and `GET /search`
+at its root with the method handling and middleware of an api route, without
+a file route that branches on the method or an edge rewrite:
+
+```ts
+api: { rootRouter: ShopHomeApiRouter, unprefixedRouter: ShopHomeRootApi },
+```
+
+Nothing changes for an app that does not set it. See
+[API routes outside /api](docs/routing.md#api-routes-outside-api).
+
 # 0.252.1
 
 ## McpEndpoint reports unexpected errors to `onRequestFail` (#1428)
