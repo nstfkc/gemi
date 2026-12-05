@@ -114,25 +114,27 @@ const snippets = {
     }`,
   mutations: `
     export async function f() {
+      // usePost declares the route's answer, as its 0.255.0 declarations did
+      // (#1441); useMutation keeps \`| undefined\`.
       const created = await usePost("/created").trigger();
-      assert<Equal<typeof created, { a: number } | undefined>>();
+      assert<Equal<typeof created, { a: number }>>();
       const ctrl = await usePost("/ctrl").trigger();
-      assert<Equal<typeof ctrl, { id: string; created: boolean } | undefined>>();
+      assert<Equal<typeof ctrl, { id: string; created: boolean }>>();
       const stored = await usePost("/items").trigger();
-      assert<Equal<typeof stored, { id: string } | undefined>>();
+      assert<Equal<typeof stored, { id: string }>>();
       const updated = await useMutation("PUT", "/items/:id", { params: { id: "1" } }).trigger();
       assert<Equal<typeof updated, { id: string } | undefined>>();
     }`,
   otherBodies: `
     export async function f() {
       const beacon = await usePost("/beacon").trigger();
-      assert<Equal<typeof beacon, null | undefined>>();
+      assert<Equal<typeof beacon, null>>();
       assert<Equal<Awaited<ReturnType<typeof Query.instant<"/plain-text">>>, string>>();
       // A redirect is followed by the client's fetch, so it is no data of the route's.
       const form = await usePost("/form").trigger();
-      assert<Equal<typeof form, { ok: boolean } | undefined>>();
+      assert<Equal<typeof form, { ok: boolean }>>();
       const only = await usePost("/only-redirect").trigger();
-      assert<Equal<typeof only, undefined>>();
+      assert<Equal<typeof only, never>>();
     }`,
   badRedirectStatus: `
     export function f() {

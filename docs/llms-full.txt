@@ -7405,6 +7405,10 @@ function ProductList({ storeId, products }) {
 - a `cancel()`;
 - a request superseded by a newer `trigger` from the same hook.
 
+`useMutation` and `useUpload` declare that type. `usePost`, `usePut`, `usePatch` and `useDelete`
+declare `Promise<T>`, with `T` the route's answer, so TypeScript doesn't force the check on them;
+their `trigger` still resolves `undefined` in the cases above.
+
 A failed request does not reject, so `onClick={() => trigger()}` and `<Form>` never produce an
 unhandled rejection. Narrow the result before reading from it:
 
