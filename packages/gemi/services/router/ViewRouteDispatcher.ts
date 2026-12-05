@@ -1746,11 +1746,11 @@ export class ViewRouteDispatcher {
           }
         }
 
-        // The direction the page's locale is written in, settled with the
-        // locale itself: the layout's `htmlAttributes.dir`, `useDirection()`
-        // and the `dir` translations isolate interpolated values under all
-        // read it, so the server and the hydrating browser agree on it, and
-        // `translation.directions` reaches the browser without shipping config.
+        // The direction the page's locale is written in, settled once the
+        // locale is. The layout's `htmlAttributes.dir`, `useDirection()` and
+        // the bidi isolation of interpolated values all read it, so the server
+        // and the hydrating browser agree, and `translation.directions`
+        // reaches the browser without shipping the config.
         i18n = {
           ...i18n,
           dir: translator.direction(i18n.currentLocale ?? i18n.defaultLocale),
