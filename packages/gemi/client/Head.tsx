@@ -1,7 +1,9 @@
 import type { MetaAlternate, MetaTag } from "../http/Metadata";
 import { type ReactNode, useContext } from "react";
 import { ServerDataContext } from "./ServerDataProvider";
-import { resolveHtmlAttributes } from "./htmlAttributes";
+import { resolveHtmlAttributes, textDirection, type HtmlAttributes } from "./htmlAttributes";
+import type { TextDirection } from "../i18n/direction";
+import { setDocumentDirection } from "./useDirection";
 import { fontFaceRules, fontPreloads } from "./fonts";
 import { applyDocumentNonce, useCspNonce } from "./cspNonce";
 
@@ -54,10 +56,71 @@ let notranslateRemoved = false;
 /** Whether a navigation has set `<html>` attributes from metadata. */
 let htmlAttributesApplied = false;
 
-export function updateMeta(meta: any, locale?: string | null) {
+/** The locale the page on screen rendered in; browser only. */
+let documentLocale: string | null | undefined;
+
+/**
+ * @internal The first page's locale, and whether its response set `<html>`
+ * attributes, recorded by the router as it renders: `<Head />` records the
+ * latter too, but a layout may not render it.
+ */
+export function rememberDocumentLocale(
+  locale: string | null | undefined,
+  setHtmlAttributes = false,
+) {
+  if (typeof window === "undefined" || documentLocale !== undefined) return;
+  documentLocale = locale ?? null;
+  if (setHtmlAttributes) htmlAttributesApplied = true;
+}
+
+/**
+ * A navigation into another locale moves `<html lang dir>` along when the
+ * layout spread `htmlAttributes` (it carries the locale the page was in): the
+ * root layout stays mounted across client navigations, so its props never
+ * re-render, and a switch to Arabic would otherwise keep `dir="ltr"`.
+ */
+function followsLocaleChange(locale: string | null | undefined): boolean {
+  const previous = documentLocale;
+  documentLocale = locale ?? null;
+  return (
+    !htmlAttributesApplied &&
+    Boolean(previous) &&
+    Boolean(locale) &&
+    locale !== previous &&
+    document.documentElement.getAttribute("lang") === previous
+  );
+}
+
+function applyHtmlAttributes(
+  htmlAttributes: HtmlAttributes | null | undefined,
+  locale: string | null | undefined,
+  localeDir: TextDirection | null | undefined,
+  apply: boolean,
+) {
+  const resolved = resolveHtmlAttributes(htmlAttributes, locale, localeDir);
+  if (apply) {
+    htmlAttributesApplied = true;
+    for (const [name, value] of Object.entries(resolved)) {
+      if (typeof value === "string") {
+        document.documentElement.setAttribute(name, value);
+      }
+    }
+  }
+  setDocumentDirection(
+    resolved.dir === "auto" ? (localeDir ?? textDirection(locale)) : resolved.dir,
+  );
+}
+
+export function updateMeta(meta: any, locale?: string | null, localeDir?: TextDirection | null) {
+  const localeChanged = followsLocaleChange(locale);
   // A partially rendered response whose segments set no metadata sends none —
-  // what is on the page belongs to the segments that were skipped.
+  // what is on the page belongs to the segments that were skipped. Only a
+  // locale change still moves `<html lang dir>` and `useDirection()`, unless a
+  // skipped segment's `Meta.htmlAttributes` owns them.
   if (!meta) {
+    if (!htmlAttributesApplied) {
+      applyHtmlAttributes(null, locale, localeDir, localeChanged);
+    }
     return;
   }
   const { title, description, htmlAttributes, canonical, alternates, fonts, robots, translate, tags } = meta;
@@ -77,15 +140,14 @@ export function updateMeta(meta: any, locale?: string | null) {
     notranslateRemoved = false;
   }
   // A page that set `<html>` attributes gets them; after one, a page that set
-  // none goes back to its locale's. A layout that never asked keeps its own.
-  if (htmlAttributes || htmlAttributesApplied) {
-    htmlAttributesApplied = true;
-    for (const [name, value] of Object.entries(resolveHtmlAttributes(htmlAttributes, locale))) {
-      if (typeof value === "string") {
-        document.documentElement.setAttribute(name, value);
-      }
-    }
-  }
+  // none goes back to its locale's. A layout that never asked keeps its own,
+  // unless it follows the locale and the locale changed.
+  applyHtmlAttributes(
+    htmlAttributes,
+    locale,
+    localeDir,
+    Boolean(htmlAttributes) || htmlAttributesApplied || localeChanged,
+  );
   // The links and robots tag `<Head />` rendered from metadata, and only
   // those: a layout's own `<link>`s and `<meta>`s are left alone.
   document.head

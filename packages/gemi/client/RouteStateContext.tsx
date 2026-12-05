@@ -32,6 +32,8 @@ export type PageData = {
     defaultLocale?: string;
     /** The IANA zone dates are formatted in, resolved on the server. */
     timeZone?: string;
+    /** The direction the locale is written in, resolved on the server. */
+    dir?: "ltr" | "rtl";
   };
   prefetchedData: Record<string, unknown>;
   breadcrumbs: any;

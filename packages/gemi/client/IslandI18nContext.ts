@@ -1,5 +1,6 @@
 import { type Context, createContext, useContext } from "react";
 import { useRouteData } from "./useRouteData";
+import { textDirection, type TextDirection } from "../i18n/direction";
 
 /**
  * The page's i18n, as much of it as an island on a static page gets (#1095):
@@ -11,6 +12,8 @@ export interface IslandI18n {
   defaultLocale?: string;
   /** The IANA zone dates are formatted in, resolved on the server. */
   timeZone?: string;
+  /** The direction the locale is written in, resolved on the server. */
+  dir?: "ltr" | "rtl";
 }
 
 /** The key the island runtime (`h`) finds this context under. */
@@ -39,4 +42,18 @@ export function usePageI18n(): IslandI18n | undefined {
   const { i18n } = useRouteData();
   const island = useContext(IslandI18nContext);
   return i18n ?? island ?? undefined;
+}
+
+/**
+ * @internal The direction `locale` is written in on this page: the one the
+ * server resolved (with the app's `translation.directions`) when `locale` is
+ * the page's own, else derived from the tag.
+ */
+export function pageDirection(
+  i18n: IslandI18n | undefined,
+  locale: string | null | undefined,
+): TextDirection {
+  const pageLocale = i18n?.currentLocale ?? i18n?.defaultLocale;
+  if (i18n?.dir && (!locale || locale === pageLocale)) return i18n.dir;
+  return textDirection(locale ?? pageLocale);
 }

@@ -257,7 +257,7 @@ export function createStaticRenderCollector(
   // Read through getters so the collector learns whether any island needed
   // the page's i18n: in an app without a locale, a page whose islands read
   // none of it is left as it was.
-  for (const key of ["currentLocale", "defaultLocale", "timeZone"] as const) {
+  for (const key of ["currentLocale", "defaultLocale", "timeZone", "dir"] as const) {
     Object.defineProperty(collector.i18n, key, {
       enumerable: true,
       get() {
@@ -276,11 +276,12 @@ export function createStaticRenderCollector(
  */
 export function islandI18nPayload(collector: StaticRenderCollector): IslandI18nPayload | undefined {
   if (!collector.i18nUsed && !collector.localeAware) return undefined;
-  const { currentLocale, defaultLocale, timeZone } = collector.i18n;
+  const { currentLocale, defaultLocale, timeZone, dir } = collector.i18n;
   return {
     ...(currentLocale ? { currentLocale } : {}),
     ...(defaultLocale ? { defaultLocale } : {}),
     ...(timeZone ? { timeZone } : {}),
+    ...(dir ? { dir } : {}),
     ...(collector.dictionaries.length > 0 ? { dictionaries: collector.dictionaries } : {}),
   };
 }

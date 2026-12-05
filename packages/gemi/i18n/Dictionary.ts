@@ -56,7 +56,9 @@ export class Dictionary<T extends Translations> {
         `Translation not found for ${String(key)} in ${String(locale)}`,
       );
     }
-    return parseTranslation(this.dictionary[key][locale], params ?? {});
+    return parseTranslation(this.dictionary[key][locale], params ?? {}, {
+      dir: Lang.direction(String(locale)),
+    });
   }
 
   /**
@@ -90,6 +92,8 @@ export class Dictionary<T extends Translations> {
       throw new Error(`Translation not found for ${String(locale)}`);
     }
 
-    return parseTranslation(content[locale], params ?? {});
+    return parseTranslation(content[locale], params ?? {}, {
+      dir: Lang.direction(String(locale)),
+    });
   }
 }
