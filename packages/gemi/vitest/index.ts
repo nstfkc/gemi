@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import type { Plugin } from "vite";
 import {
   CUSTOM_REQUEST_FILTER,
@@ -37,7 +38,19 @@ export function gemiRequestPlugin(): Plugin {
       if (path.includes("/node_modules/") || !CUSTOM_REQUEST_FILTER.test(path)) {
         return null;
       }
-      return { code: await customRequestParser(code), map: null };
+      // Follows the file's imports, through Vite's resolver (aliases included),
+      // to tell request classes from types. Falls back to Bun's resolver.
+      const context = this as { resolve?: Function } | undefined;
+      const resolve = async (specifier: string, importer: string) => {
+        const resolved = await context?.resolve?.(specifier, importer, {
+          skipSelf: true,
+        });
+        if (resolved?.id && !resolved.external) {
+          return resolved.id as string;
+        }
+        return (globalThis as any).Bun?.resolveSync?.(specifier, dirname(importer));
+      };
+      return { code: await customRequestParser(code, { path, resolve }), map: null };
     },
   };
 }
