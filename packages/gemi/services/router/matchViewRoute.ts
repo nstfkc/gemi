@@ -10,7 +10,8 @@ export interface ViewRouteMatch {
 
 /**
  * First route whose pattern matches `pathname`. `flatViewRoutes` is ordered
- * least-specific-first, so this is insertion order, not a best match.
+ * most-specific-first (`compareRouteSpecificity`), so the first match is the
+ * best one: `/s/:slug/order/:id` before `/s/:slug/:path*`.
  */
 export function matchViewRoute(
   flatViewRoutes: FlatViewRoutes,

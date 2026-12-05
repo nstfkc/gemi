@@ -21,6 +21,7 @@ import { PrefetchCache } from "./PrefetchCache";
 import { routeDataUrl } from "./helpers/routeDataUrl";
 import { splitLocalePrefix } from "../i18n/localePrefix";
 import { applyParams } from "../utils/applyParams";
+import { compareRouteSpecificity } from "../utils/routeSpecificity";
 import { isRoutePayloadResponse, readSettledRoutePayload } from "./helpers/readRoutePayload";
 import { loadViewModule } from "./ComponentContext";
 import { otherBuild } from "./chunkLoadRecovery";
@@ -184,13 +185,7 @@ export const ClientRouterProvider = (
           candidates.push(route);
         }
       }
-      const sortedCandidates = candidates.sort((a, b) => {
-        const x = a.split("/").length + a.split(":").length;
-        const y = b.split("/").length + b.split(":").length;
-        return x - y;
-      });
-
-      return (sortedCandidates ?? [])[0];
+      return candidates.sort(compareRouteSpecificity)[0];
     },
     [routeManifest],
   );

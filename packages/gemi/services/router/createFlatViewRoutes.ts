@@ -1,5 +1,6 @@
 import type { HttpRequest } from "../../http";
 import type { StaticViewOptions, ViewRoutes } from "../../http/ViewRouter";
+import { compareRouteSpecificity } from "../../utils/routeSpecificity";
 
 export type ViewRouteExec = (req: HttpRequest<any, any>) => any; // TODO: fix type
 
@@ -144,10 +145,6 @@ export function createFlatViewRoutes(routes: ViewRoutes) {
   }
 
   return Object.fromEntries(
-    Object.entries(flatRoutes).sort(([a], [b]) => {
-      const x = a.split("/").length + a.split(":").length;
-      const y = b.split("/").length + b.split(":").length;
-      return x - y;
-    }),
+    Object.entries(flatRoutes).sort(([a], [b]) => compareRouteSpecificity(a, b)),
   );
 }
