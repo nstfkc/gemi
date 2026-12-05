@@ -124,6 +124,7 @@ Redirect.external("https://stripe.com/checkout/...");
 - `Lang.locale()` — the active locale for this request (falls back to the default locale outside a request).
 - `Lang.getDefaultLocale()` — the configured default locale.
 - `Lang.getSupportedLocales()` — the configured list of supported locales.
+- `Lang.direction(locale?)` — `"ltr"` or `"rtl"` for the request's locale (or the one given), honouring `translation.directions`.
 - `Lang.setLocale(locale?)` — persists the locale in the `i18n-locale` cookie (validated against supported locales) and returns the resolved locale.
 
 ```typescript

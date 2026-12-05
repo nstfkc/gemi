@@ -21,6 +21,14 @@ export { translate } from "./translate";
 export { negotiateLocale, resolveLocale } from "./resolveLocale";
 export type { DictionaryTranslations, LocaleStrings } from "./dictionaryShape";
 export {
+  textDirection,
+  isolate,
+  hasRtlCharacters,
+  FSI,
+  PDI,
+  type TextDirection,
+} from "./direction";
+export {
   createFormatter,
   isValidTimeZone,
   DEFAULT_TIME_ZONE,

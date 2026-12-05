@@ -113,6 +113,20 @@ export class App {
   }
 
   /**
+   * Whether the api answers `req`: a path under `/api`, or one its host
+   * group's `unprefixedRouter` declares (#1426). The servers shape their
+   * last-resort 500 by it (#1434). A host that fails to resolve falls back
+   * to the path alone, so the 500 is always answered.
+   */
+  public async servesApi(req: Request): Promise<boolean> {
+    try {
+      return await this.kernel.run.call(this.kernel, () => this.kernel.domains().servesApi(req));
+    } catch {
+      return isApiPath(new URL(req.url).pathname);
+    }
+  }
+
+  /**
    * How the servers serve static files to `req`'s host (#1015): whether the
    * files copied out of `public/` are served, and whether a miss under
    * `/assets` reaches the routes, and whether `/assets` files are sent with
@@ -193,9 +207,13 @@ export class App {
         const unknown = new Response("Unknown host", { status: 404 });
         return outcome ? outcome.apply(unknown) : unknown;
       }
+      // `/api`, then the paths the group's `unprefixedRouter` declares, ahead
+      // of its views (#1426), then the views.
       const result = isApiPath(url.pathname)
         ? await dispatchers.api.handleApiRequest(req, carried)
-        : await dispatchers.view.handleViewRequest(req, carried);
+        : dispatchers.api.servesUnprefixed(url.pathname)
+          ? await dispatchers.api.unprefixed!.handleApiRequest(req, carried)
+          : await dispatchers.view.handleViewRequest(req, carried);
       if (!outcome) {
         return result;
       }

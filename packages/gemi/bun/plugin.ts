@@ -18,7 +18,7 @@ export function gemiPlugin(): BunPlugin {
     setup(build) {
       build.onLoad({ filter: CUSTOM_REQUEST_FILTER }, async (args) => {
         const source = await Bun.file(args.path).text();
-        const contents = await customRequestParser(source);
+        const contents = await customRequestParser(source, { path: args.path });
         return {
           contents,
           loader: args.path.endsWith(".tsx") ? "tsx" : "ts",

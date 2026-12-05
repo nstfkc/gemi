@@ -12,7 +12,7 @@ import { LoggingRouter } from "../logging/LoggingRouter";
 import { MiddlewareRegistry } from "../middleware/MiddlewareRegistry";
 import { apiRouteConfigDefaults, type ApiRouteConfig } from "./config";
 import { createFlatApiRoutes, type FlatApiRoutes } from "./createFlatApiRoutes";
-import { ViewRouteDispatcher } from "./ViewRouteDispatcher";
+import { isReservedAssetPath, ViewRouteDispatcher } from "./ViewRouteDispatcher";
 import { Translator } from "../../i18n/Translator";
 import { app } from "../../foundation/app";
 import { markModelOriginated } from "../../http/modelOriginated";
@@ -22,7 +22,7 @@ import { ormContext } from "../../orm/context";
 import { Log } from "../../facades/Log";
 import { isPolicyDeniedError, isRecordNotFoundError } from "../../orm/errors";
 import { decodePathParams } from "../../utils/apiUrl";
-import { apiPath } from "./apiPath";
+import { apiPath, isApiPath } from "./apiPath";
 import { notFoundResponse } from "./notFound";
 import { policyDeniedResponse } from "./policyDenied";
 import { type NormalizedCorsPolicy, isPreflight, preflightResponse, withCorsPolicy } from "../../http/corsPolicy";
@@ -334,21 +334,91 @@ export function isDevelopmentServer() {
   return process.env.NODE_ENV === "development";
 }
 
+/**
+ * An `unprefixedRouter` path that would never be reached, or would take a
+ * path gemi serves, fails the boot: `/api` goes to the prefixed api,
+ * `/assets` is the client build's and `/__gemi__` is gemi's own (#1426).
+ */
+function assertUnprefixedPaths(paths: string[]) {
+  const bad = paths.filter((path) => isApiPath(path) || isReservedAssetPath(path) || path === "/__gemi__" || path.startsWith("/__gemi__/"));
+  if (bad.length > 0) {
+    throw new Error(
+      `unprefixedRouter path${bad.length > 1 ? "s" : ""} ${bad.map((path) => `"${path}"`).join(", ")} ` +
+        `cannot be served outside /api: /api is the prefixed api's, /assets the client build's and /__gemi__ gemi's own. ` +
+        `Move ${bad.length > 1 ? "them" : "it"} to rootRouter, or to another path.`,
+    );
+  }
+}
+
+/** The first route of `flatRoutes` that matches `routePath`, and its decoded params. */
+function matchApiRoute(flatRoutes: FlatApiRoutes, routePath: string) {
+  let params: Record<string, any> = {};
+  let path: string;
+  for (const [_path] of Object.entries(flatRoutes)) {
+    try {
+      const pattern = new URLPattern({ pathname: _path });
+      const match = pattern.exec({ pathname: routePath });
+      if (match) {
+        const decoded = decodePathParams(match.pathname.groups);
+        // The first matching route owns the request, even if its captures are malformed.
+        if (!decoded) break;
+        path = _path;
+        params = decoded;
+        break;
+      }
+    } catch (err) {
+      console.error(err);
+      // Do something
+    }
+  }
+  return { params, path };
+}
+
 export class ApiRouteDispatcher {
   static token = "router.api";
 
   flatRoutes: FlatApiRoutes = {};
 
+  /**
+   * The `unprefixedRouter`'s routes (#1426), served at their own path outside
+   * `/api` by a dispatcher of their own with this one's hooks. `null` without
+   * one, and on that dispatcher itself.
+   */
+  readonly unprefixed: ApiRouteDispatcher | null = null;
+
+  /** Whether this dispatcher serves paths under `/api` (the usual one) or outside it. */
+  private readonly underApi: boolean;
+
   private readonly onRequestStart: NonNullable<ApiRouteConfig["onRequestStart"]>;
   private readonly onRequestEnd: NonNullable<ApiRouteConfig["onRequestEnd"]>;
   private readonly onRequestFail: NonNullable<ApiRouteConfig["onRequestFail"]>;
 
-  constructor(config: ApiRouteConfig) {
+  constructor(config: ApiRouteConfig, options: { unprefixed?: boolean } = {}) {
     const defaults = apiRouteConfigDefaults();
 
     this.onRequestStart = config.onRequestStart ?? defaults.onRequestStart;
     this.onRequestEnd = config.onRequestEnd ?? defaults.onRequestEnd;
     this.onRequestFail = config.onRequestFail ?? defaults.onRequestFail;
+    this.underApi = !options.unprefixed;
+
+    if (options.unprefixed) {
+      // The app's routes alone: gemi's own (`/auth`, `/__gemi__`) stay under `/api`.
+      this.flatRoutes = createFlatApiRoutes({ "/": config.rootRouter });
+      assertUnprefixedPaths(Object.keys(this.flatRoutes));
+      // A HEAD to a GET route runs the GET route, answered without its body,
+      // as HTTP has it: these paths are called by clients outside the app.
+      for (const methods of Object.values(this.flatRoutes)) {
+        if (methods.GET && !methods.HEAD) methods.HEAD = methods.GET;
+      }
+      return;
+    }
+
+    if (config.unprefixedRouter) {
+      this.unprefixed = new ApiRouteDispatcher(
+        { ...config, rootRouter: config.unprefixedRouter, unprefixedRouter: undefined },
+        { unprefixed: true },
+      );
+    }
 
     this.flatRoutes = createFlatApiRoutes({
       "/": config.rootRouter,
@@ -367,30 +437,32 @@ export class ApiRouteDispatcher {
   }
 
   public getRouteHandlerAndParams(req: Request) {
-    const url = new URL(req.url);
+    return matchApiRoute(this.flatRoutes, apiPath(new URL(req.url).pathname));
+  }
 
-    const routePath = apiPath(url.pathname);
+  /**
+   * Whether `pathname`, outside `/api`, is a path of `unprefixedRouter`'s
+   * routes, so the api answers it rather than the views (#1426). Any method:
+   * the path is the api's, and a method it does not declare answers 405.
+   */
+  public servesUnprefixed(pathname: string): boolean {
+    return Boolean(
+      this.unprefixed && !isApiPath(pathname) && matchApiRoute(this.unprefixed.flatRoutes, pathname).path,
+    );
+  }
 
-    let params: Record<string, any> = {};
-    let path: string;
-    for (const [_path] of Object.entries(this.flatRoutes)) {
-      try {
-        const pattern = new URLPattern({ pathname: _path });
-        const match = pattern.exec({ pathname: routePath });
-        if (match) {
-          const decoded = decodePathParams(match.pathname.groups);
-          // The first matching route owns the request, even if its captures are malformed.
-          if (!decoded) break;
-          path = _path;
-          params = decoded;
-          break;
-        }
-      } catch (err) {
-        console.error(err);
-        // Do something
-      }
+  /**
+   * Hands `onRequestFail` an error a route caught and answered itself, so the
+   * app's error reporting sees it as it sees a handler's throw. `McpEndpoint`
+   * answers a tool's failure as an MCP result rather than a 500 (#1428). A
+   * hook that throws or rejects is logged; it never changes the response.
+   */
+  reportFailure(req: HttpRequest, err: unknown) {
+    try {
+      Promise.resolve(this.onRequestFail(req, err)).catch((hookErr) => console.error(hookErr));
+    } catch (hookErr) {
+      console.error(hookErr);
     }
-    return { params, path };
   }
 
   async runRouteMiddleware(path: string, httpRequest: HttpRequest) {
@@ -566,6 +638,16 @@ export class ApiRouteDispatcher {
       }
     }
 
+    // Outside `/api`, the path is this dispatcher's for every method, so one
+    // its routes do not declare is a 405 rather than the api's 404 (#1426).
+    if (!this.underApi && routeHandler && !routeHandler[req.method]) {
+      const allow = Object.keys(routeHandler).filter((method) => method !== "OPTIONS");
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: allow.join(", "), "Cache-Control": "no-store" },
+      });
+    }
+
     if (!routeHandler || !routeHandler[req.method]) {
       return new Response(JSON.stringify({ error: refusal("not_found", "Not found", 404) }), {
         status: 404,
@@ -573,7 +655,14 @@ export class ApiRouteDispatcher {
     }
 
     const cors = routeHandler[req.method].cors;
-    const response = await this.dispatchRoute(req, params, path, carried);
+    let response = await this.dispatchRoute(req, params, path, carried);
+    // The GET route a HEAD ran outside `/api` (see the constructor): its
+    // status and headers, no body. Bun.serve would drop it; an in-process
+    // caller of `App.fetch` must not get it either.
+    if (!this.underApi && req.method === "HEAD" && response.body) {
+      void response.body.cancel().catch(() => {});
+      response = new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }
     // Every answer the route gives — the handler's, a middleware's refusal,
     // a policy denial, a 404 for a missing record — carries the policy's
     // headers, so the browser shows the status instead of a CORS failure.

@@ -25,12 +25,10 @@ import { RecordNotFoundError } from "../../orm/errors";
  * indistinguishable from one that was never defined — status, view and
  * component tree together.
  *
- * **The `.json` navigation answers 200, not 404, and that is the point.**
- * `loadRoutePayload` returns null for any non-ok response and the caller
- * "leaves the current route on screen" — so a 404 status there would leave the
- * browser sitting on the previous page, which is the bug #614 describes rather
- * than a fix for it. The 404 travels as `is404` in the envelope, which is
- * exactly how an unmatched path and a gated route already reach the client.
+ * The `.json` navigation answers 404 too (#1427), with `is404` in the
+ * envelope. `loadRoutePayload` reads an NDJSON envelope whatever its status,
+ * so the client renders the 404 view rather than staying on the previous page
+ * (the bug #614 describes).
  */
 
 process.env.SECRET ??= "record-not-found-view-test-secret";
@@ -133,11 +131,11 @@ describe("a loader whose record does not exist", () => {
     expect(html).toContain('"is404":true');
   });
 
-  test("answers a client navigation 200 with is404, not a 404 status", async () => {
-    // A 404 here would make `loadRoutePayload` return null and the client would
-    // stay on the page it was already showing.
+  test("answers a client navigation 404 with is404, as the page load", async () => {
+    // `loadRoutePayload` reads an NDJSON envelope whatever its status, so the
+    // client renders the 404 view rather than staying where it was (#1427).
     const res = await navigate("/pages/nope.json");
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
     const body = await res.json();
     expect(body.is404).toBe(true);
   });
@@ -173,7 +171,7 @@ describe("a view middleware whose record does not exist", () => {
 
   test("answers a client navigation with is404", async () => {
     const res = await navigate("/workspace.json");
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
     expect((await res.json()).is404).toBe(true);
   });
 });

@@ -160,7 +160,8 @@ async function page(path: string, headers: Record<string, string> = {}) {
  */
 async function expectRefusedNavigation(res: Response) {
   const text = await res.text();
-  expect(res.status).toBe(200);
+  // The page load's 403, with the 404 view in the envelope (#1427).
+  expect(res.status).toBe(403);
   expect(JSON.parse(text.split("\n")[0]).is404).toBe(true);
   expect(text).not.toMatch(/Order|policy/);
 }

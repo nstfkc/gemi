@@ -1,4 +1,5 @@
 import { Translator } from "../i18n/Translator";
+import { textDirection, type TextDirection } from "../i18n/direction";
 import { RequestContext } from "../http/requestContext";
 import { Facade } from "./Facade";
 
@@ -41,6 +42,23 @@ export class Lang extends Facade {
   static timeZone() {
     const translator = this.getFacadeRoot();
     return translator.detectTimeZone(RequestContext.getStore()?.req);
+  }
+
+  /**
+   * The direction the current request's locale is written in, `"ltr"` or
+   * `"rtl"` — the `dir` the page renders `<html>` with unless
+   * `Meta.htmlAttributes` says otherwise. For an email or a PDF built on the
+   * server. Outside a booted app (a script, a unit test), the locale's own
+   * direction.
+   */
+  static direction(locale: string = Lang.locale()): TextDirection {
+    let translator: Translator;
+    try {
+      translator = this.getFacadeRoot();
+    } catch {
+      return textDirection(locale);
+    }
+    return translator.direction(locale);
   }
 
   /**

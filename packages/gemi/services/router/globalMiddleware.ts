@@ -63,7 +63,8 @@ const passThrough: GlobalMiddlewareOutcome = {
  * before a user was known.
  *
  * A break answers the way the same break from a route middleware would for
- * that url: the api's JSON for `/api`, the `.json` navigation's body for view
+ * that url: the api's JSON for `/api` and for a path an `unprefixedRouter`
+ * of the host's group declares (#1434), the `.json` navigation's body for view
  * data, and the page response otherwise, static files included. A policy
  * denial is the same 403 the dispatchers give. Anything else is thrown, and
  * the caller answers it as the server's 500.
@@ -75,7 +76,7 @@ export async function runGlobalMiddleware(req: Request): Promise<GlobalMiddlewar
   }
 
   const { pathname } = new URL(req.url);
-  const isApi = isApiPath(pathname);
+  const isApi = await servedByApi(req, pathname);
   const httpRequest = new HttpRequest(req, {}, isApi ? "api" : "view", "");
 
   return await RequestContext.run(httpRequest, async () => {
@@ -149,6 +150,26 @@ function isViewDataRequest(pathname: string): boolean {
   return app(DomainRouter)
     .viewDispatchers()
     .every((view) => isViewDataPath(view.flatViewRoutes, pathname));
+}
+
+/**
+ * Whether the api answers `req`: `/api`, or a path its host group's
+ * `unprefixedRouter` declares (#1434), so a break there is the api's JSON.
+ * A host that fails to resolve is left to the router, which asks again and
+ * fails the same way; here it only means the page shape.
+ */
+async function servedByApi(req: Request, pathname: string): Promise<boolean> {
+  if (isApiPath(pathname)) {
+    return true;
+  }
+  if (!app().config.get("route.api")) {
+    return false;
+  }
+  try {
+    return await app(DomainRouter).servesApi(req);
+  } catch {
+    return false;
+  }
 }
 
 /** `privateWhenSettingCookies` on a response, whose headers may be immutable. */

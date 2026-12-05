@@ -27,7 +27,7 @@ export type {
   RetryDelayOption,
 } from "./retryPolicy";
 export { useMutation, useDelete, usePatch, usePost, usePut, useUpload } from "./useMutation";
-export type { InvalidationKey, MutationCallConfig, MutationConcurrency } from "./useMutation";
+export type { InvalidationKey, MutationCallConfig, MutationConcurrency, MutationResult } from "./useMutation";
 export { useMutate } from "./useMutate";
 export { useInvalidate } from "./useInvalidate";
 export { fetchBlob, fetchText } from "./fetchFile";
@@ -175,6 +175,8 @@ export { useDictionary } from "./useDictionary";
 export { defineDictionary, type DictionaryHandle } from "../i18n/defineDictionary";
 export { useLocale } from "./useLocale";
 export { useFormatter } from "./useFormatter";
+export { useDirection } from "./useDirection";
+export { isolate, type TextDirection } from "../i18n/direction";
 export type { Formatter, DateInput } from "../i18n/formatter";
 
 // Open Graph

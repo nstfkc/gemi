@@ -223,6 +223,23 @@ export type VoiceBridgeParams<Body extends object = Record<string, unknown>> = {
   /** A note for the voice when `setBody` changes the body ("The user selected
    *  the hero section."). */
   contextNote?: (body: Body) => string | null | undefined;
+  /**
+   * The body of one spoken request's turn, from what was said: a `tone` hint,
+   * the item the request is about. Called before each delegated request's
+   * `startTurn` with the latest session body (a copy), the request's text and
+   * the session. What it answers is that turn's body only: the session body
+   * is unchanged, and the next request starts from it again. The answer goes
+   * through `startTurn` like any body, so `authorizeRequest` still checks it
+   * and `trailingContext`, `context()` and the tools see it. Not called for
+   * `answer_question`'s answers. When it throws (or answers something that is
+   * not an object), the turn runs on the session body, and the first failure
+   * of the call is logged.
+   */
+  turnBody?: (params: {
+    body: Body;
+    text: string;
+    session: VoiceBridgeSession;
+  }) => Body | Promise<Body>;
   /** After each response, with its usage. Throw `VoiceHangup` to end the call.
    *  Hooks run in order, off the event loop: a slow one does not delay the
    *  call's tool handling. */
@@ -250,6 +267,18 @@ export type VoiceBridgeParams<Body extends object = Record<string, unknown>> = {
   /** After each `tools` call, in the same hook chain as `onUsage`. Throw
    *  `VoiceHangup` to end the call. */
   onToolCall?: (call: VoiceToolCallRecord, info: VoiceUsageInfo) => void | Promise<void>;
+};
+
+/** A call `VoiceBridge.endAll`'s line function is asked about. */
+export type VoiceBridgeSession = {
+  sessionId: string;
+  threadId: string;
+  callId?: string;
+  /** The body as this process last saw it (`setBody`, or the store's before
+   *  the last delegated turn). */
+  body: Record<string, unknown>;
+  /** Who delegated turns run as, as `VoiceBridge.start` was given it. */
+  user?: unknown;
 };
 
 export const DEFAULT_DELEGATE_NAME = "ask_agent";
@@ -377,6 +406,8 @@ export class VoiceBridge<Body extends object = Record<string, unknown>> {
   private tickTimer?: ReturnType<typeof setInterval>;
   private resolveEnded!: (summary: VoiceSummary) => void;
   private closingWaiter?: (event: RealtimeEvent) => void;
+  /** `turnBody` has thrown once on this call: later failures are not logged. */
+  private turnBodyFailed = false;
 
   /** Starts the bridge on a call that has been created. */
   static start<Body extends object>(params: VoiceBridgeParams<Body>): VoiceBridge<Body> {
@@ -388,10 +419,45 @@ export class VoiceBridge<Body extends object = Record<string, unknown>> {
     return live.get(sessionId);
   }
 
-  /** Ends every call this process holds, e.g. on shutdown, with an optional
-   *  line ("Voice paused, tap to resume."). */
-  static async endAll(line?: string | null): Promise<void> {
-    await Promise.all([...live.values()].map((bridge) => bridge.end("hangup", line)));
+  /**
+   * Ends every call this process holds, e.g. on shutdown, with an optional
+   * line ("Voice paused, tap to resume."). A function picks each call's line,
+   * so it can be said in the caller's language:
+   *
+   *     await VoiceBridge.endAll(({ body }) => (body.locale === "de" ? "Pausiert." : "Paused."));
+   *
+   * A function that throws, or answers nothing, ends that call without a line.
+   */
+  static async endAll(
+    line?: string | null | ((session: VoiceBridgeSession) => string | null | undefined),
+  ): Promise<void> {
+    await Promise.all(
+      [...live.values()].map((bridge) => {
+        let said: string | null | undefined;
+        if (typeof line === "function") {
+          try {
+            said = line(bridge.sessionInfo());
+          } catch (error) {
+            console.error("[gemi/ai] VoiceBridge.endAll's line function threw.", error);
+            said = null;
+          }
+        } else {
+          said = line;
+        }
+        return bridge.end("hangup", said ?? null);
+      }),
+    );
+  }
+
+  /** What `endAll`'s line function is given about a call. */
+  private sessionInfo(): VoiceBridgeSession {
+    return {
+      sessionId: this.sessionId,
+      threadId: this.threadId,
+      callId: this.callId,
+      body: this.body as Record<string, unknown>,
+      user: this.params.user,
+    };
   }
 
   private constructor(params: VoiceBridgeParams<Body>) {
@@ -648,7 +714,7 @@ export class VoiceBridge<Body extends object = Record<string, unknown>> {
     try {
       const waited = new Set<string>();
       await this.waitForThread(waited);
-      const body = await this.latestBody();
+      const body = await this.turnBodyFor(job, await this.latestBody());
       // Looked for again: a typed message may have started while the body was
       // read. The window left is the one `find` takes.
       while (!job.stopRequested && (await this.waitForThread(waited))) {
@@ -816,6 +882,29 @@ export class VoiceBridge<Body extends object = Record<string, unknown>> {
     const record = await store.get(this.sessionId).catch(() => null);
     if (record) this.body = record.body as Body;
     return this.body;
+  }
+
+  /** A spoken request's own body (`turnBody`), or the session's. */
+  private async turnBodyFor(job: Job, body: Body): Promise<Body> {
+    const hook = this.params.turnBody;
+    const text = job.turn.text;
+    if (!hook || typeof text !== "string") return body;
+    try {
+      const copy = { ...body };
+      const session = { ...this.sessionInfo(), body: copy as Record<string, unknown> };
+      const own = await hook({ body: copy, text, session });
+      if (own && typeof own === "object" && !Array.isArray(own)) return own;
+      throw new TypeError("turnBody must answer an object.");
+    } catch (error) {
+      if (!this.turnBodyFailed) {
+        this.turnBodyFailed = true;
+        console.error(
+          "[gemi/ai] the voice turnBody threw; the request runs on the session body.",
+          error,
+        );
+      }
+      return body;
+    }
   }
 
   private async follow(turn: AgentTurn): Promise<void> {

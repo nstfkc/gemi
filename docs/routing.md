@@ -403,6 +403,28 @@ class PagesRouter extends ApiRouter {
 
 Both spellings work, `"/(builds)"` and `"(builds)/"`, and groups at several levels are all stripped. Two groups may answer different methods on the same path. Parentheses right after a `:param` are its URLPattern regex (`"/:id(\\d+)"`), not a group. The client's types (`CreateRPC`) already left groups out of the path; the server now serves the same path.
 
+### API routes outside `/api`
+
+Every route of `rootRouter` is served under `/api`. A route that must answer at its own path, such as an MCP endpoint at `POST /mcp` or a public `GET /search` an outside client calls, goes in a second api router, `unprefixedRouter`, next to `rootRouter` in `route.api` or in a [`route.domains` group's](./domains.md#api-routes-at-the-root-of-a-group) `api`:
+
+```typescript
+class PublicApiRouter extends ApiRouter {
+  routes = {
+    "/mcp": this.mcp(StoreMcp),                                      // POST /mcp; GET and DELETE 405
+    "/search": this.get(SearchController, "index").middleware(["rate-limit:60"]), // GET /search
+  };
+}
+
+// app/config/route.ts
+api: { rootRouter: AppApiRouter, unprefixedRouter: PublicApiRouter },
+```
+
+- They are api routes in every way but the prefix: per-method handlers, per-route and router middleware, `.cors()`, `onRequestStart`/`onRequestEnd`/`onRequestFail`, `req.routePath` (`"/search"`, which a `rate-limit` key reads), and an `McpEndpoint` tool's `rateLimit: "GET /search"` twin.
+- A path one of them declares is the api's for every method, ahead of the views: a method it does not declare answers `405` with `Allow`. A `HEAD` to a `GET` route runs that route (its middleware included) and answers its status and headers without the body. Under `/api`, only a stream route answers `HEAD`. Every other path still goes to the views. A view at the same path is never reached, so keep the two apart.
+- They are not served under `/api` too (`/api/search` stays a 404 unless `rootRouter` has it), and `CreateRPC`/`useQuery`, which call `/api`, do not see them.
+- A path under `/api`, `/assets` or `/__gemi__` fails the boot: it would never be reached, or would take a path gemi serves.
+- Global middleware and the server's last-resort 500 treat them as api paths too: a global middleware's break answers its `api` payload, and an uncaught error (a controller's throw, a throw in an `McpEndpoint`'s `context(req)`) answers the same JSON 500 as under `/api`. A path no `unprefixedRouter` of the host's group declares is still a page.
+
 ## ViewRouter
 
 A `ViewRouter` maps URLs to server-rendered React views. The string you pass to `this.view(...)` is the **view component name** (resolved against `app/views`), which is independent of the URL — you decide the mapping.
@@ -513,7 +535,7 @@ A page's address has no trailing slash. A document request for `/about/` (or `/a
 
 ### The 404 view
 
-`app/views/404.tsx` renders whenever a request has no page to show: a path no route matches, a missing record (`findUniqueOrThrow`, `FileNotFoundError`), a refusal (see [Authorization](./authorization.md)) or a gated [feature](./feature-flags.md). It gets the app stylesheet and its own CSS, like any view.
+`app/views/404.tsx` renders whenever a request has no page to show: a path no route matches, a missing record (`findUniqueOrThrow`, `FileNotFoundError`), a refusal (see [Authorization](./authorization.md)) or a gated [feature](./feature-flags.md). It gets the app stylesheet and its own CSS, like any view. The page's `.json` navigation data (`/<path>.json`, what the client router fetches) answers the same status as the page, `404` or `403`, with `is404` in it, so nothing probing a `.json` address reads a missing page as a `200`.
 
 It has no handler, so it reads what it needs from the request. `useLocation()` gives the path that was requested (without its locale segment) and its query, in the server render and after hydration:
 

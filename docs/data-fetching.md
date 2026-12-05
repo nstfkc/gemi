@@ -739,7 +739,7 @@ These hooks return:
 
 | field | description |
 | --- | --- |
-| `trigger(input?, call?)` | Fire the request. `input` may be a typed JSON body or a `FormData`; `call` is `{ onSuccess?, onError? }` for this call alone (see [Several requests at once](#several-requests-at-once-concurrency)). Resolves to the response body, or `undefined` when there is none (see below). A failed request does not reject. |
+| `trigger(input?, call?)` | Fire the request. `input` may be a typed JSON body or a `FormData`; `call` is `{ params?, onSuccess?, onError? }` for this call alone (see [Route params per call](#route-params-per-call) and [Several requests at once](#several-requests-at-once-concurrency)). Resolves to the response body, or `undefined` when there is none (see below). A failed request does not reject. |
 | `trigger.formData(fd)` | Convenience for submitting a `FormData`. |
 | `data` | The response body after success. |
 | `error` | A `MutationError` on failure (see below). |
@@ -758,6 +758,46 @@ takes the same `timeout` prop.
 `updates` writes the answer into other queries without a refetch; see
 [Writing a mutation's answer into a query](#writing-a-mutations-answer-into-a-query-updates).
 
+### Route params per call
+
+The hook's `params` are fixed when it is created. When the item is picked at
+click time, such as a button on each row of a list, pass the params to `trigger`
+instead:
+
+```tsx
+import { usePost } from "gemi/client";
+
+function ProductList({ storeId, products }) {
+  const { trigger } = usePost(
+    "/stores/:storeId/products/:productId/pictures",
+    { params: { storeId } },
+    { concurrency: "parallel", invalidates: ["/products/:productId"] },
+  );
+
+  return products.map((product) => (
+    <button
+      key={product.id}
+      onClick={() => trigger({ prompt: "on a table" }, { params: { productId: product.id } })}
+    >
+      Draw a picture of {product.name}
+    </button>
+  ));
+}
+```
+
+- The call's `params` are merged over the hook's, which are merged over the
+  current route's: the call wins, and the params it doesn't name come from the
+  hook. They apply to that call only; the next call starts from the hook's again.
+- They are typed from the route: only its param names compile.
+- They also fill `:param` segments in that call's `invalidates` keys and
+  `updates` paths, so the queries refreshed are the ones for the item the call
+  was about.
+- `loading`, `error` and `data` are still per hook. Use `concurrency: "parallel"`
+  when calls for different items may overlap, so each one resolves its own
+  answer; in the default latest-wins mode a newer call for another item
+  supersedes the older one.
+- `useUpload`'s `trigger(file, { params })` takes them too.
+
 ### What `trigger` resolves to
 
 `trigger` returns `Promise<T | undefined>`. It resolves to the response body on a
@@ -767,6 +807,10 @@ takes the same `timeout` prop.
   `error`, exactly as before;
 - a `cancel()`;
 - a request superseded by a newer `trigger` from the same hook.
+
+`useMutation` and `useUpload` declare that type. `usePost`, `usePut`, `usePatch` and `useDelete`
+declare `Promise<T>`, with `T` the route's answer, so TypeScript doesn't force the check on them;
+their `trigger` still resolves `undefined` in the cases above.
 
 A failed request does not reject, so `onClick={() => trigger()}` and `<Form>` never produce an
 unhandled rejection. Narrow the result before reading from it:
@@ -985,7 +1029,7 @@ function Avatar() {
 }
 ```
 
-It returns `state`, a `progress` number (0–1), `trigger(fileListOrFile)`, and
+It returns `state`, a `progress` number (0–1), `trigger(fileListOrFile, { params }?)`, and
 `cancel()`. `state` is `"uploading"` from the moment `trigger` is called, `"done"`
 once the upload succeeds, `"error"` when it fails, and back to `"idle"` after a
 `cancel()`. `progress` stays put when the browser cannot tell the upload's size.
@@ -1050,7 +1094,7 @@ const { trigger } = usePost(
 | `"/records/posts?status=draft"` | that one variant |
 | `"/records/*"` | every query whose path starts with `/records/` |
 
-- `:param` segments are filled from the mutation's `params` and the route's,
+- `:param` segments are filled from the call's `params`, the mutation's and the route's,
   so `"/records/:collection"` above is `"/records/posts"`.
 - A matching query that is on screen refetches now, in the background: its data
   stays on screen until the new answer lands. One that is cached but not

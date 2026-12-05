@@ -1,5 +1,6 @@
 import { Controller } from "../../../../../http/Controller";
 import { HttpRequest } from "../../../../../http/HttpRequest";
+import { type OwnerKey } from "../../helpers/owner";
 
 class RenameRequest extends HttpRequest<{ title: string }, { id: string }> {
   schema = {
@@ -17,5 +18,10 @@ export class PostController extends Controller {
   async rename(req: RenameRequest) {
     const input = await req.input();
     return { id: req.params.id, title: input.get("title") };
+  }
+
+  // A public helper, not a route handler, whose first param is a type alias.
+  async describeOwner(owner: OwnerKey) {
+    return "storeId" in owner ? owner.storeId : String(owner.customStoreId);
   }
 }

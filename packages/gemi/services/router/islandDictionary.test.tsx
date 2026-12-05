@@ -169,6 +169,7 @@ describe("useDictionary in an island on a static page", () => {
       currentLocale: "tr-TR",
       defaultLocale: "en-US",
       timeZone: expect.any(String),
+      dir: "ltr",
       dictionaries: [[Cart.cartDict.id, "tr-TR", Cart.strings["tr-TR"]]],
     });
     // Next to the island table, before the loader.
@@ -184,6 +185,7 @@ describe("useDictionary in an island on a static page", () => {
       currentLocale: "tr-TR",
       defaultLocale: "en-US",
       timeZone: expect.any(String),
+      dir: "ltr",
     });
     expect(html).not.toContain("__GEMI_DICT__");
   });
@@ -220,6 +222,7 @@ describe("useDictionary in an island on a static page", () => {
       currentLocale: "de-DE",
       defaultLocale: "en-US",
       timeZone: expect.any(String),
+      dir: "ltr",
     });
   });
 

@@ -1,4 +1,4 @@
-# 0.247.0
+# 0.258.0
 
 ## View route parameters are decoded once (#1322)
 
@@ -31,6 +31,261 @@ status 404 on a page load, and on an in-app navigation too.
   it is on, as the server filed it. `useSearchParams().push()`
   and `useLocale()`'s `setLocale` no longer throw it on such a page either: they
   stay on the path as it is.
+
+# 0.255.0
+
+## Right-to-left support: direction from the locale, `useDirection`, bidi-safe interpolation (#1436)
+
+- **`useDirection()`** (gemi/client) returns `"ltr"` or `"rtl"`: the `dir`
+  `<html>` renders with, following the locale, `Meta.htmlAttributes` and client
+  navigations. `Lang.direction()` is the server's, `useFormatter().dir` the
+  formatter locale's.
+- **`translation.directions`** opts a locale into (or out of) right to left:
+  `{ "ku-IQ": "rtl", "en-XA": "rtl" }`, keyed by full tag or primary language.
+- **Direction resolution** now reads the script: `textDirection("pa-Arab")`,
+  `textDirection("az-Arab")` and `textDirection("uz-AF")` are `"rtl"` (they
+  were `"ltr"`), and `ar-Latn` is `"ltr"`. The page payload carries the
+  resolved `dir`, so the server and the browser agree on it.
+- **A client navigation into another locale** (`setLocale`) now moves
+  `<html lang dir>` along when the layout spread `htmlAttributes`; before, an
+  English page switched to Arabic kept `dir="ltr"` until a reload.
+- **`isolate(value)`** (gemi/client, gemi/i18n) and `format.isolate(value)`
+  wrap a value in FSI…PDI.
+
+**Behaviour change: interpolated values are bidi-isolated.** `t(...)`,
+`translate(...)`, `useTranslator` and `Dictionary.text` wrap an interpolated
+value in U+2068…U+2069 when the string's locale is right to left, or when the
+value itself holds right-to-left characters; `t.jsx(...)` wraps it in `<bdi>`.
+`format.list(...)` isolates items by the same rule. Left-to-right locales with
+left-to-right values print exactly what they did. If a test compares a
+translated Arabic/Hebrew string (or one with an Arabic/Hebrew name in it) with
+a plain literal, compare against the isolated text, or strip the marks:
+`text.replace(/[\u2068\u2069]/g, "")`. Strip them too before using a
+translated string as a slug or filename. See
+[Right-to-left languages](docs/i18n.md#right-to-left-languages), which also
+covers writing CSS with logical properties.
+
+# 0.254.0
+
+## McpEndpoint: a tool's `_meta` and static resources, for an MCP Apps UI (#1432)
+
+A tool of an `McpEndpoint` takes `_meta`, listed as written in `tools/list`,
+and the class takes `resources` beside `tools`: a URI to
+`{ name, title?, description?, mimeType, _meta?, offered?, read(context, req) }`.
+With resources, the endpoint declares the `resources` capability and answers
+`resources/list` and `resources/read`; an unknown URI, or one whose `offered`
+answers false, is `-32002 Resource not found`. That is what an MCP Apps UI
+needs: the tool's `_meta.ui.resourceUri` names a `ui://` resource whose HTML
+(MIME `text/html;profile=mcp-app`, `_meta.ui.csp`) the host renders.
+
+```ts
+tools = {
+  search: this.tool({ ..., _meta: { ui: { resourceUri: "ui://shop/card.html" } } }),
+};
+resources = {
+  "ui://shop/card.html": {
+    name: "card",
+    mimeType: "text/html;profile=mcp-app",
+    read: (shop) => renderCard(shop),
+  },
+};
+```
+
+A throw in `read` goes to `onRequestFail` like a tool's, and is answered as a
+500 `Internal error.`. Nothing changes for an endpoint without resources:
+`resources/list` and `resources/read` still answer `Method not found`. See
+[Resources and an MCP Apps UI](docs/mcp.md#resources-and-an-mcp-apps-ui).
+
+## A declared unprefixed path answers the api's 500 and break (#1434)
+
+A path an `unprefixedRouter` declares (#1426) is now an api path for the
+server's last-resort 500 and for a global middleware's break, as `/api` is:
+an uncaught error there (a controller's throw, a throw in an `McpEndpoint`'s
+`context(req)` on `POST /mcp`) answers the JSON 500 instead of the HTML page,
+and a global middleware's break answers its `api` payload instead of its
+`view` one. Paths no `unprefixedRouter` of the host's group declares are
+unchanged.
+
+A rewrite in front of the app that moved such a path onto its `/api` twin
+only to get JSON errors can be dropped.
+
+# 0.253.0
+
+## Api routes outside `/api`: `unprefixedRouter` (#1426)
+
+New on `route.api` and on a `route.domains` group's `api`: `unprefixedRouter`,
+an `ApiRouter` whose routes are served at their own path instead of under
+`/api`, ahead of the views. A host can now answer `POST /mcp` and `GET /search`
+at its root with the method handling and middleware of an api route, without
+a file route that branches on the method or an edge rewrite:
+
+```ts
+api: { rootRouter: ShopHomeApiRouter, unprefixedRouter: ShopHomeRootApi },
+```
+
+Nothing changes for an app that does not set it. See
+[API routes outside /api](docs/routing.md#api-routes-outside-api).
+
+# 0.252.1
+
+## McpEndpoint reports unexpected errors to `onRequestFail` (#1428)
+
+An unexpected error inside an `McpEndpoint` now reaches the api router's
+`onRequestFail` (the host group's own when it sets one), with the request: a
+tool's `run` that throws something other than `McpEndpointError`, and any
+other throw while the message is dispatched (a tool's `offered`, say). Before,
+it was only logged. The client's answer is unchanged: an `isError` result for
+the tool, a 500 `Internal error.` otherwise.
+
+An app that catches and reports inside its own `run` and then rethrows can
+drop that, or it reports the error twice.
+
+# 0.252.0
+
+## A `.json` navigation to a missing page answers its status (#1427)
+
+A view's navigation data (`GET /<path>.json`, what the client router fetches)
+now answers the status the page load answers whenever the page renders the
+`404` view: `404` for a path no route matches, a missing record or a gated
+feature, and `403` for a permission refusal. It used to answer `200`, with
+`is404` in the body as the only sign, so anything probing a `.json` address
+(`/.well-known/<x>.json`) read a missing page as one that exists.
+
+The body is unchanged: the same NDJSON envelope with `is404: true`. The client
+router reads it whatever the status, so navigating to a missing page still
+shows the `404` view. Nothing to change in your app, unless your own code,
+tests or monitoring fetch `/<path>.json` and expect a `200` for a missing page.
+
+# 0.251.0
+
+## The run in progress: `AgentRun.current()` (#1421)
+
+New in `gemi/ai`: `AgentRun.current()` answers the agent run the calling code
+is in, from any code inside it (a tool, a helper it calls however deep, after
+awaits and timers), and `null` outside a run:
+
+```ts
+import { AgentRun } from "gemi/ai";
+
+const run = AgentRun.current();
+// { runId, threadId?, turn?: { id, ... }, context, state } | null
+```
+
+`turn.id` is the id of the turn's user message, so a helper can stamp what it
+saves with the turn that made it without the id being passed down. `state`
+keeps the app's own values for the run, keyed by `stateKey` like `req.state`.
+It's held by the run, not the request, so it holds after the request ends, and
+it covers `startTurn` and voice turns. A sub-run has its own `runId` and reads
+its root run's thread, turn and state.
+
+`AgentRun` is now also a value. Nothing to change: as a type it's still the run
+handle `agent.stream()` answers. See
+[the run in progress](docs/ai-agent-context.md#the-run-in-progress).
+
+# 0.250.0
+
+## Runs across instances: `runRelay` (#1416)
+
+New on `AgentController`: `runRelay`, shared by every instance of the app.
+`DatabaseRunRelay` keeps it in two tables of the app's database (and the
+thread lock in `gemi_locks`):
+
+```ts
+export const runRelay = new DatabaseRunRelay(app(DatabaseManager).connection());
+
+class ChatController extends AgentController<typeof agent, Body> {
+  runRelay = runRelay;
+}
+```
+
+With it, `watch` and `attach` on any instance see and stream runs started on
+any other (a `startTurn`, a voice bridge's delegated turn), `stop` reaches
+them, and the thread's lock and busy policy hold across instances: a typed
+message on one instance supersedes, queues behind or skips a run going on
+another instead of running beside it. `join` waits for a run in another
+process, like `queue`. On Postgres a `NOTIFY` wakes the other instances at
+once; elsewhere they poll every `pollMs` (250 ms).
+
+Nothing to change in your app: without `runRelay` everything stays per
+process, as before. To turn it on, add the `GemiAgentRun` and
+`GemiAgentRunFrames` models (and `GemiLock`, if you don't have it) from
+[server turns](docs/ai-server-turns.md#more-than-one-instance), or call
+`runRelay.createTable()`.
+
+# 0.249.0
+
+## Agent runs and the shutdown drain (#1417)
+
+Two changes to how an `AgentController` meets a graceful shutdown:
+
+- **The `watch` stream ends when the process starts shutting down.** It used
+  to stay open until the client closed it, so it counted as a request in
+  flight and every rollout with an open chat waited out the whole
+  `GEMI_SHUTDOWN_TIMEOUT`, then exited `1`. `useChat({ watch: true })`
+  reconnects after a dropped stream, now to an instance that stays.
+- **Every run is held by the drain** (`holdShutdown`) until it has ended and
+  its messages and hooks are done. A `startTurn` run (a job, a webhook, a voice
+  bridge's delegated turn) had no request holding it, so the process exited in
+  the middle of it; so did a route's run whose client had gone away.
+
+Nothing to change in your app. An app that wrapped `startTurn(...).result()`
+in `holdShutdown` itself can drop the wrapper. A run longer than
+`GEMI_SHUTDOWN_TIMEOUT` is still abandoned at the timeout; raise it (within
+your platform's grace period) if spoken or server turns run longer.
+
+# 0.248.0
+
+## `turnBody`: a spoken request's own body (#1414)
+
+New in the options `VoiceConfig.start` returns (and on `VoiceBridge.start`):
+`turnBody({ body, text, session })` answers the body of one spoken request's
+turn, from what was said, such as a `tone` hint or the item the request is
+about. Until now a delegated turn always ran with the session's body, so the
+spoken text never reached `authorizeRequest`, `trailingContext` or the tools.
+
+```ts
+start: async ({ body }) => ({
+  session: { instructions: voiceFrontPrompt(body) },
+  turnBody: ({ body, text }) => ({ ...body, tone: /\bformal\b/i.test(text) ? "formal" : "casual" }),
+}),
+```
+
+Its answer is that turn's body only: the session body (and what `PATCH`
+stores) doesn't change, and `authorizeRequest` still checks it. It isn't called
+for `answer_question`'s answers. If it throws, the turn runs on the session
+body and the call's first failure is logged.
+
+Nothing to change in your app: without `turnBody`, delegated turns run on the
+session body as before.
+
+# 0.247.0
+
+## `useVoiceSession().end()` cancels a call that is still connecting (#1412)
+
+`end()` did nothing while `status` was `"connecting"` (the microphone prompt
+open, or the offer still posting), and the call then came up anyway. Now it
+cancels the start: the status is `"ended"` at once, the microphone and the peer
+connection are released, the offer is not posted if it hasn't been, and a call
+the route already created is hung up with the same `DELETE` as a normal
+`end()`, so the server runs `onEnd`. The hook's `onEnd` runs once, and no
+`error` is set. Unmounting during `connecting` now cancels the same way.
+
+Nothing to change in your app. An app that hid its End button while connecting
+to work around this can show it again.
+
+## `DatabaseVoiceSessionStore`, a shared `voiceStore` (#1411)
+
+New in `gemi/ai`: `voiceStore = new DatabaseVoiceSessionStore(connection)`
+keeps voice sessions in a table, so a `PATCH` or `DELETE` on the voice route
+that lands on another instance finds the call. Add the Prisma model from
+[ai-voice.md](./docs/ai-voice.md#more-than-one-instance), or call
+`createTable()`. Single-instance apps need nothing.
+
+## `VoiceBridge.endAll` takes a function
+
+`VoiceBridge.endAll((session) => line)` picks each call's closing line, so it
+can be said in the caller's language. `session` is `{ sessionId, threadId,
+callId, body, user }`. A string works as before.
 
 # 0.246.0
 

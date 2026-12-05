@@ -92,7 +92,7 @@ export const ISLAND_HYDRATE_SOURCE = `function h(marker, Component) {
     const dictionaries = (self.__GEMI_DICT__ = self.__GEMI_DICT__ || []);
     for (const entry of payload.dictionaries || []) dictionaries.push(entry);
     element = createElement(context.Provider, {
-      value: { currentLocale: payload.currentLocale, defaultLocale: payload.defaultLocale, timeZone: payload.timeZone },
+      value: { currentLocale: payload.currentLocale, defaultLocale: payload.defaultLocale, timeZone: payload.timeZone, dir: payload.dir },
     }, element);
   }
   const cache = globalThis[Symbol.for("gemi.islandQueries")];

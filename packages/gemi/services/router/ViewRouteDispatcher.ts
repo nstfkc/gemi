@@ -579,6 +579,7 @@ export class ViewRouteDispatcher {
         currentLocale: data?.i18n?.currentLocale,
         defaultLocale: data?.i18n?.defaultLocale,
         timeZone: data?.i18n?.timeZone,
+        dir: data?.i18n?.dir,
       },
       // An island's `useQuery` reads what the handler prefetched (#1155).
       serverQueries,
@@ -1745,6 +1746,16 @@ export class ViewRouteDispatcher {
           }
         }
 
+        // The direction the page's locale is written in, settled once the
+        // locale is. The layout's `htmlAttributes.dir`, `useDirection()` and
+        // the bidi isolation of interpolated values all read it, so the server
+        // and the hydrating browser agree, and `translation.directions`
+        // reaches the browser without shipping the config.
+        i18n = {
+          ...i18n,
+          dir: translator.direction(i18n.currentLocale ?? i18n.defaultLocale),
+        };
+
         // The app's default fills whatever the handlers left unset (#1042).
         if (this.defaultMeta && !ctx.metadata.hasAllDefaultFields) {
           ctx.metadata.applyDefaults(
@@ -1880,6 +1891,11 @@ export class ViewRouteDispatcher {
             ),
             {
               headers,
+              // The status the page load answers (#1427): a path no route
+              // has, a missing record or a refusal is not a 200 to whoever
+              // probes the `.json` address. The client router reads an NDJSON
+              // body whatever its status; `is404` is what it renders by.
+              status: currentPathName ? 200 : (refusedStatus ?? 404),
             },
           );
         }

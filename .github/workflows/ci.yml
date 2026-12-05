@@ -639,6 +639,15 @@ jobs:
         env:
           VITEST_MIN_PASSED: "43"
 
+      # Two controllers on one database as two instances (#1416): a run
+      # announced, attached and stopped across them, the thread lock and the
+      # busy policy across them, and a NOTIFY waking the other instance.
+      - name: Agent run relay on Postgres and MySQL
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/vitest.sh" ai/AgentController.relay.test.ts -t "postgres|mysql|NOTIFY"
+        working-directory: packages/gemi
+        env:
+          VITEST_MIN_PASSED: "27"
+
       # The run store's compare-and-set, listing, clock-based sweep and prune,
       # and a run written inside a transaction that rolls back (#908).
       - name: Run store on Postgres and MySQL
@@ -646,6 +655,15 @@ jobs:
         working-directory: packages/gemi
         env:
           VITEST_MIN_PASSED: "10"
+
+      # The voice session store (#1411): column-wise updates from two clients,
+      # the sweep, and the voice routes' PATCH and DELETE on an instance that
+      # does not hold the call.
+      - name: Voice session store on Postgres and MySQL
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/vitest.sh" ai/store/DatabaseVoiceSessionStore.test.ts -t "postgres|mysql"
+        working-directory: packages/gemi
+        env:
+          VITEST_MIN_PASSED: "16"
 
       # `DB.readOnly`: READ ONLY, the SET LOCAL timeouts and role, and that
       # none of them is left on the pooled connection afterwards (#1064).

@@ -130,9 +130,9 @@ afterEach(() => {
 });
 
 describe("a signed-in user Auth.guard refuses", () => {
-  test("answers 403 on an api route and a page load, and the 404 view to a navigation", async () => {
+  test("answers 403 on an api route, a page load and a navigation, which shows the 404 view", async () => {
     expect(await status("/api/admin")).toBe(403);
-    expect(await navigation("/admin.json")).toEqual({ status: 200, is404: true });
+    expect(await navigation("/admin.json")).toEqual({ status: 403, is404: true });
     expect(await status("/admin")).toBe(403);
   });
 
@@ -141,7 +141,7 @@ describe("a signed-in user Auth.guard refuses", () => {
 
     expect(await status("/api/admin")).toBe(401);
     // A navigation shows the `404` view either way (#726).
-    expect(await navigation("/admin.json")).toEqual({ status: 200, is404: true });
+    expect(await navigation("/admin.json")).toEqual({ status: 403, is404: true });
     // Never 401 before: it fell to the view dispatcher's 400 default.
     expect(await status("/admin")).toBe(403);
   });

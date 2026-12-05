@@ -11,7 +11,8 @@ export interface ViewRouteMatch {
 
 /**
  * First route whose pattern matches `pathname`. `flatViewRoutes` is ordered
- * least-specific-first, so this is insertion order, not a best match.
+ * most-specific-first (`compareRouteSpecificity`), so the first match is the
+ * best one: `/s/:slug/order/:id` before `/s/:slug/:path*`.
  *
  * The encoded pathname is matched, so `/notes/a%2Fb` is one `:id` segment,
  * and each capture is then decoded once: `params.id` is `a/b`, as an API

@@ -65,7 +65,8 @@ const snippets = {
   successType: `
     export async function f() {
       const result = await usePost("/import").trigger();
-      assert<Equal<typeof result, { catalogId: string } | undefined>>();
+      // usePost declares the route's answer, as its 0.255.0 declarations did (#1441).
+      assert<Equal<typeof result, { catalogId: string }>>();
       assert<Equal<Awaited<ReturnType<typeof Query.instant<"/legacy-409">>>, { id: string }>>();
       assert<Equal<Awaited<ReturnType<typeof Query.instant<"/dynamic">>>, { a: number }>>();
       assert<Equal<Awaited<ReturnType<typeof Query.instant<"/mixed-status">>>, { a: number }>>();
@@ -120,13 +121,15 @@ const snippets = {
   rawResponse: `
     export async function f() {
       const result = await usePost("/raw").trigger();
-      assert<Equal<typeof result, { ok: boolean } | undefined>>();
+      // usePost declares the route's answer, as its 0.255.0 declarations did (#1441).
+      assert<Equal<typeof result, { ok: boolean }>>();
       assert<Equal<Awaited<ReturnType<typeof Query.instant<"/raw-only">>>, Response>>();
     }`,
   noTypedErrors: `
     export function f() {
       const { error } = usePost("/plain");
-      assert<Equal<typeof error, WithMutationErrorHelpers<MutationError> | null>>();
+      // Not \`| null\`, as its 0.255.0 declarations said (#1441).
+      assert<Equal<typeof error, WithMutationErrorHelpers<MutationError>>>();
     }`,
   oldHandlersCompile: `
     export function f() {

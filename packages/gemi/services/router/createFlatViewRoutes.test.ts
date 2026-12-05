@@ -1,6 +1,7 @@
 import { describe, test, expect } from "vitest";
 
 import { createFlatViewRoutes, type FlatViewRoutes } from "./createFlatViewRoutes";
+import { matchViewRoute } from "./matchViewRoute";
 import { Controller } from "../../http/Controller";
 import { ViewRouter } from "../../http/ViewRouter";
 
@@ -205,5 +206,42 @@ describe("createFlatViewRoutes()", () => {
     ]);
 
     expectSegmentsMatchExec(result);
+  });
+});
+
+describe("createFlatViewRoutes() route specificity", () => {
+  class StoreRouter extends ViewRouter {
+    routes = {
+      "/s/:customStoreSlug": this.layout("StoreLayout", [TestController, "test"], {
+        "/:path*": this.view("StorePage"),
+        "/order/:orderId": this.view("StoreOrder"),
+      }),
+      "/products/:productId": this.view("Product"),
+      "/products/new": this.view("NewProduct"),
+      "/:path*": this.view("CatchAll"),
+      "/docs/:section/:page": this.view("DocsPage"),
+    };
+  }
+
+  const routes = createFlatViewRoutes({ "/": StoreRouter });
+  const matched = (pathname: string) => matchViewRoute(routes, pathname)?.routePath;
+
+  test("a specific route wins over a wildcard declared before it", () => {
+    expect(matched("/s/acme/order/42")).toBe("/s/:customStoreSlug/order/:orderId");
+    expect(matchViewRoute(routes, "/s/acme/order/42")?.params).toEqual({
+      customStoreSlug: "acme",
+      orderId: "42",
+    });
+    expect(matched("/s/acme/about/team")).toBe("/s/:customStoreSlug/:path*");
+  });
+
+  test("a static segment wins over a param at the same depth", () => {
+    expect(matched("/products/new")).toBe("/products/new");
+    expect(matched("/products/7")).toBe("/products/:productId");
+  });
+
+  test("a shallow wildcard loses to a deeper specific route", () => {
+    expect(matched("/docs/guide/intro")).toBe("/docs/:section/:page");
+    expect(matched("/anything/else")).toBe("/:path*");
   });
 });

@@ -1402,6 +1402,7 @@ holdShutdown(runAgent(thread, { signal: shutdownSignal() }));
 - Work still running at the timeout is abandoned like a request, and the shutdown exits `1`. Save what's left in a service's `onShutdown()`.
 - A [`gemi queue:work`](./jobs-and-queues.md#worker-processes--gemi-queuework) worker waits for it too, after its running jobs, within the same timeout.
 - Outside a production shutdown (dev, a CLI command) it does nothing but return the promise.
+- An `AgentController` holds its own runs: a turn from a route, `startTurn` or voice is waited for until it has ended and its messages are stored, so nothing to wrap there (see [server turns](./ai-server-turns.md#showing-a-server-turn-in-an-open-chat)).
 
 ### Handling the signals yourself
 
@@ -2249,6 +2250,28 @@ class PagesRouter extends ApiRouter {
 
 Both spellings work, `"/(builds)"` and `"(builds)/"`, and groups at several levels are all stripped. Two groups may answer different methods on the same path. Parentheses right after a `:param` are its URLPattern regex (`"/:id(\\d+)"`), not a group. The client's types (`CreateRPC`) already left groups out of the path; the server now serves the same path.
 
+### API routes outside `/api`
+
+Every route of `rootRouter` is served under `/api`. A route that must answer at its own path, such as an MCP endpoint at `POST /mcp` or a public `GET /search` an outside client calls, goes in a second api router, `unprefixedRouter`, next to `rootRouter` in `route.api` or in a [`route.domains` group's](./domains.md#api-routes-at-the-root-of-a-group) `api`:
+
+```typescript
+class PublicApiRouter extends ApiRouter {
+  routes = {
+    "/mcp": this.mcp(StoreMcp),                                      // POST /mcp; GET and DELETE 405
+    "/search": this.get(SearchController, "index").middleware(["rate-limit:60"]), // GET /search
+  };
+}
+
+// app/config/route.ts
+api: { rootRouter: AppApiRouter, unprefixedRouter: PublicApiRouter },
+```
+
+- They are api routes in every way but the prefix: per-method handlers, per-route and router middleware, `.cors()`, `onRequestStart`/`onRequestEnd`/`onRequestFail`, `req.routePath` (`"/search"`, which a `rate-limit` key reads), and an `McpEndpoint` tool's `rateLimit: "GET /search"` twin.
+- A path one of them declares is the api's for every method, ahead of the views: a method it does not declare answers `405` with `Allow`. A `HEAD` to a `GET` route runs that route (its middleware included) and answers its status and headers without the body. Under `/api`, only a stream route answers `HEAD`. Every other path still goes to the views. A view at the same path is never reached, so keep the two apart.
+- They are not served under `/api` too (`/api/search` stays a 404 unless `rootRouter` has it), and `CreateRPC`/`useQuery`, which call `/api`, do not see them.
+- A path under `/api`, `/assets` or `/__gemi__` fails the boot: it would never be reached, or would take a path gemi serves.
+- Global middleware and the server's last-resort 500 treat them as api paths too: a global middleware's break answers its `api` payload, and an uncaught error (a controller's throw, a throw in an `McpEndpoint`'s `context(req)`) answers the same JSON 500 as under `/api`. A path no `unprefixedRouter` of the host's group declares is still a page.
+
 ## ViewRouter
 
 A `ViewRouter` maps URLs to server-rendered React views. The string you pass to `this.view(...)` is the **view component name** (resolved against `app/views`), which is independent of the URL — you decide the mapping.
@@ -2359,7 +2382,7 @@ A page's address has no trailing slash. A document request for `/about/` (or `/a
 
 ### The 404 view
 
-`app/views/404.tsx` renders whenever a request has no page to show: a path no route matches, a missing record (`findUniqueOrThrow`, `FileNotFoundError`), a refusal (see [Authorization](./authorization.md)) or a gated [feature](./feature-flags.md). It gets the app stylesheet and its own CSS, like any view.
+`app/views/404.tsx` renders whenever a request has no page to show: a path no route matches, a missing record (`findUniqueOrThrow`, `FileNotFoundError`), a refusal (see [Authorization](./authorization.md)) or a gated [feature](./feature-flags.md). It gets the app stylesheet and its own CSS, like any view. The page's `.json` navigation data (`/<path>.json`, what the client router fetches) answers the same status as the page, `404` or `403`, with `is404` in it, so nothing probing a `.json` address reads a missing page as a `200`.
 
 It has no handler, so it reads what it needs from the request. `useLocation()` gives the path that was requested (without its locale segment) and its query, in the server render and after hydration:
 
@@ -2628,6 +2651,27 @@ domains: {
 - The [TLS ask endpoint](#on-demand-tls-for-custom-domains) approves a host whichever group it resolves to.
 
 A named group can also be `custom.group` itself, which gives an app a domain family that only `custom.resolve` reaches. Without one, a `:param` group with `exists: () => false` was the workaround.
+
+### Api routes at the root of a group
+
+A group's api lives under `/api`, and every other path goes to its views. When a host must answer a method-scoped address at its root, say `POST /mcp` for an MCP client and `GET /search` for a catalog search, give the group's `api` an `unprefixedRouter` ([API routes outside `/api`](./routing.md#api-routes-outside-api)):
+
+```typescript
+class ShopHomeRootApi extends ApiRouter {
+  routes = {
+    "/mcp": this.mcp(ShopHomeMcp).middleware(["rate-limit:120"]), // POST /mcp; GET and DELETE 405
+    "/search": this.get(SearchController, "index").middleware(["rate-limit:60"]), // GET /search
+  };
+}
+
+{
+  name: "shop-home",
+  api: { rootRouter: ShopHomeApiRouter, unprefixedRouter: ShopHomeRootApi },
+  view: { rootRouter: ShopHomeViewRouter },
+}
+```
+
+The group's `/api` routes, its views at every other path and the tenant hosts of `:shop` are unchanged. A group that brings its own `api` does not inherit the root `route.api`'s `unprefixedRouter`; a group that shares the root's api serves it too.
 
 ## Reading the domain in a handler
 
@@ -4626,7 +4670,43 @@ export class ShopMcp extends McpEndpoint<Shop> {
 - **Context and tools per request.** `context(req)` runs once per POST. It answers what the tools work on, `null` for a 404 or a `Response` to answer as it is. Each tool's `offered(context, req)` decides `tools/list` and `tools/call` alike. A call to a tool the host does not offer answers `-32602 Unknown tool`, the same as one that does not exist.
 - **Arguments.** An `s` schema is listed as JSON Schema and parses the arguments, and a failure is an error result the model can act on. A JSON Schema object is listed exactly as written and not checked, for a protocol that fixes its schemas in its own document. Either way the arguments must be an object.
 - **Results.** An object is `structuredContent`, with the same JSON as text. A string is text. `McpEndpoint.result(body, { isError: true })` is a business outcome (not found, invalid) as an error result, `structuredContent` included. Throw `McpEndpointError(code, message, { status, data, headers })` to answer a JSON-RPC error with that HTTP status instead. Anything else thrown is logged, and the client is only told that the tool failed.
-- **Transport.** Streamable HTTP, stateless: one JSON response per POST. No session id is issued, no SSE stream is opened and a progress token is ignored. It speaks `initialize`, `ping`, `tools/list` and `tools/call`, plus the 2026-07-28 stateless requests (`server/discover`, `_meta`, the `Mcp-Method` and `Mcp-Name` headers checked against the body). Notifications answer 202, batches 400, a body that is not `application/json` 415, an unknown `MCP-Protocol-Version` 400. `maxBodyBytes` defaults to 1 MiB.
+- **Errors and `onRequestFail`.** An unexpected error is handed to the api router's `onRequestFail` (the host group's own when it sets one) with the request, as a controller's throw is, before it is answered: a tool's `run` that throws something other than `McpEndpointError`, and anything else thrown while the message is dispatched (a tool's `offered`, a twin that is not a route), which answers a 500 `Internal error.`. The client's answer is unchanged, and a hook that throws is logged without changing it. An `McpEndpointError`, an unknown tool or method and a malformed request are answers, not failures, and are not reported. A throw in `context(req)` leaves the route like a controller's throw.
+- **Transport.** Streamable HTTP, stateless: one JSON response per POST. No session id is issued, no SSE stream is opened and a progress token is ignored. It speaks `initialize`, `ping`, `tools/list` and `tools/call`, `resources/list` and `resources/read` when it has [resources](#resources-and-an-mcp-apps-ui), plus the 2026-07-28 stateless requests (`server/discover`, `_meta`, the `Mcp-Method` and `Mcp-Name` headers checked against the body). Notifications answer 202, batches 400, a body that is not `application/json` 415, an unknown `MCP-Protocol-Version` 400. `maxBodyBytes` defaults to 1 MiB.
+
+### Resources and an MCP Apps UI
+
+An `McpEndpoint` can serve static resources beside its tools: `resources` maps a URI to `{ name, title?, description?, mimeType, _meta?, offered?, read(context, req) }`, where `read` answers the text. A tool's `_meta` is listed in `tools/list` exactly as written. Together they serve an [MCP Apps](https://modelcontextprotocol.io/extensions/apps) UI (`io.modelcontextprotocol/ui`): the tool's `_meta.ui.resourceUri` names a `ui://` resource, the host reads its HTML with `resources/read`, renders it in a sandboxed iframe and hands it the tool's result.
+
+```ts
+export class ShopMcp extends McpEndpoint<Shop> {
+  caller = "anonymous" as const;
+
+  tools = {
+    search_catalog: this.tool({
+      description: "Searches the catalog.",
+      inputSchema: s.object({ query: s.string() }),
+      _meta: { ui: { resourceUri: "ui://shop/product-card.html" } },
+      run: ({ query }, { context }) => context.search(query),
+    }),
+  };
+
+  resources = {
+    "ui://shop/product-card.html": {
+      name: "product-card",
+      mimeType: "text/html;profile=mcp-app",
+      _meta: { ui: { csp: { resourceDomains: ["https://cdn.example.com"] } } },
+      offered: (shop: Shop) => shop.hasCatalog,
+      read: (shop: Shop) => renderProductCard(shop),
+    },
+  };
+}
+```
+
+- **Capability.** `initialize` (and `server/discover`) declares `resources` only when the map is not empty. Without resources, `resources/list` and `resources/read` answer `-32601 Method not found`, as before.
+- **`resources/list`** lists the resources this host is offered, each with its `_meta`. `read` does not run for it.
+- **`resources/read`** answers `{ contents: [{ uri, mimeType, text, _meta? }] }`. A URI that is not in the map, or whose `offered(context, req)` answers false, answers `-32002 Resource not found` with `data: { uri }`, and its `read` does not run.
+- **Errors.** `read` follows a tool's path: an `McpEndpointError` is answered as the JSON-RPC error it names, and anything else thrown (or a `read` that answers no string) is handed to `onRequestFail`, logged and answered with a 500 `Internal error.`.
+- **Not served:** subscriptions, `listChanged`, resource templates and prompts.
 
 ### Rate limits of a public endpoint
 
@@ -5392,7 +5472,8 @@ Meta.alternates([
 ```
 
 On a client-side navigation the `<html>` attributes and these links follow the
-new page.
+new page. For right-to-left locales, the `useDirection()` hook and logical CSS,
+see [Right-to-left languages](./i18n.md#right-to-left-languages).
 
 ### Robots
 
@@ -7287,7 +7368,7 @@ These hooks return:
 
 | field | description |
 | --- | --- |
-| `trigger(input?, call?)` | Fire the request. `input` may be a typed JSON body or a `FormData`; `call` is `{ onSuccess?, onError? }` for this call alone (see [Several requests at once](#several-requests-at-once-concurrency)). Resolves to the response body, or `undefined` when there is none (see below). A failed request does not reject. |
+| `trigger(input?, call?)` | Fire the request. `input` may be a typed JSON body or a `FormData`; `call` is `{ params?, onSuccess?, onError? }` for this call alone (see [Route params per call](#route-params-per-call) and [Several requests at once](#several-requests-at-once-concurrency)). Resolves to the response body, or `undefined` when there is none (see below). A failed request does not reject. |
 | `trigger.formData(fd)` | Convenience for submitting a `FormData`. |
 | `data` | The response body after success. |
 | `error` | A `MutationError` on failure (see below). |
@@ -7306,6 +7387,46 @@ takes the same `timeout` prop.
 `updates` writes the answer into other queries without a refetch; see
 [Writing a mutation's answer into a query](#writing-a-mutations-answer-into-a-query-updates).
 
+### Route params per call
+
+The hook's `params` are fixed when it is created. When the item is picked at
+click time, such as a button on each row of a list, pass the params to `trigger`
+instead:
+
+```tsx
+import { usePost } from "gemi/client";
+
+function ProductList({ storeId, products }) {
+  const { trigger } = usePost(
+    "/stores/:storeId/products/:productId/pictures",
+    { params: { storeId } },
+    { concurrency: "parallel", invalidates: ["/products/:productId"] },
+  );
+
+  return products.map((product) => (
+    <button
+      key={product.id}
+      onClick={() => trigger({ prompt: "on a table" }, { params: { productId: product.id } })}
+    >
+      Draw a picture of {product.name}
+    </button>
+  ));
+}
+```
+
+- The call's `params` are merged over the hook's, which are merged over the
+  current route's: the call wins, and the params it doesn't name come from the
+  hook. They apply to that call only; the next call starts from the hook's again.
+- They are typed from the route: only its param names compile.
+- They also fill `:param` segments in that call's `invalidates` keys and
+  `updates` paths, so the queries refreshed are the ones for the item the call
+  was about.
+- `loading`, `error` and `data` are still per hook. Use `concurrency: "parallel"`
+  when calls for different items may overlap, so each one resolves its own
+  answer; in the default latest-wins mode a newer call for another item
+  supersedes the older one.
+- `useUpload`'s `trigger(file, { params })` takes them too.
+
 ### What `trigger` resolves to
 
 `trigger` returns `Promise<T | undefined>`. It resolves to the response body on a
@@ -7315,6 +7436,10 @@ takes the same `timeout` prop.
   `error`, exactly as before;
 - a `cancel()`;
 - a request superseded by a newer `trigger` from the same hook.
+
+`useMutation` and `useUpload` declare that type. `usePost`, `usePut`, `usePatch` and `useDelete`
+declare `Promise<T>`, with `T` the route's answer, so TypeScript doesn't force the check on them;
+their `trigger` still resolves `undefined` in the cases above.
 
 A failed request does not reject, so `onClick={() => trigger()}` and `<Form>` never produce an
 unhandled rejection. Narrow the result before reading from it:
@@ -7533,7 +7658,7 @@ function Avatar() {
 }
 ```
 
-It returns `state`, a `progress` number (0–1), `trigger(fileListOrFile)`, and
+It returns `state`, a `progress` number (0–1), `trigger(fileListOrFile, { params }?)`, and
 `cancel()`. `state` is `"uploading"` from the moment `trigger` is called, `"done"`
 once the upload succeeds, `"error"` when it fails, and back to `"idle"` after a
 `cancel()`. `progress` stays put when the browser cannot tell the upload's size.
@@ -7598,7 +7723,7 @@ const { trigger } = usePost(
 | `"/records/posts?status=draft"` | that one variant |
 | `"/records/*"` | every query whose path starts with `/records/` |
 
-- `:param` segments are filled from the mutation's `params` and the route's,
+- `:param` segments are filled from the call's `params`, the mutation's and the route's,
   so `"/records/:collection"` above is `"/records/posts"`.
 - A matching query that is on screen refetches now, in the background: its data
   stays on screen until the new answer lands. One that is cached but not
@@ -9699,6 +9824,41 @@ export const illustrateTool = page.tool({
 ```
 
 Only the context changes. The sub-run still inherits the attachments, the request body, the run's subject, its memory scopes and its signal, because it still acts for the same caller. If the sub-agent asks the user something, the tool runs again from the top on the next turn and passes `context` again, so nothing about it is stored.
+
+## The run in progress
+
+`AgentRun.current()` answers the agent run the calling code is in, from anywhere inside it: a tool's `execute`, the helpers it calls however deep, and whatever they start with `await`, a timer or a promise. Outside a run (a job, a seed, a plain request) it answers `null`, so a helper shared with them can tell. Use it when a value is needed far below the tool and threading it through every call is the alternative, such as stamping each saved row with the turn that made it so one request can be undone as a whole:
+
+```ts
+// app/services/changes.ts
+import { AgentRun } from "gemi/ai";
+import { stateKey } from "gemi/http";
+
+type Change = { table: string; id: string };
+
+// The app's own value for the run, kept beside it like `req.state`.
+const changed = stateKey<Change[]>("changed");
+
+export async function saveChange(change: Change) {
+  const run = AgentRun.current();
+  // ... write the row, with `turnId: run?.turn?.id ?? null` ...
+  if (run) (run.state.get(changed) ?? run.state.set(changed, [])).push(change);
+}
+```
+
+What it answers:
+
+| Field | |
+|---|---|
+| `runId` | The run's id. A sub-run started with `ctx.runAgent` has its own. |
+| `threadId` | The thread the run writes to; a sub-run's is its parent's. |
+| `turn` | The turn the run answers, set before any tool runs: `turn.id` is the id of the turn's user message, the `AgentMessage.turn` every message of the run carries. A turn that only answers tool calls carries on the turn that asked them. A sub-run reads its root run's. `undefined` for a run started without a turn. |
+| `context` | What the run was started with, as `ctx.context`. |
+| `state` | The app's own values for the run, keyed by `stateKey` like `req.state`. Shared with the run's sub-runs, and gone with the run. |
+
+- It's held by the run, not by the request, so it holds once the request that started the run has ended, and two runs going at once each see their own.
+- Runs from `useChat`, `startTurn`, a voice call's delegated turns and `agent.stream` all have it. A voice call's own MCP tools run outside any agent run, so they see `null`.
+- Don't rely on it in the controller's hooks: most of them (`onMessage`, `onStreamComplete`) run after the run, outside it. They get the turn as `ctx.turn`. A queued job a tool starts runs later, outside the run too: pass it what it needs.
 
 ## Shared hooks and MCP
 
@@ -12295,7 +12455,7 @@ const turn = await ChatController.startTurn({
 
 A thread is busy while a run on it is going, or while another turn is setting up on it (for `"skip"`). Queued turns start in the order they were queued, each after the one before it has ended. A queued turn holds nothing while it waits: a person who sends from the chat meanwhile still supersedes the running run, and the queued turn then waits for their turn as well. A stop pressed in the chat stops the running run, and a queued turn starts after it.
 
-With `ifBusy: "skip"`, `startTurn` answers `AgentTurn | AgentTurnSkipped`; check `"skipped" in turn` first. Like the thread's lock, the policy is per process: a run going in another process does not make the thread busy here.
+With `ifBusy: "skip"`, `startTurn` answers `AgentTurn | AgentTurnSkipped`; check `"skipped" in turn` first. Like the thread's lock, the policy is per process: a run going in another process does not make the thread busy here, unless the controller has a [run relay](#more-than-one-instance).
 
 To continue a thread when a background job settles, call `startTurn` with `ifBusy: "queue"` from an [`AgentJobs.onSettled`](./ai-background-jobs.md#continuing-the-thread-when-a-job-settles) listener.
 
@@ -12441,7 +12601,7 @@ A chat that is open on the thread doesn't see a turn it didn't start unless it a
 const chat = useChat("/chat", { threadId, initialMessages, watch: true });
 ```
 
-A server turn's own message (its `text` or `event`) is sent on the run's stream, so the watching chat shows it before the answer. The watch route is mounted by `this.agent()` next to `/attach`. It takes `attach`'s middleware and is authorized as `attach` (`authorizeRequest` with `route: "attach"`), and it only names runs the caller could attach to. Like `attach`, it sees runs in its own process only.
+A server turn's own message (its `text` or `event`) is sent on the run's stream, so the watching chat shows it before the answer. The watch route is mounted by `this.agent()` next to `/attach`. It takes `attach`'s middleware and is authorized as `attach` (`authorizeRequest` with `route: "attach"`), and it only names runs the caller could attach to. Like `attach`, it sees runs in its own process only, unless the controller has a [run relay](#more-than-one-instance). When the process starts shutting down, the watch stream ends, so a rollout doesn't wait on it, and `useChat` follows the thread again on an instance that stays. A run that is going then, `startTurn`'s included, holds the shutdown until it has ended and its messages are stored, within `GEMI_SHUTDOWN_TIMEOUT` (see [the drain](./configuration.md#background-work-during-the-drain)).
 
 ## Refusals
 
@@ -12490,8 +12650,89 @@ if (first.finishReason === "awaiting-input") {
 A run lives in the process that started it, so a turn started in a `gemi queue:work` worker runs in that worker:
 
 - Await `result()` in the job, so the worker does not move on, or shut down, with the run still going.
-- A browser on another process sees the turn through the store (the messages are written as the run goes) rather than through the live stream: `attach` finds runs in its own process only. The thread lock is per process as well, so a browser turn and a server turn on the same thread in two processes are not ordered against each other.
+- Without a [run relay](#more-than-one-instance), a browser on another process sees the turn through the store (the messages are written as the run goes) rather than through the live stream: `attach` finds runs in its own process only. The thread lock is per process as well, so a browser turn and a server turn on the same thread in two processes are not ordered against each other.
 - The run's duration is bounded by the agent's `maxRunDurationMs`, as for a chat turn.
+
+## More than one instance
+
+Runs, `watch`, `attach`, `stop` and the thread's lock are per process by default. On several instances (replicas behind a load balancer, or a worker and a web process), a turn started on one instance (by `startTurn`, a voice call, a typed message) isn't seen live by a chat whose `watch` stream landed on another, and a turn sent on the other instance meanwhile isn't ordered against it. Give the controller a shared `runRelay` and every instance sees every run (#1416):
+
+```ts
+import { AgentController, DatabaseRunRelay } from "gemi/ai";
+import { DatabaseManager } from "gemi/database";
+import { app } from "gemi/foundation";
+
+// Once, at module scope: a controller is constructed per request.
+export const runRelay = new DatabaseRunRelay(app(DatabaseManager).connection());
+
+export class ChatController extends AgentController {
+  runRelay = runRelay;
+}
+```
+
+With it:
+
+- **`watch`** on any instance announces runs started on any other, and **`attach`** streams them: the instance that holds the run writes its frames to the database as it goes, in small chunks, and the other reads them, from a cursor (`Last-Event-ID`, `from`) or from the start, until the run ends. An ended run can still be attached to for `ttlMs`.
+- **`stop`** reaches a run held elsewhere, by `runId`, `clientRunId` or `threadId`, with the same owner rule.
+- **The thread's lock** is taken across instances, and the busy policy sees every instance's runs. `"supersede"` stops them and waits until their messages are stored, `"queue"` waits for them, `"skip"` skips. `"join"` can't put a message into a run in another process, so it waits for that run, like `"queue"`. `"parallel"` starts beside it. The voice bridge waits for a run on any instance before a spoken turn.
+- **A crashed instance** doesn't leave its threads busy: the holder touches its runs every `heartbeatMs`, and a run not touched for `staleMs` counts as ended. Every time is read on the database's clock, so instances whose clocks disagree still agree on that.
+- **A lost lease** (renewals that failed through a database blip, or found another holder) is noticed before the turn starts its run: the turn takes the lock again and looks again. Lost while the turn was setting up, its run is stopped.
+- **A frame write that fails** is tried three times. If it still fails, the copy stops there, and a reader on another instance gets an `error` event when it reaches the hole, so it reloads the thread instead of showing a message with a piece missing.
+- **Shutdown**: an `attach` stream reading another instance's run ends when this process starts shutting down, like `watch`, and the client attaches again elsewhere.
+
+The run itself still lives in the process that started it, as do `maxConcurrentRuns` and `maxThreadRuns`, which count this process's runs.
+
+`DatabaseRunRelay` is written for SQLite, Postgres and MySQL 8 or MariaDB 10.6+, in raw SQL like the other database stores. On Postgres every write is followed by a `NOTIFY` naming its run or thread, and one `LISTEN` connection per process wakes that run's or thread's readers on the other instances at once (Bun 1.4 or later, or the `postgres` package on Bun 1.3, as for the [change feed](./change-feed.md)). Elsewhere, and when it can't `LISTEN`, the other instances poll every `pollMs`. The lock is a lease in the [`gemi_locks` table](./jobs-and-queues.md#locks--the-lock-facade); pass `locks` for another `LockStore`. The sweep also deletes the thread locks no one holds.
+
+The tables are yours to create. With Prisma, add these models (and `GemiLock` from the locks section, if you don't have it) and run `prisma migrate dev`:
+
+```prisma
+model GemiAgentRun {
+  runId           String  @id @map("run_id")
+  threadId        String  @map("thread_id")
+  owner           String?
+  clientRunId     String? @map("client_run_id")
+  instanceId      String  @map("instance_id")
+  startedAt       BigInt  @map("started_at")
+  heartbeatAt     BigInt  @map("heartbeat_at")
+  endedAt         BigInt? @map("ended_at")
+  stopRequestedAt BigInt? @map("stop_requested_at")
+  stopReason      String? @map("stop_reason")
+  stopByCaller    Int     @default(0) @map("stop_by_caller")
+
+  @@index([threadId, startedAt])
+  @@index([clientRunId])
+  @@map("gemi_agent_runs")
+}
+
+model GemiAgentRunFrames {
+  runId   String @map("run_id")
+  seq     BigInt
+  lastSeq BigInt @map("last_seq")
+  frames  String
+
+  @@id([runId, seq])
+  @@map("gemi_agent_run_frames")
+}
+```
+
+On MySQL, add `@db.Text` to `stopReason` and `@db.LongText` to `frames`. Without Prisma, `await runRelay.createTable()` creates both tables and the lock table if they don't exist.
+
+| Option | Default | |
+|---|---|---|
+| `table`, `framesTable` | `gemi_agent_runs`, `gemi_agent_run_frames` | The tables' names, plain identifiers. |
+| `locks` | a `DatabaseLockStore` on the connection | Where the thread's lock is kept. |
+| `pollMs` | 250 | How often another instance looks for news when nothing woke it. |
+| `flushMs` | 50 | How long the holder gathers frames before it writes them. |
+| `heartbeatMs` | 5000 | How often the holder touches its runs. |
+| `staleMs` | 30000 | A run not touched for this long counts as ended. |
+| `ttlMs` | 60000 | How long an ended run can still be attached to. |
+| `retainMs` | 10 minutes | Ended runs and their frames are deleted this long after they ended, with the free thread locks. |
+| `sweepEveryMs` | 10 minutes | A new run sweeps old ones at most this often per process. `0` turns that off; call `runRelay.sweep()` from a `CronJob` instead. |
+| `lockTtlMs` | 30000 | The lock's lease, renewed while it is held. |
+| `notifyChannel` | `gemi_agent_runs` | Postgres: the `NOTIFY` channel. |
+
+A relay that can't be reached when a turn takes the thread's lock fails the turn, and so does one that stays unreachable for `staleMs` while a turn waits for a superseded run to end. One that fails after the run has started is reported to `onInternalError`, and the run goes on, seen by its own instance only. Implement `RunRelay` to keep runs elsewhere.
 
 ---
 
@@ -12886,7 +13127,7 @@ Set `voice` on the controller and mount the route:
 import { AgentController, AzureOpenAIProvider, VoiceHangup } from "gemi/ai";
 import type { VoiceConfig } from "gemi/ai";
 
-type PageBody = { pageId: string; selectedNode?: string };
+type PageBody = { pageId: string; selectedNode?: string; tone?: "formal" | "casual" };
 
 export class PageBuilderController extends AgentController<typeof siteAgent, PageBody> {
   agent = siteAgent;
@@ -12956,9 +13197,15 @@ The app's `body` keys must not be named `sdp`, `threadId` or `pushToTalk`. The r
 
 ### What the bridge does
 
-- **One turn at a time.** A request that arrives while a turn is running is queued (up to `limits.maxQueued`, default 3) and answered at once with `status: "queued"`, so the voice can say "after this one". When the queue is full, the answer is `status: "busy"`. A run already going on the thread, such as a typed message, is waited for, and looked for again right before `startTurn`. Two limits remain. `liveRuns` is per process, so a run on another instance isn't seen. And a typed message that starts in the instant between that last look and `startTurn` is superseded, as one typed message supersedes another. `stop_work` before a request has started means it never starts.
+- **One turn at a time.** A request that arrives while a turn is running is queued (up to `limits.maxQueued`, default 3) and answered at once with `status: "queued"`, so the voice can say "after this one". When the queue is full, the answer is `status: "busy"`. A run already going on the thread, such as a typed message, is waited for, and looked for again right before `startTurn`. Two limits remain. `liveRuns` is per process, so a run on another instance isn't seen, unless the controller has a [run relay](./ai-server-turns.md#more-than-one-instance). And a typed message that starts in the instant between that last look and `startTurn` is superseded, as one typed message supersedes another. `stop_work` before a request has started means it never starts.
 - **The user is captured once.** Delegated turns run as the user `start` saw, for the whole call. A sign-out or revoked access mid-call is seen only when `authorizeRequest` refuses a turn.
 - **Outcomes.** When a turn ends, the delegate call's output is `{ status: "done", text }`, `{ status: "needs_input", questions }`, `{ status: "failed", message }`, `{ status: "stopped" }` or `{ status: "refused", message }` (an `AgentTurnError` from `startTurn`). Then the voice is asked to respond, so it speaks the outcome. For a request that was answered `queued`, the outcome arrives as a note instead. If a response is still in flight, the bridge waits for it to finish before asking for another.
+- **A request's own body.** Every delegated turn gets the session's `body` (what `useVoiceSession` sent, or the latest `setBody`). To add fields from what was said, as a typed message's client body can (a `tone` hint, the item the request is about), return `turnBody({ body, text, session })` from `start`. It is called before each spoken request's `startTurn` with a copy of the latest session body, the request's text and the session (`{ sessionId, threadId, callId, body, user }`). What it answers is that turn's body only: the session body doesn't change, and the next request starts from it again. The answer goes through `startTurn` like any body, so `authorizeRequest` still checks it, and `instructions()`, `trailingContext`, `context()` and the tools see it. It is not called for `answer_question`'s answers. If it throws, or answers something that isn't an object, the turn runs on the session body, and the call's first failure is logged.
+
+  ```typescript
+  turnBody: ({ body, text }) => ({ ...body, tone: /\bformal\b/i.test(text) ? "formal" : "casual" }),
+  ```
+
 - **Progress.** While a turn runs, each tool call (and a string, or a `message` / `label` / `title` that a tool yields) becomes a quiet `system` note in the voice conversation, at most one per `limits.progressIntervalMs` (default 4 s). Pass `progress(event)` to summarise the run's events yourself.
 - **Barge-in** stays native: server VAD cancels the spoken response but never the work. Only `stop_work` stops a turn.
 - **Questions.** A turn that ends `awaiting-input` hands its pending calls to the voice. `answer_question` answers a `question` call with the spoken answer. It approves an `approval` call only when `approve: true`, and otherwise denies it with the answer as the reason. It denies a `client` call, since it can't run in a voice call.
@@ -13045,11 +13292,62 @@ start: async ({ body, user }) => ({
 
 ### More than one instance
 
-A session's record (`callId`, `threadId`, owner, `body`, end) lives in `voiceStore`, a `VoiceSessionStore` with `create`, `get` and `update`. The default `MemoryVoiceSessionStore` is per process. With more than one instance, assign a shared store:
+A session's record (`callId`, `threadId`, owner, `body`, end) lives in `voiceStore`, a `VoiceSessionStore` with `create`, `get` and `update`. The default `MemoryVoiceSessionStore` is per process. With more than one instance, assign `DatabaseVoiceSessionStore`, which keeps the sessions in a table of the app's database:
+
+```ts
+import { AgentController, DatabaseVoiceSessionStore } from "gemi/ai";
+import { DatabaseManager } from "gemi/database";
+import { app } from "gemi/foundation";
+
+// Once, at module scope: a controller is constructed per request.
+export const voiceStore = new DatabaseVoiceSessionStore(app(DatabaseManager).connection());
+
+export class ChatController extends AgentController {
+  voiceStore = voiceStore;
+}
+```
+
+Then:
 
 - A `PATCH` on another instance writes the store, and the bridge reads the latest `body` before every delegated turn. `contextNote` fires only on the instance that holds the bridge.
+- A chat on another instance sees the delegated turns live only with a [run relay](./ai-server-turns.md#more-than-one-instance), which also orders them against typed messages sent there.
 - A `DELETE` on another instance hangs the call up at the vendor. The holder's sideband sees the call end and runs `onEnd` (`call_ended`).
-- A sideband that drops is re-opened by `callId` (see above). The bridge itself lives in the process that started it: on shutdown, call `VoiceBridge.endAll("Voice paused. Tap the microphone to resume.")`.
+- A sideband that drops is re-opened by `callId` (see above). The bridge itself lives in the process that started it: on shutdown, call `VoiceBridge.endAll("Voice paused. Tap the microphone to resume.")`. To say the line in each caller's language, pass a function instead: it gets `{ sessionId, threadId, callId, body, user }` for each call and answers its line (or nothing, for none).
+
+```ts
+await VoiceBridge.endAll(({ body }) =>
+  body.locale === "de" ? "Sprache pausiert." : "Voice paused. Tap the microphone to resume.",
+);
+```
+
+`DatabaseVoiceSessionStore` is written for SQLite, Postgres and MySQL 8 or MariaDB 10.6+, in raw SQL like the other database stores. The table is yours to create. With Prisma, add this model and run `prisma migrate dev`:
+
+```prisma
+model GemiVoiceSession {
+  id        String  @id
+  callId    String  @map("call_id")
+  threadId  String  @map("thread_id")
+  owner     String?
+  body      String
+  startedAt BigInt  @map("started_at")
+  endedAt   BigInt? @map("ended_at")
+  endReason String? @map("end_reason")
+
+  @@index([endedAt, startedAt])
+  @@map("gemi_voice_sessions")
+}
+```
+
+On MySQL, add `@db.LongText` to `body`. Without Prisma, `await voiceStore.createTable()` creates the same table and index if they do not exist.
+
+| Option | Default | |
+|---|---|---|
+| `table` | `gemi_voice_sessions` | The table's name, a plain identifier. |
+| `retainEndedMs` | 1 day | Ended sessions are deleted this long after they ended. |
+| `retainUnendedMs` | 1 day | Sessions never marked ended (their process died first) are deleted this long after they started. |
+| `sweepEveryMs` | 10 minutes | `create` deletes old sessions at most this often per process. `0` turns that off; call `voiceStore.sweepEnded()` from a `CronJob` instead. |
+
+`update` writes only the columns it is given, in one statement, so a `PATCH`'s `body` and the bridge's end, written at the same time on two instances, don't overwrite each other.
 
 ### Without the route
 
@@ -13087,7 +13385,7 @@ export function VoiceButton({ threadId, pageId }: { threadId: string; pageId: st
 | `captions` | The last 20 lines, the user's and the voice's: `{ id, role, text, final }` |
 | `error` | Why the call couldn't start or ended early. `code` is `microphone_denied`, `unsupported`, or the route's error code (`out_of_credits`, `voice_unavailable`…), and `status` is the route's HTTP status. |
 | `start()` | Asks for the microphone and starts the call. Call it from a click: browsers allow the microphone and audio playback only after a user gesture. |
-| `end()` | Hangs up through the route. Unmounting does too. |
+| `end()` | Hangs up through the route. Unmounting does too. While the call is still `connecting`, it cancels the start: the status is `ended` at once, the microphone and the connection are released, and a call the route already created is hung up through it. `onEnd` runs once, and no `error` is set. |
 | `mute(on?)`, `muted` | Turns the microphone track off. |
 | `setPushToTalk(on)`, `press()`, `release()` | Push-to-talk turns voice activity detection off. `press` opens the microphone, and `release` commits the turn and asks for an answer. The `pushToTalk` option starts the call that way. |
 | `setBody(body)` | `PATCH`es the session's body, such as the selection, for the next delegated request. |
@@ -19716,8 +20014,8 @@ handler that isn't given one.
 The same middleware works on a view route, and a loader can call `fromRoute(req)`. A refusal
 there renders **the app's `404` view**, the same way a missing record does: a page load answers
 with the refusal's status (404, or 403 with `refuse: "forbidden"`) and `Cache-Control: no-store`,
-and a client navigation gets `is404`, so the client router shows the `404` view instead of
-leaving the previous page up.
+and a client navigation gets the same status with `is404` in its data, so the client router shows
+the `404` view instead of leaving the previous page up.
 
 This holds for every refusal thrown by a view route's middleware or loader, not only a policy's:
 a request breaker whose page answer is a 403 or a 404 (`InsufficientPermissionsError`,
@@ -19778,7 +20076,7 @@ don't construct them yourself; they are thrown for you by the middleware / facad
 | `NotFoundError` | `404` `{ kind: "not_found", message, status: 404 }` (default message `"Not found"`) | the app's `404` view, under `404` |
 
 A view response is what a view route's middleware or loader gets. A client navigation to a view
-that renders the `404` view this way gets `is404` rather than the status (see
+that renders the `404` view this way gets the same status, with `is404` in its data (see
 [Resource policies](#on-view-routes)). Before this, a refusal rendered its message, or nothing,
 as a plain-text page.
 
@@ -19818,7 +20116,7 @@ async function update() {
 > An app upgrading from 0.62, where it answered `401`, can keep that while its shipped clients
 > catch up: `InsufficientPermissionsError.apiStatus = 401`, set once at module scope in
 > `app/kernel/Kernel.ts`. It sets API routes. A view route renders the `404` view either way:
-> a full page load under `403`, a `.json` navigation as `is404`. See UPGRADE.md.
+> a full page load and a `.json` navigation both under `403`. See UPGRADE.md.
 
 ## Related
 
@@ -20571,6 +20869,7 @@ Redirect.external("https://stripe.com/checkout/...");
 - `Lang.locale()` — the active locale for this request (falls back to the default locale outside a request).
 - `Lang.getDefaultLocale()` — the configured default locale.
 - `Lang.getSupportedLocales()` — the configured list of supported locales.
+- `Lang.direction(locale?)` — `"ltr"` or `"rtl"` for the request's locale (or the one given), honouring `translation.directions`.
 - `Lang.setLocale(locale?)` — persists the locale in the `i18n-locale` cookie (validated against supported locales) and returns the resolved locale.
 
 ```typescript
@@ -25695,6 +25994,8 @@ t.jsx("notice", {
 });
 ```
 
+Interpolated values are **bidi-isolated** where they could reorder the text around them: in a right-to-left locale every value, and in any locale a value that holds right-to-left characters (an Arabic name in an English sentence). See [Bidi-safe interpolation](#bidi-safe-interpolation-and-formatting).
+
 > **Note:** dictionaries have no plural syntax yet. Handle plurals with a `{{count:number}}` placeholder plus wording, a function param, or separate keys per plural form; `t.format.plural(count)` returns the locale's plural category (`"one"`, `"few"`, `"other"`, …) to pick the key with.
 
 ## Locale configuration
@@ -25750,6 +26051,7 @@ Configuration fields:
 - **`onLocaleChange(locale)`** — hook called when the active locale changes.
 - **`timeZone`** — the IANA time zone [formatting](#formatting-dates-and-numbers) uses (default `"UTC"`). An unknown zone fails at boot.
 - **`detectTimeZone(req)`** — resolve the zone for one request, e.g. from a cookie or the signed-in user's profile. Return `null` to use `timeZone`; a zone `Intl` does not know is ignored the same way, so a forged cookie cannot break the page.
+- **`directions`** — `{ "ku-IQ": "rtl" }`: the direction of a locale where gemi's own reading is not the one you want, keyed by the full tag or its primary language. See [Right-to-left languages](#right-to-left-languages).
 - **`prefetch`**, **`components`** — deprecated; see [Legacy dictionaries](#legacy-dictionaries).
 
 ### Opting out of locale routing
@@ -26006,11 +26308,12 @@ In a component that already reads a dictionary, `t.format` is the same formatter
 | `dateTime(value, options?)` | `{ dateStyle: "medium", timeStyle: "short" }` | |
 | `number(value, options?)` | `Intl.NumberFormat` | currency, percent, units |
 | `relative(value, unit, options?)` | `Intl.RelativeTimeFormat` | `relative(-3, "day")` → "3 days ago" |
-| `list(values, options?)` | `Intl.ListFormat` | |
+| `list(values, options?)` | `Intl.ListFormat` | items bidi-isolated like interpolated values |
+| `isolate(value)` | `value` in FSI…PDI | for concatenating a formatted value into text by hand |
 | `plural(count, options?)` | `Intl.PluralRules` | returns the category: `"one"`, `"other"`, … |
 | `dateTimeFormat(options?)` | the cached `Intl.DateTimeFormat` | for `formatToParts` / `formatRange` |
 
-`options` are the standard `Intl` options. Options that only adjust (such as `{ timeZone }` or `{ hour12: false }`) keep the default fields. The formatter also exposes `locale` and `timeZone`. `Intl` formatters are cached per locale and options.
+`options` are the standard `Intl` options. Options that only adjust (such as `{ timeZone }` or `{ hour12: false }`) keep the default fields. The formatter also exposes `locale`, `timeZone` and `dir`. `Intl` formatters are cached per locale and options.
 
 ### Time zone
 
@@ -26034,6 +26337,90 @@ To show the viewer's own clock without telling the server, read `Intl.DateTimeFo
 
 On the server, `Lang.formatter()` gives the same formatter for the current request's locale and zone (see below), and `Lang.timeZone()` returns the zone.
 
+## Right-to-left languages
+
+gemi renders Arabic, Hebrew, Persian, Urdu and every other right-to-left locale the right way round with no setup: the direction comes from the locale, `<html dir>` is rendered on the server together with `lang` (so there is no flash), and interpolated values are isolated so they cannot scramble the sentence around them. What is left to the app is writing its CSS with logical properties.
+
+### How the direction is decided
+
+For the page's locale, in order:
+
+1. **`translation.directions`**, keyed by the full tag or its primary language.
+2. **The script the tag names** (`pa-Arab`, `az-Arab`, `sd-Deva`), else the **script the locale is likely written in** (`Intl.Locale#maximize()`: `ar` → Arab, `uz-AF` → Arab, `ku` → Latn).
+3. **`Intl.Locale#getTextInfo()`** (or `textInfo`) where the runtime has it, for a script gemi does not list.
+4. **A fallback list** of right-to-left languages (`ar`, `he`, `fa`, `ur`, `ps`, `ckb`, `dv`, `yi`, `syr`, `ug`, …).
+
+The server resolves it once and ships it with the page, so the server render and the hydrating browser always agree.
+
+### Opting a locale into right to left
+
+A locale gemi reads as left to right but your audience writes right to left (Kurdish as written in Iraq), or a right-to-left pseudo-locale for testing layouts, goes in `directions`. It works the other way too.
+
+```typescript
+// app/config/translation.ts
+export default defineTranslationConfig({
+  supportedLocales: ["en-US", "ar-EG", "ku-IQ", "en-XA"],
+  directions: { "ku-IQ": "rtl", "en-XA": "rtl" },
+});
+```
+
+Adding `ar-EG` (or `he-IL`, `fa-IR`, `ur-PK`) to `supportedLocales` is enough on its own; `directions` is only for overrides.
+
+### `<html dir>`
+
+The root layout's `htmlAttributes` carries `lang` and `dir`; spread it onto `<html>` (see [views and layouts](./views-and-layouts.md#html-lang-dir-canonical-and-alternates)). `Meta.htmlAttributes({ lang })` brings that language's direction, and `Meta.htmlAttributes({ dir })` sets one outright. On a client navigation into another locale (`setLocale`), gemi moves `<html lang dir>` along when the layout spread `htmlAttributes`.
+
+### `useDirection`
+
+```tsx
+import { useDirection } from "gemi/client";
+
+function Back() {
+  const dir = useDirection(); // "ltr" | "rtl"
+  return <ArrowLeftIcon className={dir === "rtl" ? "-scale-x-100" : undefined} />;
+}
+```
+
+`useDirection()` is the direction `<html>` renders with: the locale's, a `Meta.htmlAttributes` the response set, and whatever client navigations moved it to. It works in islands on static pages too, and is safe to branch on during render. `useFormatter().dir` (and `t.format.dir`) is the direction of the formatter's own locale. On the server, `Lang.direction()`.
+
+### Bidi-safe interpolation and formatting
+
+A value from outside the string, such as a name, a number, a price or a date, has a direction of its own, and the Unicode bidi algorithm lets it pull its neighbours along: an Arabic name followed by "ordered 3 items" can print as "3 ordered *name* items", and a price inside a Hebrew sentence can split around its currency sign. gemi isolates the value so it is laid out on its own:
+
+- **`t(...)`, `translate(...)`, `useTranslator`, `Dictionary.text`:** every interpolated value in a right-to-left locale, and in any locale a value holding right-to-left characters, is wrapped in U+2068 FIRST STRONG ISOLATE … U+2069 POP DIRECTIONAL ISOLATE. A left-to-right value in a left-to-right string is left untouched.
+- **`t.jsx(...)`:** the same values are wrapped in `<bdi>` instead. Content from a function param (`{{link:[...]}}`) is yours and is left alone.
+- **`format.list(...)`:** items are isolated under the same rule, and print the same on every runtime (newer ICU isolates list items itself, older ICU does not).
+- **`format.isolate(value)`** / **`isolate(value)`** (from `gemi/client` or `gemi/i18n`): wrap a formatted value yourself when you build a string by hand. In JSX, render the value inside `<bdi>`.
+
+```tsx
+const t = useDictionary(dict);
+// "مرحبا {{name}}، طلبك {{total}}"
+t("greeting", { name: user.name, total: t.format.number(order.total, { style: "currency", currency: "USD" }) });
+
+// Built by hand: isolate what you interpolate.
+`${format.isolate(user.name)} · ${format.isolate(format.date(order.createdAt))}`;
+```
+
+FSI and PDI are invisible and copy along with the text. Strip them (`text.replace(/[\u2068\u2069]/g, "")`) before comparing a translated string with a plain one, or before using it where invisible characters matter, such as a URL slug or a filename.
+
+### Write CSS with logical properties
+
+`dir="rtl"` mirrors the flow of text and of flex and grid rows, but not physical properties: `margin-left` stays on the left. Write styles in terms of the inline start and end instead, and the same CSS serves both directions:
+
+| Physical | Logical | Tailwind (v3.3+) |
+|---|---|---|
+| `margin-left` / `margin-right` | `margin-inline-start` / `margin-inline-end` | `ms-*` / `me-*` |
+| `padding-left` / `padding-right` | `padding-inline-start` / `padding-inline-end` | `ps-*` / `pe-*` |
+| `left` / `right` | `inset-inline-start` / `inset-inline-end` | `start-*` / `end-*` |
+| `border-left` / `border-right` | `border-inline-start` / `border-inline-end` | `border-s` / `border-e` |
+| `border-top-left-radius` | `border-start-start-radius` | `rounded-s-*`, `rounded-ss-*` |
+| `text-align: left` / `right` | `text-align: start` / `end` | `text-start` / `text-end` |
+| `float: left` | `float: inline-start` | `float-start` |
+
+- Icons that point a way (back and forward arrows, chevrons, a "send" plane) flip in right-to-left: `rtl:-scale-x-100` in Tailwind, or `[dir="rtl"] .icon { transform: scaleX(-1) }`. Icons that depict a real object (a clock, a checkmark, a play button) do not.
+- `translate-x-*`, `space-x-*` and transforms are physical; prefer `gap-*`, and use Tailwind's `rtl:` variant (`rtl:-translate-x-1/2`) where a transform has to mirror.
+- Numbers, phone numbers, code and email addresses stay left to right inside right-to-left text: put them in `<bdi>` or `dir="ltr"` when they are not going through a dictionary.
+
 ## Server-side translation
 
 ### `Lang` facade
@@ -26048,6 +26435,7 @@ Lang.getDefaultLocale();
 Lang.getSupportedLocales();
 Lang.setLocale("tr-TR"); // validates against supportedLocales, sets the cookie
 Lang.timeZone(); // the request's formatting zone (detectTimeZone, else timeZone)
+Lang.direction(); // "ltr" | "rtl" for the request's locale (or Lang.direction("ar"))
 Lang.formatter().date(order.createdAt); // request locale + zone
 Lang.formatter({ locale: "tr-TR", timeZone: "Europe/Istanbul" });
 ```

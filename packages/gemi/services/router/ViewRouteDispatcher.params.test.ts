@@ -156,7 +156,7 @@ describe("view route parameters", () => {
 
   test("a malformed escape is a 404 client navigation that runs no loader", async () => {
     const res = await navigate("/notes/%E0%A4%A.json");
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
     expect((await res.json()).is404).toBe(true);
     expect(seen).toEqual([]);
   });

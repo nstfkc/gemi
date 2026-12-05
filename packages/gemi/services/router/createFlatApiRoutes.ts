@@ -11,6 +11,7 @@ import {
 import type { RouterMiddleware } from "../../http/Router";
 import type { RouteBodyLimitDefault } from "../../http/bodyLimit";
 import { normalizeCorsPolicy, type NormalizedCorsPolicy } from "../../http/corsPolicy";
+import { compareRouteSpecificity } from "../../utils/routeSpecificity";
 
 type ApiRouteExec = any;
 export type FlatApiRoutes = Record<
@@ -266,10 +267,6 @@ export function createFlatApiRoutes(
   }
 
   return Object.fromEntries(
-    Object.entries(flatApiRoutes).sort(([a], [b]) => {
-      const x = a.split("/").length + a.split(":").length;
-      const y = b.split("/").length + b.split(":").length;
-      return x - y;
-    }),
+    Object.entries(flatApiRoutes).sort(([a], [b]) => compareRouteSpecificity(a, b)),
   );
 }

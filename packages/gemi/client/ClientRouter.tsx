@@ -30,8 +30,9 @@ import { useNavigate } from "./useNavigate";
 import { type PageData, type RouteState, RouteStateProvider } from "./RouteStateContext";
 import type { Action } from "history";
 import { useRouteData } from "./useRouteData";
-import { updateMeta } from "./Head";
-import { resolveHtmlAttributes, type RootLayoutProps } from "./htmlAttributes";
+import { rememberDocumentLocale, updateMeta } from "./Head";
+import { resolveHtmlAttributes, textDirection, type RootLayoutProps } from "./htmlAttributes";
+import { DocumentDirectionContext } from "./useDirection";
 import { RouteTransitionProvider } from "./RouteTransitionProvider";
 import { ThemeProvider } from "./ThemeProvider";
 import { canonicalPath } from "../utils/pathParams";
@@ -468,7 +469,7 @@ const Routes = (props: { componentTree: ComponentTree }) => {
           appId,
           features,
         } = payload;
-        updateMeta(meta, i18n?.currentLocale ?? i18n?.defaultLocale);
+        updateMeta(meta, i18n?.currentLocale ?? i18n?.defaultLocale, i18n?.dir);
         if (directive?.kind === "Redirect") {
           // An absolute URL (`Redirect.external`, an off-origin sign-in page)
           // is not a route: the router would prefix a locale and look it up.
@@ -620,10 +621,12 @@ export const ClientRouter = (props: {
     i18n,
     meta,
   } = useContext(ServerDataContext);
-  const htmlAttributes = resolveHtmlAttributes(
-    meta?.htmlAttributes,
-    i18n.currentLocale ?? i18n.defaultLocale,
-  );
+  const locale = i18n.currentLocale ?? i18n.defaultLocale;
+  const localeDir = i18n.dir ?? textDirection(locale);
+  const htmlAttributes = resolveHtmlAttributes(meta?.htmlAttributes, locale, localeDir);
+  const documentDirection =
+    htmlAttributes.dir === "auto" ? localeDir : htmlAttributes.dir;
+  rememberDocumentLocale(locale, Boolean(meta?.htmlAttributes));
 
   return (
     <ThemeProvider>
@@ -646,9 +649,11 @@ export const ClientRouter = (props: {
               urlLocaleSegment={router.urlLocaleSegment}
             >
               <StrictMode>
-                <RootLayout locale={i18n.currentLocale} htmlAttributes={htmlAttributes}>
-                  <Routes componentTree={componentTree} />
-                </RootLayout>
+                <DocumentDirectionContext.Provider value={documentDirection}>
+                  <RootLayout locale={i18n.currentLocale} htmlAttributes={htmlAttributes}>
+                    <Routes componentTree={componentTree} />
+                  </RootLayout>
+                </DocumentDirectionContext.Provider>
               </StrictMode>
             </ClientRouterProvider>
           </ComponentsProvider>
