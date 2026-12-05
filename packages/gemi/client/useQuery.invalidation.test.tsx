@@ -66,13 +66,18 @@ function Reader(props: { id: string; path: string; search?: Record<string, any> 
 
 const text = (id: string) => screen.getByTestId(id).textContent;
 
-let trigger: (input?: unknown) => Promise<unknown>;
-function Mutation(props: { path: string; params?: Record<string, any>; invalidates?: string[] }) {
+let trigger: (input?: unknown, call?: { params?: Record<string, any> }) => Promise<unknown>;
+function Mutation(props: {
+  path: string;
+  params?: Record<string, any>;
+  invalidates?: string[];
+  concurrency?: "latest" | "parallel";
+}) {
   const mutation = useMutation(
     "POST" as never,
     props.path as never,
     { params: props.params } as never,
-    { invalidates: props.invalidates },
+    { invalidates: props.invalidates, concurrency: props.concurrency },
   );
   trigger = mutation.trigger as typeof trigger;
   return null;
@@ -155,6 +160,41 @@ describe("a mutation's `invalidates`", () => {
 
     await waitFor(() => expect(text("tags")).toBe("/records/tags#2"));
     expect(text("posts")).toBe("/records/posts#1");
+  });
+
+  test("`:param` segments are filled from the call's params, over the hook's (#1438)", async () => {
+    stubNetwork();
+    render(<Screen invalidates={["/records/:collection"]} params={{ collection: "posts" }} />);
+    await settled();
+
+    await act(() => trigger({}, { params: { collection: "tags" } }));
+
+    await waitFor(() => expect(text("tags")).toBe("/records/tags#2"));
+    expect(text("posts")).toBe("/records/posts#1");
+  });
+
+  test("parallel calls with different params each invalidate their own keys (#1438)", async () => {
+    stubNetwork();
+    render(
+      <Providers>
+        <Reader id="posts" path="/records/posts" />
+        <Reader id="tags" path="/records/tags" />
+        <Reader id="progress" path="/setup-progress" />
+        <Mutation path="/records/:collection" invalidates={["/records/:collection"]} concurrency="parallel" />
+      </Providers>,
+    );
+    await settled();
+
+    await act(() =>
+      Promise.all([
+        trigger({}, { params: { collection: "posts" } }),
+        trigger({}, { params: { collection: "tags" } }),
+      ]),
+    );
+
+    await waitFor(() => expect(text("posts")).toBe("/records/posts#2"));
+    await waitFor(() => expect(text("tags")).toBe("/records/tags#2"));
+    expect(text("progress")).toBe("/setup-progress#1");
   });
 
   test("a `path?search` key refetches that variant alone", async () => {

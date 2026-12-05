@@ -130,10 +130,17 @@ function invalidatedKeys(
 }
 
 /**
- * Callbacks for one `trigger` call. They run after the hook's own, and only
- * when the hook's would: in `"latest"` mode a superseded call runs neither.
+ * Options for one `trigger` call. The callbacks run after the hook's own, and
+ * only when the hook's would: in `"latest"` mode a superseded call runs
+ * neither.
+ *
+ * `params` are the route params for this call alone, merged over the hook's
+ * (which are merged over the page's), so a component can post to the item it
+ * picks at click time: `trigger(body, { params: { productId } })` (#1438).
+ * They fill `:param` segments in `invalidates` keys and `updates` paths too.
  */
-export type MutationCallConfig<T, E = never> = {
+export type MutationCallConfig<T, E = never, P = Record<string, any>> = {
+  params?: P;
   onSuccess?: (data: T) => void;
   onError?(error: WithMutationErrorHelpers<MutationError | E>): void;
 };
@@ -248,7 +255,7 @@ export function useMutation<
 
   async function trigger(
     input?: U,
-    call: MutationCallConfig<T, E> = {},
+    call: MutationCallConfig<T, E, Partial<ParseParams<K>>> = {},
   ): Promise<T | undefined> {
     const controller = new AbortController();
     abortController.current = controller;
@@ -299,8 +306,11 @@ export function useMutation<
         formData.current = new FormData();
       }
     };
-    const params =
-      "params" in inputs ? { ..._params, ...inputs.params } : _params;
+    const params = {
+      ..._params,
+      ...("params" in inputs ? inputs.params : {}),
+      ...call.params,
+    };
     const search = "search" in inputs ? inputs.search : {};
     const searchParams = new URLSearchParams(search);
     const finalUrl = [applyParams(String(url).replace(`${method}:`, ""), params), searchParams.toString()].filter(Boolean).join("?");
@@ -389,7 +399,7 @@ export function useMutation<
       }
 
       clearPrefetchCache?.();
-      extras?.applyQueryUpdates(getResource, _params, options.updates, data);
+      extras?.applyQueryUpdates(getResource, { ..._params, ...call.params }, options.updates, data);
       options.onSuccess(data);
       call.onSuccess?.(data);
 
@@ -562,12 +572,16 @@ export function useUpload<
   // cancelled upload's `trigger` never settled (issue #671).
   const trigger = async (
     fileList: FileList | null | File,
+    call: { params?: Partial<ParseParams<K>> } = {},
   ): Promise<T | undefined> => {
     if (!fileList) {
       return;
     }
-    const params =
-      "params" in inputs ? { ..._params, ...inputs.params } : _params;
+    const params = {
+      ..._params,
+      ...("params" in inputs ? inputs.params : {}),
+      ...call.params,
+    };
     const finalUrl = applyParams(String(url).replace("POST:", ""), params);
 
     const method = "POST";
@@ -683,7 +697,7 @@ export function useUpload<
       const json = JSON.parse(outcome.body);
       clearPrefetchCache?.();
       if (options.updates) {
-        (await loadOrNull())?.applyQueryUpdates(getResource, _params, options.updates, json);
+        (await loadOrNull())?.applyQueryUpdates(getResource, { ..._params, ...call.params }, options.updates, json);
       }
       options?.onSuccess?.(json);
       setState("done");
