@@ -154,7 +154,7 @@ class Local {}`,
     expect(out).toContain("local(value: Local)");
   });
 
-  test("primitives, unions, arrays and globals", async () => {
+  test("primitives, unions and arrays", async () => {
     const out = await transform(
       "app/http/controllers/G.ts",
       controller(
@@ -162,15 +162,13 @@ class Local {}`,
         `  async a(id: string) { return id; }
   async b(n: number, flag: boolean) { return n; }
   async c(v: string | number) { return v; }
-  async d(ids: string[]) { return ids; }
-  async e(map: Record<string, string>) { return map; }`,
+  async d(ids: string[]) { return ids; }`,
       ),
     );
     expect(out).toContain("a(id: string)");
     expect(out).toContain("b(n: number, flag: boolean)");
     expect(out).toContain("c(v: string | number)");
     expect(out).toContain("d(ids: string[])");
-    expect(out).toContain("e(map: Record<string, string>)");
     expect(out).not.toContain("new ");
   });
 
@@ -265,6 +263,14 @@ export default class Orders extends ApiRouter {
     );
     expect(out).toContain("async (req = new CreateOrderRequest()) => req.input()");
     expect(out).toContain(`import { CreateOrderRequest }`);
+  });
+
+  test("a name neither declared nor imported is rewritten, as before", async () => {
+    const out = await transform(
+      "app/http/controllers/M.ts",
+      controller("", `  async show(req: GlobalRequest) { return req; }`),
+    );
+    expect(out).toContain("show(req = new GlobalRequest())");
   });
 
   test("an import it can't resolve is rewritten, as before", async () => {

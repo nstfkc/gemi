@@ -32,9 +32,10 @@ export interface CustomRequestParserOptions {
  * - `request`: `HttpRequest` or a class that extends it,
  * - `other`: a type alias, an interface, an enum, a class that doesn't extend
  *   `HttpRequest`, anything that has no value to `new`,
- * - `unknown`: a class whose ancestry we can't follow, or an import we can't
- *   resolve. Rewritten, as before, so a request class we can't see into keeps
- *   working.
+ * - `unknown`: a class whose ancestry we can't follow, an import we can't
+ *   resolve, a name that is neither declared nor imported in the file.
+ *   Rewritten, as before, so a request class we can't see into keeps working:
+ *   only a type we positively know isn't a request is left alone.
  */
 type RequestKind = "request" | "other" | "unknown";
 
@@ -66,7 +67,9 @@ function collectModuleInfo(program: any, path: string | undefined): ModuleInfo {
   };
 
   // Records a declaration and returns the names it declares.
-  function declare(node: any): string[] {
+  // Not called `declare`: Bun 1.3 drops a `declare(x);` statement as if it
+  // were a TypeScript `declare` declaration.
+  function recordDeclaration(node: any): string[] {
     if (!node) {
       return [];
     }
@@ -132,7 +135,7 @@ function collectModuleInfo(program: any, path: string | undefined): ModuleInfo {
         }
         break;
       case "ExportNamedDeclaration":
-        for (const name of declare(node.declaration)) {
+        for (const name of recordDeclaration(node.declaration)) {
           info.exports.set(name, { local: name });
         }
         for (const specifier of node.specifiers ?? []) {
@@ -160,7 +163,7 @@ function collectModuleInfo(program: any, path: string | undefined): ModuleInfo {
           });
           info.exports.set("default", { local: "default" });
         } else {
-          const [name] = declare(declaration);
+          const [name] = recordDeclaration(declaration);
           if (name) {
             info.exports.set("default", { local: name });
           } else {
@@ -176,7 +179,7 @@ function collectModuleInfo(program: any, path: string | undefined): ModuleInfo {
         }
         break;
       default:
-        declare(node);
+        recordDeclaration(node);
     }
   }
 
@@ -332,8 +335,9 @@ export async function customRequestParser(
       return kind === "missing" ? "unknown" : kind;
     }
 
-    // Neither declared nor imported here: a global (`Request`, `Record`, …).
-    return name === "HttpRequest" ? "request" : "other";
+    // Neither declared nor imported here: a global, or something this
+    // analysis missed. Rewritten, as before.
+    return name === "HttpRequest" ? "request" : "unknown";
   }
 
   let fileInfo: ModuleInfo;
