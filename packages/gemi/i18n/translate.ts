@@ -37,5 +37,7 @@ export async function translate<
     );
   }
 
-  return parseTranslation(template, (params ?? {}) as any) as string;
+  return parseTranslation(template, (params ?? {}) as any, {
+    dir: Lang.direction(String(locale)),
+  }) as string;
 }

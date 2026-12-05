@@ -452,7 +452,8 @@ Meta.alternates([
 ```
 
 On a client-side navigation the `<html>` attributes and these links follow the
-new page.
+new page. For right-to-left locales, the `useDirection()` hook and logical CSS,
+see [Right-to-left languages](./i18n.md#right-to-left-languages).
 
 ### Robots
 

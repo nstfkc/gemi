@@ -5,7 +5,7 @@ import {
   isValidTimeZone,
   type Formatter,
 } from "../i18n/formatter";
-import { usePageI18n } from "./IslandI18nContext";
+import { pageDirection, usePageI18n } from "./IslandI18nContext";
 
 /**
  * Format dates, numbers, relative times and lists in the active locale and the
@@ -38,8 +38,10 @@ export function useFormatter(
     options.timeZone ??
     (isValidTimeZone(i18n?.timeZone) ? i18n.timeZone : DEFAULT_TIME_ZONE);
 
+  const dir = pageDirection(i18n, locale);
+
   return useMemo(
-    () => createFormatter({ locale, timeZone }),
-    [locale, timeZone],
+    () => createFormatter({ locale, timeZone, dir }),
+    [locale, timeZone, dir],
   );
 }

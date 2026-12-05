@@ -5440,7 +5440,8 @@ Meta.alternates([
 ```
 
 On a client-side navigation the `<html>` attributes and these links follow the
-new page.
+new page. For right-to-left locales, the `useDirection()` hook and logical CSS,
+see [Right-to-left languages](./i18n.md#right-to-left-languages).
 
 ### Robots
 
@@ -20789,6 +20790,7 @@ Redirect.external("https://stripe.com/checkout/...");
 - `Lang.locale()` — the active locale for this request (falls back to the default locale outside a request).
 - `Lang.getDefaultLocale()` — the configured default locale.
 - `Lang.getSupportedLocales()` — the configured list of supported locales.
+- `Lang.direction(locale?)` — `"ltr"` or `"rtl"` for the request's locale (or the one given), honouring `translation.directions`.
 - `Lang.setLocale(locale?)` — persists the locale in the `i18n-locale` cookie (validated against supported locales) and returns the resolved locale.
 
 ```typescript
@@ -25913,6 +25915,8 @@ t.jsx("notice", {
 });
 ```
 
+Interpolated values are **bidi-isolated** where they could reorder the text around them: in a right-to-left locale every value, and in any locale a value that holds right-to-left characters (an Arabic name in an English sentence). See [Bidi-safe interpolation](#bidi-safe-interpolation-and-formatting).
+
 > **Note:** dictionaries have no plural syntax yet. Handle plurals with a `{{count:number}}` placeholder plus wording, a function param, or separate keys per plural form; `t.format.plural(count)` returns the locale's plural category (`"one"`, `"few"`, `"other"`, …) to pick the key with.
 
 ## Locale configuration
@@ -25968,6 +25972,7 @@ Configuration fields:
 - **`onLocaleChange(locale)`** — hook called when the active locale changes.
 - **`timeZone`** — the IANA time zone [formatting](#formatting-dates-and-numbers) uses (default `"UTC"`). An unknown zone fails at boot.
 - **`detectTimeZone(req)`** — resolve the zone for one request, e.g. from a cookie or the signed-in user's profile. Return `null` to use `timeZone`; a zone `Intl` does not know is ignored the same way, so a forged cookie cannot break the page.
+- **`directions`** — `{ "ku-IQ": "rtl" }`: the direction of a locale where gemi's own reading is not the one you want, keyed by the full tag or its primary language. See [Right-to-left languages](#right-to-left-languages).
 - **`prefetch`**, **`components`** — deprecated; see [Legacy dictionaries](#legacy-dictionaries).
 
 ### Opting out of locale routing
@@ -26224,11 +26229,12 @@ In a component that already reads a dictionary, `t.format` is the same formatter
 | `dateTime(value, options?)` | `{ dateStyle: "medium", timeStyle: "short" }` | |
 | `number(value, options?)` | `Intl.NumberFormat` | currency, percent, units |
 | `relative(value, unit, options?)` | `Intl.RelativeTimeFormat` | `relative(-3, "day")` → "3 days ago" |
-| `list(values, options?)` | `Intl.ListFormat` | |
+| `list(values, options?)` | `Intl.ListFormat` | items bidi-isolated like interpolated values |
+| `isolate(value)` | `value` in FSI…PDI | for concatenating a formatted value into text by hand |
 | `plural(count, options?)` | `Intl.PluralRules` | returns the category: `"one"`, `"other"`, … |
 | `dateTimeFormat(options?)` | the cached `Intl.DateTimeFormat` | for `formatToParts` / `formatRange` |
 
-`options` are the standard `Intl` options. Options that only adjust (such as `{ timeZone }` or `{ hour12: false }`) keep the default fields. The formatter also exposes `locale` and `timeZone`. `Intl` formatters are cached per locale and options.
+`options` are the standard `Intl` options. Options that only adjust (such as `{ timeZone }` or `{ hour12: false }`) keep the default fields. The formatter also exposes `locale`, `timeZone` and `dir`. `Intl` formatters are cached per locale and options.
 
 ### Time zone
 
@@ -26252,6 +26258,90 @@ To show the viewer's own clock without telling the server, read `Intl.DateTimeFo
 
 On the server, `Lang.formatter()` gives the same formatter for the current request's locale and zone (see below), and `Lang.timeZone()` returns the zone.
 
+## Right-to-left languages
+
+gemi renders Arabic, Hebrew, Persian, Urdu and every other right-to-left locale the right way round with no setup: the direction comes from the locale, `<html dir>` is rendered on the server together with `lang` (so there is no flash), and interpolated values are isolated so they cannot scramble the sentence around them. What is left to the app is writing its CSS with logical properties.
+
+### How the direction is decided
+
+For the page's locale, in order:
+
+1. **`translation.directions`**, keyed by the full tag or its primary language.
+2. **The script the tag names** (`pa-Arab`, `az-Arab`, `sd-Deva`), else the **script the locale is likely written in** (`Intl.Locale#maximize()`: `ar` → Arab, `uz-AF` → Arab, `ku` → Latn).
+3. **`Intl.Locale#getTextInfo()`** (or `textInfo`) where the runtime has it, for a script gemi does not list.
+4. **A fallback list** of right-to-left languages (`ar`, `he`, `fa`, `ur`, `ps`, `ckb`, `dv`, `yi`, `syr`, `ug`, …).
+
+The server resolves it once and ships it with the page, so the server render and the hydrating browser always agree.
+
+### Opting a locale into right to left
+
+A locale gemi reads as left to right but your audience writes right to left (Kurdish as written in Iraq), or a right-to-left pseudo-locale for testing layouts, goes in `directions`. It works the other way too.
+
+```typescript
+// app/config/translation.ts
+export default defineTranslationConfig({
+  supportedLocales: ["en-US", "ar-EG", "ku-IQ", "en-XA"],
+  directions: { "ku-IQ": "rtl", "en-XA": "rtl" },
+});
+```
+
+Adding `ar-EG` (or `he-IL`, `fa-IR`, `ur-PK`) to `supportedLocales` is enough on its own; `directions` is only for overrides.
+
+### `<html dir>`
+
+The root layout's `htmlAttributes` carries `lang` and `dir`; spread it onto `<html>` (see [views and layouts](./views-and-layouts.md#html-lang-dir-canonical-and-alternates)). `Meta.htmlAttributes({ lang })` brings that language's direction, and `Meta.htmlAttributes({ dir })` sets one outright. On a client navigation into another locale (`setLocale`), gemi moves `<html lang dir>` along when the layout spread `htmlAttributes`.
+
+### `useDirection`
+
+```tsx
+import { useDirection } from "gemi/client";
+
+function Back() {
+  const dir = useDirection(); // "ltr" | "rtl"
+  return <ArrowLeftIcon className={dir === "rtl" ? "-scale-x-100" : undefined} />;
+}
+```
+
+`useDirection()` is the direction `<html>` renders with: the locale's, a `Meta.htmlAttributes` the response set, and whatever client navigations moved it to. It works in islands on static pages too, and is safe to branch on during render. `useFormatter().dir` (and `t.format.dir`) is the direction of the formatter's own locale. On the server, `Lang.direction()`.
+
+### Bidi-safe interpolation and formatting
+
+A value from outside the string, such as a name, a number, a price or a date, has a direction of its own, and the Unicode bidi algorithm lets it pull its neighbours along: an Arabic name followed by "ordered 3 items" can print as "3 ordered *name* items", and a price inside a Hebrew sentence can split around its currency sign. gemi isolates the value so it is laid out on its own:
+
+- **`t(...)`, `translate(...)`, `useTranslator`, `Dictionary.text`:** every interpolated value in a right-to-left locale, and in any locale a value holding right-to-left characters, is wrapped in U+2068 FIRST STRONG ISOLATE … U+2069 POP DIRECTIONAL ISOLATE. A left-to-right value in a left-to-right string is left untouched.
+- **`t.jsx(...)`:** the same values are wrapped in `<bdi>` instead. Content from a function param (`{{link:[...]}}`) is yours and is left alone.
+- **`format.list(...)`:** items are isolated under the same rule, and print the same on every runtime (newer ICU isolates list items itself, older ICU does not).
+- **`format.isolate(value)`** / **`isolate(value)`** (from `gemi/client` or `gemi/i18n`): wrap a formatted value yourself when you build a string by hand. In JSX, render the value inside `<bdi>`.
+
+```tsx
+const t = useDictionary(dict);
+// "مرحبا {{name}}، طلبك {{total}}"
+t("greeting", { name: user.name, total: t.format.number(order.total, { style: "currency", currency: "USD" }) });
+
+// Built by hand: isolate what you interpolate.
+`${format.isolate(user.name)} · ${format.isolate(format.date(order.createdAt))}`;
+```
+
+FSI and PDI are invisible and copy along with the text. Strip them (`text.replace(/[\u2068\u2069]/g, "")`) before comparing a translated string with a plain one, or before using it where invisible characters matter, such as a URL slug or a filename.
+
+### Write CSS with logical properties
+
+`dir="rtl"` mirrors the flow of text and of flex and grid rows, but not physical properties: `margin-left` stays on the left. Write styles in terms of the inline start and end instead, and the same CSS serves both directions:
+
+| Physical | Logical | Tailwind (v3.3+) |
+|---|---|---|
+| `margin-left` / `margin-right` | `margin-inline-start` / `margin-inline-end` | `ms-*` / `me-*` |
+| `padding-left` / `padding-right` | `padding-inline-start` / `padding-inline-end` | `ps-*` / `pe-*` |
+| `left` / `right` | `inset-inline-start` / `inset-inline-end` | `start-*` / `end-*` |
+| `border-left` / `border-right` | `border-inline-start` / `border-inline-end` | `border-s` / `border-e` |
+| `border-top-left-radius` | `border-start-start-radius` | `rounded-s-*`, `rounded-ss-*` |
+| `text-align: left` / `right` | `text-align: start` / `end` | `text-start` / `text-end` |
+| `float: left` | `float: inline-start` | `float-start` |
+
+- Icons that point a way (back and forward arrows, chevrons, a "send" plane) flip in right-to-left: `rtl:-scale-x-100` in Tailwind, or `[dir="rtl"] .icon { transform: scaleX(-1) }`. Icons that depict a real object (a clock, a checkmark, a play button) do not.
+- `translate-x-*`, `space-x-*` and transforms are physical; prefer `gap-*`, and use Tailwind's `rtl:` variant (`rtl:-translate-x-1/2`) where a transform has to mirror.
+- Numbers, phone numbers, code and email addresses stay left to right inside right-to-left text: put them in `<bdi>` or `dir="ltr"` when they are not going through a dictionary.
+
 ## Server-side translation
 
 ### `Lang` facade
@@ -26266,6 +26356,7 @@ Lang.getDefaultLocale();
 Lang.getSupportedLocales();
 Lang.setLocale("tr-TR"); // validates against supportedLocales, sets the cookie
 Lang.timeZone(); // the request's formatting zone (detectTimeZone, else timeZone)
+Lang.direction(); // "ltr" | "rtl" for the request's locale (or Lang.direction("ar"))
 Lang.formatter().date(order.createdAt); // request locale + zone
 Lang.formatter({ locale: "tr-TR", timeZone: "Europe/Istanbul" });
 ```

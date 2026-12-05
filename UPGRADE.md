@@ -1,3 +1,36 @@
+# 0.255.0
+
+## Right-to-left support: direction from the locale, `useDirection`, bidi-safe interpolation (#1436)
+
+- **`useDirection()`** (gemi/client) returns `"ltr"` or `"rtl"`: the `dir`
+  `<html>` renders with, following the locale, `Meta.htmlAttributes` and client
+  navigations. `Lang.direction()` is the server's, `useFormatter().dir` the
+  formatter locale's.
+- **`translation.directions`** opts a locale into (or out of) right to left:
+  `{ "ku-IQ": "rtl", "en-XA": "rtl" }`, keyed by full tag or primary language.
+- **Direction resolution** now reads the script: `textDirection("pa-Arab")`,
+  `textDirection("az-Arab")` and `textDirection("uz-AF")` are `"rtl"` (they
+  were `"ltr"`), and `ar-Latn` is `"ltr"`. The page payload carries the
+  resolved `dir`, so the server and the browser agree on it.
+- **A client navigation into another locale** (`setLocale`) now moves
+  `<html lang dir>` along when the layout spread `htmlAttributes`; before, an
+  English page switched to Arabic kept `dir="ltr"` until a reload.
+- **`isolate(value)`** (gemi/client, gemi/i18n) and `format.isolate(value)`
+  wrap a value in FSI…PDI.
+
+**Behaviour change: interpolated values are bidi-isolated.** `t(...)`,
+`translate(...)`, `useTranslator` and `Dictionary.text` wrap an interpolated
+value in U+2068…U+2069 when the string's locale is right to left, or when the
+value itself holds right-to-left characters; `t.jsx(...)` wraps it in `<bdi>`.
+`format.list(...)` isolates items by the same rule. Left-to-right locales with
+left-to-right values print exactly what they did. If a test compares a
+translated Arabic/Hebrew string (or one with an Arabic/Hebrew name in it) with
+a plain literal, compare against the isolated text, or strip the marks:
+`text.replace(/[\u2068\u2069]/g, "")`. Strip them too before using a
+translated string as a slug or filename. See
+[Right-to-left languages](docs/i18n.md#right-to-left-languages), which also
+covers writing CSS with logical properties.
+
 # 0.254.0
 
 ## McpEndpoint: a tool's `_meta` and static resources, for an MCP Apps UI (#1432)

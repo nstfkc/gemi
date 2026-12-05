@@ -1,26 +1,27 @@
 import type { HtmlAttributes } from "../http/Metadata";
+import { textDirection, type TextDirection } from "../i18n/direction";
 
 export type { HtmlAttributes };
-
-// Languages written right to left, by their primary subtag.
-const RTL_LANGUAGES = new Set(["ar", "arc", "ckb", "dv", "fa", "he", "iw", "ks", "ps", "sd", "ug", "ur", "yi"]);
-
-/** The direction `lang` is written in: `"rtl"` for Arabic, Hebrew and the like, else `"ltr"`. */
-export function textDirection(lang: string | null | undefined): "ltr" | "rtl" {
-  const language = lang?.split(/[-_]/)[0]?.toLowerCase() ?? "";
-  return RTL_LANGUAGES.has(language) ? "rtl" : "ltr";
-}
+export { textDirection };
 
 /**
  * The `<html>` attributes a layout receives: what the response set with
  * `Meta.htmlAttributes`, else the request's locale and its direction.
+ *
+ * `localeDir` is the direction the server resolved for `locale` (it applies
+ * `translation.directions`); without one, it is derived from `locale` here.
+ * A `lang` set through `Meta.htmlAttributes` brings its own direction.
  */
 export function resolveHtmlAttributes(
   set: HtmlAttributes | null | undefined,
   locale: string | null | undefined,
+  localeDir?: TextDirection | null,
 ): Required<Pick<HtmlAttributes, "lang" | "dir">> & HtmlAttributes {
   const lang = set?.lang ?? locale ?? "en";
-  return { ...set, lang, dir: set?.dir ?? textDirection(lang) };
+  const dir =
+    set?.dir ??
+    (set?.lang === undefined && localeDir ? localeDir : textDirection(lang));
+  return { ...set, lang, dir };
 }
 
 /** The props gemi renders a root layout (or a static view's layout) with. */

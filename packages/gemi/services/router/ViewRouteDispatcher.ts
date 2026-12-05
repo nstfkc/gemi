@@ -579,6 +579,7 @@ export class ViewRouteDispatcher {
         currentLocale: data?.i18n?.currentLocale,
         defaultLocale: data?.i18n?.defaultLocale,
         timeZone: data?.i18n?.timeZone,
+        dir: data?.i18n?.dir,
       },
       // An island's `useQuery` reads what the handler prefetched (#1155).
       serverQueries,
@@ -1744,6 +1745,16 @@ export class ViewRouteDispatcher {
             await preloadDictionaries(locale);
           }
         }
+
+        // The direction the page's locale is written in, settled once the
+        // locale is. The layout's `htmlAttributes.dir`, `useDirection()` and
+        // the bidi isolation of interpolated values all read it, so the server
+        // and the hydrating browser agree, and `translation.directions`
+        // reaches the browser without shipping the config.
+        i18n = {
+          ...i18n,
+          dir: translator.direction(i18n.currentLocale ?? i18n.defaultLocale),
+        };
 
         // The app's default fills whatever the handlers left unset (#1042).
         if (this.defaultMeta && !ctx.metadata.hasAllDefaultFields) {

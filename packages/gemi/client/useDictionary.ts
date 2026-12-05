@@ -96,7 +96,7 @@ export function useDictionary<const T extends DictionaryTranslations>(
       return key;
     }
     const [params = {}] = args;
-    return parseTranslation(template, params as any) as string;
+    return parseTranslation(template, params as any, { dir: format.dir }) as string;
   }
 
   parse.jsx = <K extends keyof T & string, U extends T[K] = T[K]>(

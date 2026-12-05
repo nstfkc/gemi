@@ -35,6 +35,8 @@ export interface ServerDataContextValue {
     defaultLocale: string;
     /** The IANA zone dates are formatted in, resolved on the server. */
     timeZone?: string;
+    /** The direction the locale is written in, resolved on the server. */
+    dir?: "ltr" | "rtl";
     /** `"off"` when these views are out of locale routing (`ViewRouteConfig.localeRouting`). */
     localeRouting?: "off";
   };
