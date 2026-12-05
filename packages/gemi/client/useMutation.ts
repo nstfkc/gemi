@@ -187,18 +187,25 @@ type State<T, E = never> = {
 /**
  * What `useMutation` and its `usePost`/`usePut`/`usePatch`/`useDelete`
  * wrappers return. Spelled out because, with `P` the route's params, the
- * inferred type grew past what the compiler will write into a declaration.
+ * inferred type grew past what the compiler will write into a declaration
+ * (TS7056).
+ *
+ * It must declare exactly what the inferred type did in 0.255.0 (#1441):
+ * the wrappers pass the route's own `Data`/`ErrorOf`, never their `T`/`E`
+ * (which `config.updates` can infer to something else), `error` is not
+ * `| null`, and `trigger` resolves `R`, which is `T | undefined` only for
+ * `useMutation`. `useMutation.result.types.test.ts` pins all of it.
  */
-export type MutationResult<T, E, U, P> = {
+export type MutationResult<T, E, U, P, R = T> = {
   data: T;
-  error: WithMutationErrorHelpers<MutationError | E> | null;
+  error: WithMutationErrorHelpers<MutationError | E>;
   loading: boolean;
   pending: number;
   formData: FormData;
   cancel: () => void;
   trigger: {
-    (input?: U, call?: MutationCallConfig<T, E, P>): Promise<T | undefined>;
-    formData: (formData: FormData) => Promise<T | undefined>;
+    (input?: U, call?: MutationCallConfig<T, E, P>): Promise<R>;
+    formData(formData: FormData): Promise<T>;
   };
 };
 
@@ -215,7 +222,7 @@ export function useMutation<
     options?: { params?: Partial<ParseParams<K>>, search?: Record<string, string> },
     config?: Partial<Config<T, E>>,
   ]
-): MutationResult<T, E, U, Partial<ParseParams<K>>> {
+): MutationResult<T, E, U, Partial<ParseParams<K>>, T | undefined> {
   const _params = useParams();
   // A write may have moved the data behind any page warmed ahead of a click,
   // and a prefetched payload is committed wholesale — into the query cache too.
@@ -497,7 +504,7 @@ export function usePost<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-): MutationResult<T, E, Body<"POST", K>, Partial<ParseParams<K>>> {
+): MutationResult<Data<"POST", K>, ErrorOf<"POST", K>, Body<"POST", K>, Partial<ParseParams<K>>> {
   return useMutation("POST", url, ...(args as any));
 }
 
@@ -511,7 +518,7 @@ export function usePut<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-): MutationResult<T, E, Body<"PUT", K>, Partial<ParseParams<K>>> {
+): MutationResult<Data<"PUT", K>, ErrorOf<"PUT", K>, Body<"PUT", K>, Partial<ParseParams<K>>> {
   return useMutation("PUT", url, ...(args as any));
 }
 
@@ -525,7 +532,7 @@ export function usePatch<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-): MutationResult<T, E, Body<"PATCH", K>, Partial<ParseParams<K>>> {
+): MutationResult<Data<"PATCH", K>, ErrorOf<"PATCH", K>, Body<"PATCH", K>, Partial<ParseParams<K>>> {
   return useMutation("PATCH", url, ...(args as any));
 }
 
@@ -539,7 +546,7 @@ export function useDelete<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-): MutationResult<T, E, Body<"DELETE", K>, Partial<ParseParams<K>>> {
+): MutationResult<Data<"DELETE", K>, ErrorOf<"DELETE", K>, Body<"DELETE", K>, Partial<ParseParams<K>>> {
   return useMutation("DELETE", url, ...(args as any));
 }
 

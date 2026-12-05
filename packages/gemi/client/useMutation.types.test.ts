@@ -106,10 +106,12 @@ describe("trigger's result under strictNullChecks", () => {
     expect(diagnostics.mutationNarrowed).toEqual([]);
   });
 
-  test("usePost's inferred data carries the same contract", () => {
-    expect(diagnostics.postInferred).toEqual([
-      expect.stringMatching(/'undefined' is not assignable/),
-    ]);
+  // The wrappers never shipped it: 0.255.0's emitted declarations (built
+  // with `strict: false`) said `Promise<Data>`, apps were written against
+  // that, and 0.256.0 exposing `| undefined` broke them (#1441). So they keep
+  // resolving the route's answer; `useMutation.result.types.test.ts` pins it.
+  test("usePost's trigger resolves the route's answer, as declared since 0.255.0", () => {
+    expect(diagnostics.postInferred).toEqual([]);
   });
 
   test("useUpload's cannot be read without a check", () => {
