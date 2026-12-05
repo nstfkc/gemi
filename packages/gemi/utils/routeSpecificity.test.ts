@@ -49,6 +49,9 @@ describe("compareRouteSpecificity", () => {
 
   test("a constrained param beats a plain one, and a plain one beats an optional one", () => {
     expect(sorted(["/:tab?", "/:slug", "/:id(\\d+)"])).toEqual(["/:id(\\d+)", "/:slug", "/:tab?"]);
+    // A `+` or `*` inside the regex is not a wildcard modifier.
+    expect(sorted(["/:slug", "/:code([a-z]+)"])).toEqual(["/:code([a-z]+)", "/:slug"]);
+    expect(sorted(["/:rest*", "/:code([a-z]*)"])).toEqual(["/:code([a-z]*)", "/:rest*"]);
   });
 
   test("routes of the same shape keep their order", () => {

@@ -26,8 +26,11 @@ const OPTIONAL_PARAM = 3;
 const WILDCARD = 4;
 
 function segmentRank(segment: string): number {
-  // `*` anywhere: `:path*`, a bare `*`, `(.*)`. `+` as a modifier: `:path+`, `(.+)`.
-  if (segment.includes("*") || /^:\w+\+$/.test(segment) || segment.includes("(.+)")) {
+  // The segment with regexes emptied, so a `*` or `+` inside one
+  // (`:id([a-z]+)`) is not read as a modifier.
+  const outer = segment.replace(/\([^)]*\)/g, "()");
+  // `:path*`, `:path+`, a bare `*`, `(.*)`, `(.+)`.
+  if (/[*+]/.test(outer) || segment.includes("(.*)") || segment.includes("(.+)")) {
     return WILDCARD;
   }
   if (/^:\w+\?$/.test(segment)) return OPTIONAL_PARAM;
