@@ -130,10 +130,17 @@ function invalidatedKeys(
 }
 
 /**
- * Callbacks for one `trigger` call. They run after the hook's own, and only
- * when the hook's would: in `"latest"` mode a superseded call runs neither.
+ * Options for one `trigger` call. The callbacks run after the hook's own, and
+ * only when the hook's would: in `"latest"` mode a superseded call runs
+ * neither.
+ *
+ * `params` are the route params for this call alone, merged over the hook's
+ * (which are merged over the page's), so a component can post to the item it
+ * picks at click time: `trigger(body, { params: { productId } })` (#1438).
+ * They fill `:param` segments in `invalidates` keys and `updates` paths too.
  */
-export type MutationCallConfig<T, E = never> = {
+export type MutationCallConfig<T, E = never, P = Record<string, any>> = {
+  params?: P;
   onSuccess?: (data: T) => void;
   onError?(error: WithMutationErrorHelpers<MutationError | E>): void;
 };
@@ -177,6 +184,24 @@ type State<T, E = never> = {
   pending: number;
 };
 
+/**
+ * What `useMutation` and its `usePost`/`usePut`/`usePatch`/`useDelete`
+ * wrappers return. Spelled out because, with `P` the route's params, the
+ * inferred type grew past what the compiler will write into a declaration.
+ */
+export type MutationResult<T, E, U, P> = {
+  data: T;
+  error: WithMutationErrorHelpers<MutationError | E> | null;
+  loading: boolean;
+  pending: number;
+  formData: FormData;
+  cancel: () => void;
+  trigger: {
+    (input?: U, call?: MutationCallConfig<T, E, P>): Promise<T | undefined>;
+    formData: (formData: FormData) => Promise<T | undefined>;
+  };
+};
+
 export function useMutation<
   M extends keyof Methods,
   K extends keyof Methods[M],
@@ -190,7 +215,7 @@ export function useMutation<
     options?: { params?: Partial<ParseParams<K>>, search?: Record<string, string> },
     config?: Partial<Config<T, E>>,
   ]
-) {
+): MutationResult<T, E, U, Partial<ParseParams<K>>> {
   const _params = useParams();
   // A write may have moved the data behind any page warmed ahead of a click,
   // and a prefetched payload is committed wholesale — into the query cache too.
@@ -248,7 +273,7 @@ export function useMutation<
 
   async function trigger(
     input?: U,
-    call: MutationCallConfig<T, E> = {},
+    call: MutationCallConfig<T, E, Partial<ParseParams<K>>> = {},
   ): Promise<T | undefined> {
     const controller = new AbortController();
     abortController.current = controller;
@@ -299,8 +324,11 @@ export function useMutation<
         formData.current = new FormData();
       }
     };
-    const params =
-      "params" in inputs ? { ..._params, ...inputs.params } : _params;
+    const params = {
+      ..._params,
+      ...("params" in inputs ? inputs.params : {}),
+      ...call.params,
+    };
     const search = "search" in inputs ? inputs.search : {};
     const searchParams = new URLSearchParams(search);
     const finalUrl = [applyParams(String(url).replace(`${method}:`, ""), params), searchParams.toString()].filter(Boolean).join("?");
@@ -389,7 +417,7 @@ export function useMutation<
       }
 
       clearPrefetchCache?.();
-      extras?.applyQueryUpdates(getResource, _params, options.updates, data);
+      extras?.applyQueryUpdates(getResource, { ..._params, ...call.params }, options.updates, data);
       options.onSuccess(data);
       call.onSuccess?.(data);
 
@@ -469,7 +497,7 @@ export function usePost<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-) {
+): MutationResult<T, E, Body<"POST", K>, Partial<ParseParams<K>>> {
   return useMutation("POST", url, ...(args as any));
 }
 
@@ -483,7 +511,7 @@ export function usePut<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-) {
+): MutationResult<T, E, Body<"PUT", K>, Partial<ParseParams<K>>> {
   return useMutation("PUT", url, ...(args as any));
 }
 
@@ -497,7 +525,7 @@ export function usePatch<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-) {
+): MutationResult<T, E, Body<"PATCH", K>, Partial<ParseParams<K>>> {
   return useMutation("PATCH", url, ...(args as any));
 }
 
@@ -511,7 +539,7 @@ export function useDelete<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-) {
+): MutationResult<T, E, Body<"DELETE", K>, Partial<ParseParams<K>>> {
   return useMutation("DELETE", url, ...(args as any));
 }
 
@@ -562,12 +590,16 @@ export function useUpload<
   // cancelled upload's `trigger` never settled (issue #671).
   const trigger = async (
     fileList: FileList | null | File,
+    call: { params?: Partial<ParseParams<K>> } = {},
   ): Promise<T | undefined> => {
     if (!fileList) {
       return;
     }
-    const params =
-      "params" in inputs ? { ..._params, ...inputs.params } : _params;
+    const params = {
+      ..._params,
+      ...("params" in inputs ? inputs.params : {}),
+      ...call.params,
+    };
     const finalUrl = applyParams(String(url).replace("POST:", ""), params);
 
     const method = "POST";
@@ -683,7 +715,7 @@ export function useUpload<
       const json = JSON.parse(outcome.body);
       clearPrefetchCache?.();
       if (options.updates) {
-        (await loadOrNull())?.applyQueryUpdates(getResource, _params, options.updates, json);
+        (await loadOrNull())?.applyQueryUpdates(getResource, { ..._params, ...call.params }, options.updates, json);
       }
       options?.onSuccess?.(json);
       setState("done");

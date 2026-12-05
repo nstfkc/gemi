@@ -27,7 +27,7 @@ export type {
   RetryDelayOption,
 } from "./retryPolicy";
 export { useMutation, useDelete, usePatch, usePost, usePut, useUpload } from "./useMutation";
-export type { InvalidationKey, MutationCallConfig, MutationConcurrency } from "./useMutation";
+export type { InvalidationKey, MutationCallConfig, MutationConcurrency, MutationResult } from "./useMutation";
 export { useMutate } from "./useMutate";
 export { useInvalidate } from "./useInvalidate";
 export { fetchBlob, fetchText } from "./fetchFile";
