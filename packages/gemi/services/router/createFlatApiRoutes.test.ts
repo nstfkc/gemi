@@ -747,3 +747,23 @@ describe("createFlatApiRoutes - CORS policies (#913)", () => {
     expect(routes["/widget/chat"].OPTIONS.cors).toBeUndefined();
   });
 });
+
+describe("createFlatApiRoutes - route specificity", () => {
+  test("orders specific routes before params and params before wildcards", () => {
+    class Root extends ApiRouter {
+      routes = {
+        "/s/:customStoreSlug/:path*": this.get(() => ({})),
+        "/s/:customStoreSlug/order/:orderId": this.get(() => ({})),
+        "/files/:fileId": this.get(() => ({})),
+        "/files/recent": this.get(() => ({})),
+      };
+    }
+
+    expect(Object.keys(createFlatApiRoutes(new Root().routes))).toEqual([
+      "/files/recent",
+      "/files/:fileId",
+      "/s/:customStoreSlug/order/:orderId",
+      "/s/:customStoreSlug/:path*",
+    ]);
+  });
+});
