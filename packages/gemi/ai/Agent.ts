@@ -1870,6 +1870,15 @@ export type PrepareStepResult = {
    * answer has no tool call either, the run ends as it would have.
    */
   toolChoice?: ProviderToolChoice;
+  /**
+   * Whether a step that ends with text and no tool call goes on to the next
+   * step instead of ending the run (#1450), still within `maxSteps`; the next
+   * `prepareStep` sees the text in `history`. Left out, such a step ends the
+   * run as before. Usually paired with `toolChoice: "none"`, for a step that
+   * says something before the run goes on calling tools. A step cut short
+   * (`length`, a content filter) still ends the run.
+   */
+  continueAfterText?: boolean;
 };
 
 /**
@@ -3447,6 +3456,8 @@ type StepOutcome = {
    * cannot force it and the step was not already the second ask.
    */
   emulated?: ProviderToolChoice;
+  /** `PrepareStepResult.continueAfterText` was set for this step (#1450). */
+  continues?: boolean;
   error?: AgentError;
   /** The HTTP response behind `error`, when the provider reported one, and
    *  the cut call when it was `maxToolArgumentChars` (#1259). */
@@ -4598,6 +4609,18 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         continue;
       }
 
+      // A text-only step `prepareStep` asked to go on from (#1450).
+      if (
+        calls.length === 0 &&
+        !cut &&
+        outcome.continues &&
+        step < maxSteps &&
+        outcome.reason === "stop"
+      ) {
+        await this.finalizeMessage(outcome.reason);
+        continue;
+      }
+
       if (calls.length === 0 && !cut) {
         // A message joined while the model was writing this answer: one more
         // call reads it, rather than the run ending with it unanswered.
@@ -5240,6 +5263,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     }
 
     if (emulating && !secondAsk && !outcome.error) outcome.emulated = request.toolChoice;
+    if (request.continueAfterText) outcome.continues = true;
     return outcome;
   }
 
@@ -5318,6 +5342,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         /** The tool names this call may use, when it narrowed them and the provider takes `allowedTools`. */
         allowedTools: string[] | undefined;
         trailingContext: string | undefined;
+        continueAfterText: boolean;
       }
     | { error: AgentError }
   > {
@@ -5343,6 +5368,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     let activeTools: readonly string[] | undefined;
     let toolChoice: ProviderToolChoice | undefined;
     let trailingContext = (this.depth === 0 ? this.params.trailingContext : undefined) || undefined;
+    let continueAfterText = false;
 
     for (const hook of this.config.prepareStep) {
       let answer: PrepareStepResult | void;
@@ -5394,6 +5420,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       if (answer.activeTools !== undefined) activeTools = answer.activeTools;
       if (answer.toolChoice !== undefined) toolChoice = answer.toolChoice;
       if (answer.trailingContext !== undefined) trailingContext = answer.trailingContext || undefined;
+      if (answer.continueAfterText !== undefined) continueAfterText = answer.continueAfterText;
     }
     // The second ask of a forced step a provider could not force (#1261).
     // A hook that answered a choice of its own for this step still wins.
@@ -5444,6 +5471,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       toolChoice,
       allowedTools,
       trailingContext,
+      continueAfterText,
     };
   }
 

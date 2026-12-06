@@ -175,3 +175,66 @@ test("on a provider that places the trailing text itself, the line joins it ther
   expect(last.role).toBe("user");
   expect(JSON.stringify(last.content)).toContain('\\"lookup\\"');
 });
+
+// #1450: a text-only step that `prepareStep` asks to go on from continues the
+// run instead of ending it.
+
+test('continueAfterText: true goes on after a text-only step, and the next step sees the text', async () => {
+  let seen: AgentMessage[] = [];
+  const { provider, agent } = setup([text("Got it."), callsLookup("c1"), text("found")], {
+    prepareStep: ({ step, history }) => {
+      if (step === 1) return { toolChoice: "none", continueAfterText: true };
+      if (step === 2) seen = history;
+    },
+  });
+
+  const result = await agent.stream({ messages: [], turn: { text: "go" } }).result();
+
+  expect(provider.calls).toHaveLength(3);
+  expect(provider.calls[0]!.toolChoice).toBe("none");
+  // The tools are still sent on the text-only step.
+  expect(provider.calls[0]!.tools?.length).toBe(provider.calls[1]!.tools?.length);
+  expect(provider.calls[1]!.toolChoice).toBeUndefined();
+  expect(texts(seen)).toEqual(["Got it."]);
+  expect(ran).toEqual(["a"]);
+  expect(result.finishReason).toBe("stop");
+  expect(texts(result.messages)).toEqual(["Got it.", "found"]);
+});
+
+test('without continueAfterText, a text-only step ends the run as before', async () => {
+  const { provider, agent } = setup([text("Got it."), text("never")], {
+    prepareStep: () => ({ toolChoice: "none" }),
+  });
+
+  const result = await agent.stream({ messages: [], turn: { text: "go" } }).result();
+
+  expect(provider.calls).toHaveLength(1);
+  expect(result.finishReason).toBe("stop");
+});
+
+test('continueAfterText: true still stops at maxSteps', async () => {
+  const { provider, agent } = setup([text("one"), text("two"), text("never")], {
+    prepareStep: () => ({ toolChoice: "none", continueAfterText: true }),
+    maxSteps: 2,
+  });
+
+  const result = await agent.stream({ messages: [], turn: { text: "go" } }).result();
+
+  expect(provider.calls).toHaveLength(2);
+  expect(texts(result.messages)).toEqual(["one", "two"]);
+});
+
+test('continueAfterText: true does not go on from a step cut at the output ceiling', async () => {
+  const cutOff: ProviderEvent[] = [
+    { type: "text-delta", delta: "Got" },
+    { type: "finish", reason: "length", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+  ];
+  const { provider, agent } = setup([cutOff, text("never")], {
+    prepareStep: () => ({ toolChoice: "none", continueAfterText: true }),
+  });
+
+  const result = await agent.stream({ messages: [], turn: { text: "go" } }).result();
+
+  expect(provider.calls).toHaveLength(1);
+  expect(result.finishReason).toBe("length");
+});
