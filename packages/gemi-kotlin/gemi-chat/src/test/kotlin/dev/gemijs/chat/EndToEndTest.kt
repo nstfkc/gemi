@@ -102,7 +102,7 @@ class EndToEndTest {
         rejection = PATCHNotesIdError.serializer(), status = 422, exception = ::PATCHNotesIdErrorException,
       )
     }
-    assertEquals(404, refused.status)
+    assertEquals(405, refused.status)
   }
 
   @Test

@@ -54,6 +54,8 @@ class ZoneMcp extends McpEndpoint<{ zone: string }> {
 class ZoneApi extends ApiRouter {
   routes = {
     "/who": this.get(() => ({ api: "prefixed" })),
+    "/mcp": this.mcp(ZoneMcp),
+    "/orders": this.post(() => ({ created: true })),
   };
 }
 
@@ -82,6 +84,7 @@ class ZoneViews extends ViewRouter {
 class RootApi extends ApiRouter {
   routes = {
     "/who": this.get(() => ({ api: "root" })),
+    "/orders": this.post(() => ({ created: true })),
   };
 }
 
@@ -202,10 +205,6 @@ describe("a group's unprefixedRouter", () => {
     expect(ran).toEqual(["search"]);
   });
 
-  test("leaves HEAD under /api as it was: a plain GET route there has no HEAD", async () => {
-    expect((await fetchApp("https://zone.test/api/who", { method: "HEAD" })).status).toBe(404);
-  });
-
   test("answers HEAD on a path with no GET with 405", async () => {
     const res = await fetchApp("https://zone.test/boom", { method: "HEAD" });
     expect(res.status).toBe(405);
@@ -239,6 +238,50 @@ describe("a group's unprefixedRouter", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "search", arguments: {} } }),
     });
     expect(res.status).toBe(429);
+  });
+});
+
+describe.each([
+  ["the root api", "https://gemi.dev"],
+  ["a group's api", "https://zone.test"],
+])("%s under /api (#1447)", (_name, origin) => {
+  test("answers HEAD on a GET route with the GET route's status and headers, and no body", async () => {
+    const res = await fetchApp(`${origin}/api/who`, { method: "HEAD" });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toContain("application/json");
+    expect(await res.text()).toBe("");
+  });
+
+  test("answers 405 with Allow for a method its path does not declare", async () => {
+    const res = await fetchApp(`${origin}/api/who`, { method: "PUT" });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("Allow")).toBe("GET, HEAD");
+  });
+
+  test("answers HEAD on a POST-only path with 405, Allow: POST", async () => {
+    const res = await fetchApp(`${origin}/api/orders`, { method: "HEAD" });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("Allow")).toBe("POST");
+  });
+
+  test("keeps 404 for a path with no route", async () => {
+    expect((await fetchApp(`${origin}/api/does-not-exist`)).status).toBe(404);
+    expect((await fetchApp(`${origin}/api/does-not-exist`, { method: "HEAD" })).status).toBe(404);
+    expect((await fetchApp(`${origin}/api/does-not-exist`, { method: "PUT" })).status).toBe(404);
+  });
+});
+
+describe("an McpEndpoint under /api (#1447)", () => {
+  test("answers HEAD as it answers GET: 405, Allow: POST", async () => {
+    const res = await fetchApp("https://zone.test/api/mcp", { method: "HEAD" });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("Allow")).toBe("POST");
+  });
+
+  test("answers a method it does not declare with 405", async () => {
+    const res = await fetchApp("https://zone.test/api/mcp", { method: "PUT" });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("Allow")).toContain("POST");
   });
 });
 
