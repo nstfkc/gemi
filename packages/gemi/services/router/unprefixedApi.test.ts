@@ -171,6 +171,12 @@ describe("a group's unprefixedRouter", () => {
     expect(res.headers.get("Allow")).toBe("POST");
   });
 
+  test.each(["PUT", "PATCH"])("answers %s /mcp with 405, Allow: POST (#1453)", async (method) => {
+    const res = await fetchApp("https://zone.test/mcp", { method });
+    expect(res.status).toBe(405);
+    expect(res.headers.get("Allow")).toBe("POST");
+  });
+
   test("answers GET /search at the root, with its query, route path and host group", async () => {
     const res = await fetchApp("https://zone.test/search?q=shoes");
     expect(res.status).toBe(200);
@@ -278,10 +284,10 @@ describe("an McpEndpoint under /api (#1447)", () => {
     expect(res.headers.get("Allow")).toBe("POST");
   });
 
-  test("answers a method it does not declare with 405", async () => {
-    const res = await fetchApp("https://zone.test/api/mcp", { method: "PUT" });
+  test.each(["PUT", "PATCH"])("answers %s with the 405 GET gets: Allow: POST (#1453)", async (method) => {
+    const res = await fetchApp("https://zone.test/api/mcp", { method });
     expect(res.status).toBe(405);
-    expect(res.headers.get("Allow")).toContain("POST");
+    expect(res.headers.get("Allow")).toBe("POST");
   });
 });
 

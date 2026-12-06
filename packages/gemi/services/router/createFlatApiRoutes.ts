@@ -29,6 +29,9 @@ export type FlatApiRoutes = Record<
       // The route's CORS policy (#913): its own `.cors()`, else the nearest
       // enclosing router's `cors`. Absent when neither sets one.
       cors?: NormalizedCorsPolicy;
+      // The route only answers 405, so a refused method's `Allow` leaves it
+      // out (#1453).
+      refuses?: true;
     }
   >
 >;
@@ -115,6 +118,7 @@ export function createFlatApiRoutes(
     source?: RouteSource,
     bodyLimitDefault?: RouteBodyLimitDefault,
     cors?: NormalizedCorsPolicy,
+    refuses?: true,
   ) {
     const subPath = path === "/" ? "" : path;
     const _rootPath = rootPath === "/" ? "" : rootPath;
@@ -130,6 +134,7 @@ export function createFlatApiRoutes(
       ...(source ? { source } : {}),
       ...(bodyLimitDefault ? { bodyLimitDefault } : {}),
       ...(cors ? { cors } : {}),
+      ...(refuses ? { refuses } : {}),
     };
     flatApiRoutes[finalPath].OPTIONS = {
       exec: () => {
@@ -198,6 +203,7 @@ export function createFlatApiRoutes(
           routeHandler.source,
           routeHandler.__internal_bodyLimitDefault,
           cors,
+          routeHandler.__internal_refuses,
         );
         // `get: this.stream(...)` answers HEAD too, as a stream route on its
         // own path does. An explicit `head` key is not part of the map.

@@ -689,6 +689,8 @@ export class McpEndpointRoute {
       new Response(null, { status: 405, headers: { Allow: "POST", "Cache-Control": "no-store" } });
     this.get = new RouteHandler("GET", notAllowed);
     this.delete = new RouteHandler("DELETE", notAllowed);
+    this.get.__internal_refuses = true;
+    this.delete.__internal_refuses = true;
   }
 
   middleware(middlewareList: MiddlewareInput) {

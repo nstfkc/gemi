@@ -644,9 +644,13 @@ export class ApiRouteDispatcher {
 
     // A declared path is this dispatcher's for every method, so one its routes
     // do not declare is a 405 with what they do, under `/api` as outside it
-    // (#1426, #1447). A path with no route is the 404 below.
+    // (#1426, #1447). A route that only answers 405 itself (an MCP mount's
+    // GET, HEAD and DELETE) is not in it, so both 405s agree (#1453). A path
+    // with no route is the 404 below.
     if (routeHandler && !routeHandler[req.method]) {
-      const allow = Object.keys(routeHandler).filter((method) => method !== "OPTIONS");
+      const allow = Object.entries(routeHandler)
+        .filter(([method, route]) => method !== "OPTIONS" && !route.refuses)
+        .map(([method]) => method);
       return new Response(null, {
         status: 405,
         headers: { Allow: allow.join(", "), "Cache-Control": "no-store" },
