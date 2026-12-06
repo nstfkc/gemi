@@ -55,7 +55,7 @@ struct EndToEndTests {
                                 response: PATCHNotesIdResponse.self, rejection: PATCHNotesIdError.self)
       Issue.record("The notes item route only accepts PATCH")
     } catch let error as GemiHTTPStatusError {
-      #expect(error.status == 404)
+      #expect(error.status == 405)
     }
   }
 
