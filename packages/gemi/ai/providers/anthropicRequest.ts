@@ -186,14 +186,15 @@ export const THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01";
  *   PRESERVED THINKING above) and the binding was not sent. The blocks are
  *   stripped and the request asked again, which keeps the text and tool calls
  *   and loses only the reasoning, as `drop_block` would.
- * - `schema`: `Schema is too complex for compilation.` The answer is asked for
- *   in the system prompt instead, as for a loose schema.
+ * - `schema`: `Schema is too complex for compilation.` or `The compiled
+ *   grammar is too large …`, two wordings of the same grammar-size limit. The
+ *   answer is asked for in the system prompt instead, as for a loose schema.
  */
 export function recoverableRequestError(message: string): "thinking" | "schema" | undefined {
   if (/bound to a different conversation|Invalid `signature` in `thinking` block/i.test(message)) {
     return "thinking";
   }
-  if (/schema is too complex/i.test(message)) return "schema";
+  if (/schema is too complex|compiled grammar is too large/i.test(message)) return "schema";
   return undefined;
 }
 
