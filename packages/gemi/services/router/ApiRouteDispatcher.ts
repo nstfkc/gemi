@@ -350,6 +350,17 @@ function assertUnprefixedPaths(paths: string[]) {
   }
 }
 
+/**
+ * A HEAD to a GET route runs the GET route, answered without its body, as
+ * HTTP has it: probes, link checkers and agents test an address with HEAD
+ * before they use it (#1447).
+ */
+function answerHeadWithGet(flatRoutes: FlatApiRoutes) {
+  for (const methods of Object.values(flatRoutes)) {
+    if (methods.GET && !methods.HEAD) methods.HEAD = methods.GET;
+  }
+}
+
 /** The first route of `flatRoutes` that matches `routePath`, and its decoded params. */
 function matchApiRoute(flatRoutes: FlatApiRoutes, routePath: string) {
   let params: Record<string, any> = {};
@@ -386,9 +397,6 @@ export class ApiRouteDispatcher {
    */
   readonly unprefixed: ApiRouteDispatcher | null = null;
 
-  /** Whether this dispatcher serves paths under `/api` (the usual one) or outside it. */
-  private readonly underApi: boolean;
-
   private readonly onRequestStart: NonNullable<ApiRouteConfig["onRequestStart"]>;
   private readonly onRequestEnd: NonNullable<ApiRouteConfig["onRequestEnd"]>;
   private readonly onRequestFail: NonNullable<ApiRouteConfig["onRequestFail"]>;
@@ -399,17 +407,12 @@ export class ApiRouteDispatcher {
     this.onRequestStart = config.onRequestStart ?? defaults.onRequestStart;
     this.onRequestEnd = config.onRequestEnd ?? defaults.onRequestEnd;
     this.onRequestFail = config.onRequestFail ?? defaults.onRequestFail;
-    this.underApi = !options.unprefixed;
 
     if (options.unprefixed) {
       // The app's routes alone: gemi's own (`/auth`, `/__gemi__`) stay under `/api`.
       this.flatRoutes = createFlatApiRoutes({ "/": config.rootRouter });
       assertUnprefixedPaths(Object.keys(this.flatRoutes));
-      // A HEAD to a GET route runs the GET route, answered without its body,
-      // as HTTP has it: these paths are called by clients outside the app.
-      for (const methods of Object.values(this.flatRoutes)) {
-        if (methods.GET && !methods.HEAD) methods.HEAD = methods.GET;
-      }
+      answerHeadWithGet(this.flatRoutes);
       return;
     }
 
@@ -434,6 +437,7 @@ export class ApiRouteDispatcher {
           }
         : {}),
     });
+    answerHeadWithGet(this.flatRoutes);
   }
 
   public getRouteHandlerAndParams(req: Request) {
@@ -638,9 +642,10 @@ export class ApiRouteDispatcher {
       }
     }
 
-    // Outside `/api`, the path is this dispatcher's for every method, so one
-    // its routes do not declare is a 405 rather than the api's 404 (#1426).
-    if (!this.underApi && routeHandler && !routeHandler[req.method]) {
+    // A declared path is this dispatcher's for every method, so one its routes
+    // do not declare is a 405 with what they do, under `/api` as outside it
+    // (#1426, #1447). A path with no route is the 404 below.
+    if (routeHandler && !routeHandler[req.method]) {
       const allow = Object.keys(routeHandler).filter((method) => method !== "OPTIONS");
       return new Response(null, {
         status: 405,
@@ -648,7 +653,7 @@ export class ApiRouteDispatcher {
       });
     }
 
-    if (!routeHandler || !routeHandler[req.method]) {
+    if (!routeHandler) {
       return new Response(JSON.stringify({ error: refusal("not_found", "Not found", 404) }), {
         status: 404,
       });
@@ -656,10 +661,10 @@ export class ApiRouteDispatcher {
 
     const cors = routeHandler[req.method].cors;
     let response = await this.dispatchRoute(req, params, path, carried);
-    // The GET route a HEAD ran outside `/api` (see the constructor): its
-    // status and headers, no body. Bun.serve would drop it; an in-process
-    // caller of `App.fetch` must not get it either.
-    if (!this.underApi && req.method === "HEAD" && response.body) {
+    // The GET route a HEAD ran (see `answerHeadWithGet`): its status and
+    // headers, no body. Bun.serve would drop it; an in-process caller of
+    // `App.fetch` must not get it either.
+    if (req.method === "HEAD" && response.body) {
       void response.body.cancel().catch(() => {});
       response = new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
     }

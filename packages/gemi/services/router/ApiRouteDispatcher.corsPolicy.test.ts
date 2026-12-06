@@ -120,7 +120,7 @@ describe("preflight", () => {
 
     expect(res.status).toBe(204);
     expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
-    expect(res.headers.get("Access-Control-Allow-Methods")).toBe("POST, GET");
+    expect(res.headers.get("Access-Control-Allow-Methods")).toBe("POST, GET, HEAD");
     expect(res.headers.get("Access-Control-Allow-Headers")).toBe("content-type, x-widget-token");
     expect(res.headers.get("Access-Control-Max-Age")).toBe("600");
     expect(res.headers.get("Access-Control-Allow-Credentials")).toBeNull();
