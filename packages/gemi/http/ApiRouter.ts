@@ -147,6 +147,11 @@ export class RouteHandler<M extends HttpMethod, Input, Output, Params> {
    * `.middleware()` does not touch it.
    */
   __internal_bodyLimitDefault?: RouteBodyLimitDefault;
+  /**
+   * A route that only ever answers 405 (an MCP mount's GET and DELETE): it is
+   * left out of the `Allow` a method its path does not declare gets (#1453).
+   */
+  __internal_refuses?: true;
 
   constructor(
     public method: M,
