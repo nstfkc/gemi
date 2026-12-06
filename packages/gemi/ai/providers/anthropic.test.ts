@@ -1450,6 +1450,24 @@ describe("one more try on a 400 that a changed request answers", () => {
     expect(events.at(-1)).toMatchObject({ type: "finish", reason: "stop" });
   });
 
+  test("a compiled grammar too large is asked for in the prompt instead", async () => {
+    const { calls, fetchImpl } = server([
+      json(400, fixture("anthropic-error-grammar-too-large.json")),
+      sse(fixture("anthropic-structured.sse")),
+    ]);
+    const schema = { type: "object", properties: { city: { type: "string" } }, required: ["city"] };
+    const events = await drain(new TestAnthropic("claude-haiku-5-5", fetchImpl), {
+      output: { name: "w", schema: schema as any, strict: true },
+      messages: history.slice(0, 1),
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.body.output_config.format).toBeDefined();
+    expect(calls[1]!.body).not.toHaveProperty("output_config");
+    expect(calls[1]!.body.system[0].text).toContain(JSON.stringify(schema));
+    expect(events.filter((e) => e.type === "error")).toEqual([]);
+    expect(events.at(-1)).toMatchObject({ type: "finish", reason: "stop" });
+  });
+
   test("any other 400 is not retried", async () => {
     const { calls, fetchImpl } = server([json(400, fixture("anthropic-error-invalid-request.json"))]);
     await drain(new TestAnthropic("claude-opus-5-5", fetchImpl), { messages: history });
