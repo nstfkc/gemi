@@ -3150,7 +3150,7 @@ async show(req: HttpRequest<{ name: string }, { orgId: string }>) { /* ... */ }
 | `await req.input()` | `Promise<Input<Body>>` | Parses **and validates** the request body — see below. |
 | `await req.safeInput()` | `Promise<{ isValid, errors, input }>` | Same parsing, but returns validation errors instead of throwing. |
 | `req.locale()` | `string \| null` | The resolved request locale: the URL prefix, then the `i18n-locale` cookie, then `Accept-Language`. Server-side queries (`Query.prefetch`, `useQuery` during SSR) get the page's locale. `null` when the app configures no locales. |
-| `req.ctx()` | request context | Access to the per-request store (used by facades, `setHeaders`, etc.). |
+| `req.ctx()` | request context | Access to the per-request store (used by facades, `setHeaders`, etc.). On a view route, `setStatus(429, headers)` names the page's status, see [A page's status and headers](./views-and-layouts.md#a-pages-status-and-headers). |
 | `req.state` | `RequestState` | Typed values kept for this request: what a middleware resolved, read back with `req.state.require(key)`. See [Passing values to the handler](./middleware.md#passing-values-to-the-handler-reqstate). |
 
 ### Reading query params
@@ -5064,6 +5064,44 @@ reaches the component.
 > fetches (and can refetch/mutate) over the API, use `useQuery`, and for priming
 > that cache during SSR use the `Query` prefetch facade — both covered in
 > [Data Fetching](./data-fetching.md).
+
+### A page's status and headers
+
+A page answers 200. A handler or middleware that knows the page is a "too many
+requests" or a "temporarily unavailable" one names its status, and headers to
+send with it, with `req.ctx().setStatus`. The route's own view still renders,
+with the data the handler returns, in the app's layout:
+
+```typescript
+"/search": this.view("Search", async (req) => {
+  const results = await searchIndex.query(req.search.get("q"));
+  if (results.rebuilding) {
+    req.ctx().setStatus(503, { "Retry-After": "120", "X-Robots-Tag": "noindex" });
+    return { results: [], unavailable: true };
+  }
+  return { results: results.items, unavailable: false };
+}),
+```
+
+The status reaches a page load and a client-side navigation's `.json` request
+alike; the client router renders the view either way. The last call wins.
+
+- The status is a 2xx, 4xx or 5xx. A 1xx, a redirect (use `Redirect`), 204 and
+  205 throw a `TypeError`.
+- A status that is not a 2xx is sent `Cache-Control: no-store`, on a static
+  view too, unless the handler set a `Cache-Control` itself. The client
+  router does not keep a prefetched 429 or 5xx page: the navigation asks again.
+- The headers are set as `req.ctx().setHeaders` sets them, so one the app names
+  replaces gemi's (a `Content-Security-Policy` replaces `route.view.csp`'s, a
+  `Cache-Control` the default): only what is passed changes. The connection's
+  and the body's framing (`Connection`, `Keep-Alive`, `Proxy-Connection`,
+  `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`, `Content-Length`,
+  `Content-Encoding`, `Content-Range`, `Content-Type`), `Set-Cookie` (use
+  `req.ctx().setCookie`) and `Location` throw a `TypeError`, and nothing is set.
+- A request that becomes the app's `404` view (a missing record, a 403 or 404
+  refusal) answers that, whatever status the handler named.
+- It is for view routes: an api route answers its status with its own
+  `Response`, and `setStatus` there throws.
 
 ### SSR flow at a glance
 

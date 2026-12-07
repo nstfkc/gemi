@@ -77,6 +77,44 @@ reaches the component.
 > that cache during SSR use the `Query` prefetch facade — both covered in
 > [Data Fetching](./data-fetching.md).
 
+### A page's status and headers
+
+A page answers 200. A handler or middleware that knows the page is a "too many
+requests" or a "temporarily unavailable" one names its status, and headers to
+send with it, with `req.ctx().setStatus`. The route's own view still renders,
+with the data the handler returns, in the app's layout:
+
+```typescript
+"/search": this.view("Search", async (req) => {
+  const results = await searchIndex.query(req.search.get("q"));
+  if (results.rebuilding) {
+    req.ctx().setStatus(503, { "Retry-After": "120", "X-Robots-Tag": "noindex" });
+    return { results: [], unavailable: true };
+  }
+  return { results: results.items, unavailable: false };
+}),
+```
+
+The status reaches a page load and a client-side navigation's `.json` request
+alike; the client router renders the view either way. The last call wins.
+
+- The status is a 2xx, 4xx or 5xx. A 1xx, a redirect (use `Redirect`), 204 and
+  205 throw a `TypeError`.
+- A status that is not a 2xx is sent `Cache-Control: no-store`, on a static
+  view too, unless the handler set a `Cache-Control` itself. The client
+  router does not keep a prefetched 429 or 5xx page: the navigation asks again.
+- The headers are set as `req.ctx().setHeaders` sets them, so one the app names
+  replaces gemi's (a `Content-Security-Policy` replaces `route.view.csp`'s, a
+  `Cache-Control` the default): only what is passed changes. The connection's
+  and the body's framing (`Connection`, `Keep-Alive`, `Proxy-Connection`,
+  `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`, `Content-Length`,
+  `Content-Encoding`, `Content-Range`, `Content-Type`), `Set-Cookie` (use
+  `req.ctx().setCookie`) and `Location` throw a `TypeError`, and nothing is set.
+- A request that becomes the app's `404` view (a missing record, a 403 or 404
+  refusal) answers that, whatever status the handler named.
+- It is for view routes: an api route answers its status with its own
+  `Response`, and `setStatus` there throws.
+
 ### SSR flow at a glance
 
 1. A request hits a view route. gemi runs the matched layout/view handlers
