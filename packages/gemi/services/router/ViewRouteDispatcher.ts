@@ -708,6 +708,11 @@ export class ViewRouteDispatcher {
      */
     refusedStatus?: number;
     /**
+     * The status the route's own view answers with, named by its loader with
+     * `req.ctx().setStatus` (#1456). Absent: 200.
+     */
+    status?: number;
+    /**
      * The request's CSP nonce (#1195), on every inline script and style of a
      * hydrated document. Absent for a static one.
      */
@@ -958,7 +963,7 @@ export class ViewRouteDispatcher {
           viewModules,
           resolveIsland,
           buildId,
-          status: 200,
+          status: props.status ?? 200,
         });
       }
 
@@ -1170,7 +1175,7 @@ export class ViewRouteDispatcher {
           dictionarySink,
           cspNonce),
           {
-            status: !currentPathName ? (props.refusedStatus ?? 404) : 200,
+            status: !currentPathName ? (props.refusedStatus ?? 404) : (props.status ?? 200),
             headers,
           },
         );
@@ -1215,7 +1220,7 @@ export class ViewRouteDispatcher {
             cspNonce,
           ),
           {
-            status: !currentPathName ? (props.refusedStatus ?? 404) : 200,
+            status: !currentPathName ? (props.refusedStatus ?? 404) : (props.status ?? 200),
             headers,
           },
         );
@@ -1776,6 +1781,16 @@ export class ViewRouteDispatcher {
         if (refusedStatus !== null) {
           headers.set("Cache-Control", "no-store");
         }
+        // The status the route's own page answers with (#1456), named by its
+        // loader or middleware with `req.ctx().setStatus`. Only for the
+        // route's own view: a request that became the `404` view answers that.
+        const pageStatus = currentPathName ? (ctx.status ?? 200) : null;
+        // A 429 or a 503 is a moment's answer: no cache keeps it unless the
+        // loader said how. Before the static view's `cacheControl`, which
+        // leaves a header that is there alone.
+        if (pageStatus !== null && pageStatus >= 300 && !headers.has("Cache-Control")) {
+          headers.set("Cache-Control", "no-store");
+        }
 
         pageData = {
           data,
@@ -1895,7 +1910,9 @@ export class ViewRouteDispatcher {
               // has, a missing record or a refusal is not a 200 to whoever
               // probes the `.json` address. The client router reads an NDJSON
               // body whatever its status; `is404` is what it renders by.
-              status: currentPathName ? 200 : (refusedStatus ?? 404),
+              // A loader's own status (#1456) the same way: the client router
+              // renders the route's view by the envelope, not the status.
+              status: pageStatus ?? refusedStatus ?? 404,
             },
           );
         }
@@ -2000,6 +2017,7 @@ export class ViewRouteDispatcher {
           // unless these views have a static `notFound` (#828).
           staticView: documentStatic,
           refusedStatus: refusedStatus ?? undefined,
+          status: pageStatus ?? undefined,
           cspNonce,
         });
       } catch (err) {

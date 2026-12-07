@@ -406,6 +406,12 @@ export const ClientRouterProvider = (
       if (!isRoutePayloadResponse(response) || otherBuild(response, buildId)) {
         return null;
       }
+      // A page that answered "too many requests" or "unavailable" (#1456)
+      // is a moment's answer: the navigation asks again rather than show a
+      // copy warmed earlier.
+      if (response.status === 429 || response.status >= 500) {
+        return null;
+      }
       // The settled aggregate: every streamed query result merged back into
       // the envelope's `prefetchedData` — a warmed payload is stored whole,
       // exactly as the blocking response used to arrive (#290).

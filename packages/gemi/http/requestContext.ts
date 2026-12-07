@@ -50,9 +50,51 @@ export interface CarriedContext {
   state?: RequestState;
 }
 
+/**
+ * Headers `setStatus` refuses (#1456): the connection's and the body's framing,
+ * which gemi and the server own, and the ones that have a call of their own
+ * (`setCookie`, `Redirect`).
+ */
+const RESERVED_STATUS_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "transfer-encoding",
+  "te",
+  "trailer",
+  "upgrade",
+  "content-length",
+  "content-encoding",
+  "content-range",
+  "content-type",
+  "set-cookie",
+  "location",
+]);
+
+/**
+ * Whether a view's page may answer with `status`: a 2xx with a body, a 4xx or
+ * a 5xx. Not 1xx, a redirect (`Redirect`), or 204, 205 and 304, which carry no
+ * body.
+ */
+function isPageStatus(status: number) {
+  return (
+    Number.isInteger(status) &&
+    status >= 200 &&
+    status <= 599 &&
+    !(status >= 300 && status <= 399) &&
+    status !== 204 &&
+    status !== 205
+  );
+}
+
 class Store {
   cookies: Set<string> = new Set();
   headers: Headers = new Headers();
+  /**
+   * The status this view request's own page answers with (#1456), set by
+   * `setStatus`. `null`: 200.
+   */
+  status: number | null = null;
   /**
    * Every server-side query of this request — prefetched or discovered during
    * the streaming render. Assigned by the view router (or lazily by the
@@ -176,6 +218,55 @@ class Store {
 
   setHeaders(name: string, value: string) {
     this.headers.set(name, value);
+  }
+
+  /**
+   * The status a view route's page answers with, and headers to send with it
+   * (#1456): the route's own view still renders, with the data its loader
+   * returned, on a page load and on a client navigation's `.json` alike.
+   *
+   * ```ts
+   * req.ctx().setStatus(429, { "Retry-After": "30" });
+   * ```
+   *
+   * For a view route's loader or middleware; the last call wins. The status is
+   * a 2xx, 4xx or 5xx (not 204, 205 or a redirect). A page whose status is
+   * not a 2xx is sent `Cache-Control: no-store` unless a `Cache-Control` was
+   * set. The headers are set as `setHeaders` sets them, except the
+   * connection's and the body's framing (`Connection`, `Transfer-Encoding`,
+   * `Content-Length`, `Content-Type`, ...), `Set-Cookie` (`setCookie`) and
+   * `Location` (`Redirect`), which throw a `TypeError`. A page that becomes
+   * the app's `404` view (a refusal, a missing record) answers that view's status.
+   */
+  setStatus(status: number, headers?: HeadersInit) {
+    if (this.req?.kind !== undefined && this.req.kind !== "view") {
+      throw new TypeError(
+        "req.ctx().setStatus() is for view routes; an api route answers its status with its own Response.",
+      );
+    }
+    if (!isPageStatus(status)) {
+      throw new TypeError(
+        `req.ctx().setStatus(${status}): a page answers a 2xx, 4xx or 5xx status with a body (not 204, 205 or a redirect; use Redirect for one).`,
+      );
+    }
+    const own = new Headers(headers);
+    const names: string[] = [];
+    own.forEach((_, name) => names.push(name));
+    for (const name of names) {
+      if (RESERVED_STATUS_HEADERS.has(name)) {
+        const instead =
+          name === "set-cookie"
+            ? " (use req.ctx().setCookie)"
+            : name === "location"
+              ? " (use Redirect)"
+              : "";
+        throw new TypeError(
+          `req.ctx().setStatus(): the "${name}" header is not the page's to set${instead}.`,
+        );
+      }
+    }
+    this.status = status;
+    own.forEach((value, name) => this.headers.set(name, value));
   }
 
   setUser(user: any) {
