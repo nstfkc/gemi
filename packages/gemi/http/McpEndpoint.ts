@@ -494,6 +494,9 @@ export abstract class McpEndpoint<C = undefined> {
     // Resolved at most once per request, and only when the answer says it.
     let described: Promise<McpServerInfo> | undefined;
     const describe = () => (described ??= this.describe(req, context));
+    // Every 2026-07-28 result carries it: resolved before a tool runs, so a
+    // describer that throws fails the request before any tool does its work.
+    if (modern) await describe();
     const result = await this.answer(req, context, message.method, params, meta, modern, describe);
     return json({ jsonrpc: "2.0", id: message.id, result: modern ? await this.complete(result, describe) : result }, 200);
   }

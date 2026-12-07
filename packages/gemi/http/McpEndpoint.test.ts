@@ -555,6 +555,27 @@ describe("McpEndpoint", () => {
     expect(failed.body.result).toBeUndefined();
     // What doesn't describe the server still works.
     expect((await rpc(app, "acme.shop.test", "ping")).body.result).toEqual({});
+
+    // In the 2026-07-28 era every result carries serverInfo: it is resolved
+    // before the tool runs, so the tool never does its work.
+    const modern = await post(
+      app,
+      "acme.shop.test",
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "search_catalog",
+          arguments: { catalog: { query: "x" } },
+          _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+        },
+      },
+      { headers: { "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": "search_catalog" } },
+    );
+    expect(modern.status).toBe(500);
+    expect(((await modern.json()) as any).error).toEqual({ code: -32603, message: "Internal error." });
+    expect(searched).toEqual([]);
   });
 
   test("refuses a server that is neither an object nor a function at mount", () => {
