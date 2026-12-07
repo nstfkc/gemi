@@ -4635,6 +4635,20 @@ export class ShopMcp extends McpEndpoint<Shop> {
 
 - **Caller.** `caller = "anonymous"` is required, and mounting a class without it fails the boot, so an endpoint open to everyone is always a decision someone wrote. No user is resolved for a call and no credential is read. `route.mcp.remote` still refuses to boot without a resolver.
 - **Hosts.** The endpoint answers on every host its router serves, custom domains included, and `call.req.domain.params` is the host's. It has no OAuth metadata, registration or consent paths. GET and DELETE answer 405.
+- **Describing the server.** `server` is what `initialize` and `server/discover` say: `name` and `version` (default `"gemi"` and `"1.0.0"`), and, only when set, `title` (what clients show in their connector lists), `description`, `websiteUrl` and `icons` (`[{ src, mimeType?, sizes?, theme? }]`, MCP 2025-11-25's `serverInfo`), plus `instructions` for the model. It can be a function of the request's context instead, resolved per request with the same context the tools get, so each tenant names itself, shows its own logo and tells the model whose catalog it is (`McpServerInfo` is the type):
+
+  ```ts
+  server = (shop: Shop): McpServerInfo => ({
+    name: "shop",
+    version: "1.0.0",
+    title: shop.name,
+    websiteUrl: shop.url,
+    icons: [{ src: shop.logoUrl, mimeType: "image/png", sizes: ["128x128"] }],
+    instructions: `The catalog and checkout of ${shop.name}.`,
+  });
+  ```
+
+  It runs for `initialize`, `server/discover` and every 2026-07-28 result (whose `_meta` carries the `serverInfo`), at most once a request. One that throws fails the request like any other unexpected error (reported, a 500 `Internal error.`): there is no fallback identity.
 - **Context and tools per request.** `context(req)` runs once per POST. It answers what the tools work on, `null` for a 404 or a `Response` to answer as it is. Each tool's `offered(context, req)` decides `tools/list` and `tools/call` alike. A call to a tool the host does not offer answers `-32602 Unknown tool`, the same as one that does not exist.
 - **Arguments.** An `s` schema is listed as JSON Schema and parses the arguments, and a failure is an error result the model can act on. A JSON Schema object is listed exactly as written and not checked, for a protocol that fixes its schemas in its own document. Either way the arguments must be an object.
 - **Results.** An object is `structuredContent`, with the same JSON as text. A string is text. `McpEndpoint.result(body, { isError: true })` is a business outcome (not found, invalid) as an error result, `structuredContent` included. Throw `McpEndpointError(code, message, { status, data, headers })` to answer a JSON-RPC error with that HTTP status instead. Anything else thrown is logged, and the client is only told that the tool failed.

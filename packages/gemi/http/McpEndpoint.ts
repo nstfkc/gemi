@@ -175,6 +175,35 @@ export class McpEndpointError extends Error {
   }
 }
 
+/** An icon for `McpServerInfo.icons`, as MCP 2025-11-25 defines it. */
+export type McpServerIcon = {
+  /** An https URL or a `data:` URI. */
+  src: string;
+  /** `"image/png"`, `"image/svg+xml"`, ... when the source's own type is missing or generic. */
+  mimeType?: string;
+  /** `"48x48"`, `"96x96"`, or `"any"` for a scalable one. */
+  sizes?: string[];
+  /** The background it is drawn for. */
+  theme?: "light" | "dark";
+};
+
+/**
+ * What `initialize` and `server/discover` say about the server (#1458).
+ * `name` and `version` default to `"gemi"` and `"1.0.0"`; the rest is sent
+ * only when it is set.
+ */
+export type McpServerInfo = {
+  name?: string;
+  version?: string;
+  /** The name clients show people, in their connector lists. */
+  title?: string;
+  description?: string;
+  websiteUrl?: string;
+  icons?: McpServerIcon[];
+  /** The `instructions` the model reads about the server. */
+  instructions?: string;
+};
+
 const RESULT = Symbol("McpEndpoint.result");
 
 type ExplicitResult = {
@@ -227,8 +256,17 @@ export abstract class McpEndpoint<C = undefined> {
   /** Who may call. Required: see `McpEndpointCaller`. */
   abstract caller: McpEndpointCaller;
 
-  /** What `initialize` and `server/discover` say about the server. */
-  server?: { name?: string; version?: string; instructions?: string };
+  /**
+   * What `initialize` and `server/discover` say about the server: the same
+   * for every request, or a function of the request's context, resolved per
+   * request (one tenant's title, icons and instructions). A function that
+   * throws fails the request like any other error.
+   *
+   * ```ts
+   * server = (shop: Shop) => ({ name: "shop", title: shop.name, icons: [{ src: shop.logoUrl }] });
+   * ```
+   */
+  server?: McpServerInfo | ((context: C, req: HttpRequest<any, any>) => McpServerInfo | Promise<McpServerInfo>);
 
   /**
    * Each client address's budget at the endpoint, per `window` seconds: every
@@ -346,6 +384,9 @@ export abstract class McpEndpoint<C = undefined> {
         }
       }
     }
+    if (this.server !== undefined && typeof this.server !== "function" && !isObject(this.server)) {
+      throw new Error(`${where}: server must be an object or a function of the context.`);
+    }
     if (this.rateLimit !== undefined && this.rateLimit !== false && !isBudget(this.rateLimit)) {
       throw new Error(`${where}: rateLimit must be { limit, window } in positive numbers, or false.`);
     }
@@ -450,8 +491,20 @@ export abstract class McpEndpoint<C = undefined> {
     const modern = typeof version === "string";
     if (modern) checkModernHeaders(req.rawRequest, message, version);
 
-    const result = await this.answer(req, context, message.method, params, meta, modern);
-    return json({ jsonrpc: "2.0", id: message.id, result: modern ? this.complete(result) : result }, 200);
+    // Resolved at most once per request, and only when the answer says it.
+    let described: Promise<McpServerInfo> | undefined;
+    const describe = () => (described ??= this.describe(req, context));
+    const result = await this.answer(req, context, message.method, params, meta, modern, describe);
+    return json({ jsonrpc: "2.0", id: message.id, result: modern ? await this.complete(result, describe) : result }, 200);
+  }
+
+  private async describe(req: HttpRequest<any, any>, context: C): Promise<McpServerInfo> {
+    const server = this.server;
+    const info = typeof server === "function" ? await server.call(this, context, req) : (server ?? {});
+    if (!isObject(info)) {
+      throw new Error(`${this.checked}: server(context, req) must answer an object, got ${info === null ? "null" : typeof info}.`);
+    }
+    return info as McpServerInfo;
   }
 
   private async answer(
@@ -461,25 +514,29 @@ export abstract class McpEndpoint<C = undefined> {
     params: Record<string, unknown>,
     meta: Record<string, unknown>,
     modern: boolean,
+    describe: () => Promise<McpServerInfo>,
   ): Promise<Record<string, unknown>> {
     switch (method) {
       case "initialize": {
         if (modern) break;
         const requested = params.protocolVersion;
+        const info = await describe();
         return {
           protocolVersion: (LEGACY_VERSIONS as readonly unknown[]).includes(requested) ? requested : LEGACY_VERSIONS[0],
           capabilities: { tools: { listChanged: false }, ...(this.hasResources() ? { resources: {} } : {}) },
-          serverInfo: this.serverInfo(),
-          ...(this.server?.instructions ? { instructions: this.server.instructions } : {}),
+          serverInfo: serverInfo(info),
+          ...(info.instructions ? { instructions: info.instructions } : {}),
         };
       }
-      case "server/discover":
+      case "server/discover": {
         if (!modern) break;
+        const info = await describe();
         return {
           supportedVersions: SUPPORTED_VERSIONS,
           capabilities: { tools: {}, ...(this.hasResources() ? { resources: {} } : {}) },
-          ...(this.server?.instructions ? { instructions: this.server.instructions } : {}),
+          ...(info.instructions ? { instructions: info.instructions } : {}),
         };
+      }
       case "ping":
         return {};
       case "tools/list": {
@@ -664,13 +721,30 @@ export abstract class McpEndpoint<C = undefined> {
     }[];
   }
 
-  private serverInfo() {
-    return { name: this.server?.name ?? "gemi", version: this.server?.version ?? "1.0.0" };
+  private async complete(result: Record<string, unknown>, describe: () => Promise<McpServerInfo>) {
+    return { resultType: "complete", ...result, _meta: { [META_SERVER_INFO]: serverInfo(await describe()) } };
   }
+}
 
-  private complete(result: Record<string, unknown>) {
-    return { resultType: "complete", ...result, _meta: { [META_SERVER_INFO]: this.serverInfo() } };
-  }
+/** MCP's `Implementation`: name and version always, the rest only when set. */
+function serverInfo(info: McpServerInfo): Record<string, unknown> {
+  return {
+    name: info.name ?? "gemi",
+    version: info.version ?? "1.0.0",
+    ...(info.title ? { title: info.title } : {}),
+    ...(info.description ? { description: info.description } : {}),
+    ...(info.websiteUrl ? { websiteUrl: info.websiteUrl } : {}),
+    ...(Array.isArray(info.icons) && info.icons.length > 0 ? { icons: info.icons.map(icon) } : {}),
+  };
+}
+
+function icon(given: McpServerIcon): McpServerIcon {
+  return {
+    src: given.src,
+    ...(given.mimeType ? { mimeType: given.mimeType } : {}),
+    ...(given.sizes ? { sizes: given.sizes } : {}),
+    ...(given.theme ? { theme: given.theme } : {}),
+  };
 }
 
 /**
