@@ -10,7 +10,7 @@ import { Kernel } from "../kernel";
 import { McpApiKeyResolver } from "../services/mcp/http/callers";
 import { ApiRouter } from "./ApiRouter";
 import { HttpRequest } from "./HttpRequest";
-import { McpEndpoint, McpEndpointError } from "./McpEndpoint";
+import { McpEndpoint, McpEndpointError, type McpServerInfo } from "./McpEndpoint";
 import { McpRouter } from "./McpRouter";
 import { clientIp, RateLimitMiddleware } from "./RateLimitMiddleware";
 import { ViewRouter } from "./ViewRouter";
@@ -116,7 +116,7 @@ class AppMcp extends McpRouter<any> {
 
 const keys = new McpApiKeyResolver({ prefix: "tk_mcp_", verify: async () => null });
 
-function makeApp(overrides: { endpoint?: typeof ShopMcp } = {}) {
+function makeApp(overrides: { endpoint?: new () => McpEndpoint<Shop> } = {}) {
   class Api extends ApiRouter {
     routes = {
       "/catalog/search": this.post(async () => {
@@ -449,6 +449,140 @@ describe("McpEndpoint", () => {
     // Headers that disagree with the body are refused.
     const mismatch = await modern("tools/call", { name: "search_catalog", arguments: {} }, "crash");
     expect(mismatch.status).toBe(400);
+  });
+
+  test("an endpoint that sets no title, icons or website answers initialize byte for byte as before", async () => {
+    const response = await post(makeApp(), "acme.shop.test", {
+      jsonrpc: "2.0",
+      id: 7,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "inspector", version: "1" } },
+    });
+    expect(await response.text()).toBe(
+      '{"jsonrpc":"2.0","id":7,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"shop-ucp","version":"2026-08-25"},"instructions":"A shop."}}',
+    );
+
+    class Bare extends ShopMcp {
+      server = undefined as never;
+    }
+    const bare = await rpc(makeApp({ endpoint: Bare }), "acme.shop.test", "initialize", { protocolVersion: "2025-06-18" });
+    expect(bare.body.result.serverInfo).toEqual({ name: "gemi", version: "1.0.0" });
+    expect("instructions" in bare.body.result).toBe(false);
+  });
+
+  test("server may be a function of the request's context: each host describes itself (#1458)", async () => {
+    const seen: { shop: string; host: string | undefined }[] = [];
+    class TenantMcp extends ShopMcp {
+      // @ts-expect-error ShopMcp's own server is an object; a tenant's is a function.
+      server = async (shop: Shop, req: HttpRequest<any, any>): Promise<McpServerInfo> => {
+        seen.push({ shop: shop.slug, host: req.domain?.params.shop });
+        return {
+          name: "shop-ucp",
+          version: "3",
+          title: `${shop.slug.toUpperCase()} shop`,
+          description: `The ${shop.slug} catalog.`,
+          websiteUrl: `https://${shop.slug}.shop.test`,
+          icons: [
+            { src: `https://${shop.slug}.shop.test/logo.png`, mimeType: "image/png", sizes: ["48x48"] },
+            { src: `https://${shop.slug}.shop.test/logo-dark.svg`, theme: "dark" },
+          ],
+          instructions: `You are talking to ${shop.slug}.`,
+        };
+      };
+    }
+    const app = makeApp({ endpoint: TenantMcp });
+
+    const acme = await rpc(app, "acme.shop.test", "initialize", { protocolVersion: "2025-06-18" });
+    expect(acme.body.result).toEqual({
+      protocolVersion: "2025-06-18",
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: {
+        name: "shop-ucp",
+        version: "3",
+        title: "ACME shop",
+        description: "The acme catalog.",
+        websiteUrl: "https://acme.shop.test",
+        icons: [
+          { src: "https://acme.shop.test/logo.png", mimeType: "image/png", sizes: ["48x48"] },
+          { src: "https://acme.shop.test/logo-dark.svg", theme: "dark" },
+        ],
+      },
+      instructions: "You are talking to acme.",
+    });
+    const bare = await rpc(app, "bare.shop.test", "initialize", { protocolVersion: "2025-06-18" });
+    expect(bare.body.result.serverInfo.title).toBe("BARE shop");
+    expect(bare.body.result.instructions).toBe("You are talking to bare.");
+    expect(seen).toEqual([
+      { shop: "acme", host: "acme" },
+      { shop: "bare", host: "bare" },
+    ]);
+
+    // A legacy request that says nothing about the server does not resolve it.
+    seen.length = 0;
+    await rpc(app, "acme.shop.test", "tools/list");
+    expect(seen).toEqual([]);
+
+    // The 2026-07-28 era: discover's instructions, and every result's serverInfo, resolved once.
+    const modern = await post(
+      app,
+      "bare.shop.test",
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "server/discover",
+        params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+      },
+      { headers: { "mcp-protocol-version": "2026-07-28", "mcp-method": "server/discover" } },
+    );
+    const discovered = ((await modern.json()) as any).result;
+    expect(discovered.instructions).toBe("You are talking to bare.");
+    expect(discovered._meta["io.modelcontextprotocol/serverInfo"]).toMatchObject({ name: "shop-ucp", title: "BARE shop" });
+    expect(seen).toEqual([{ shop: "bare", host: "bare" }]);
+  });
+
+  test("a server function that throws fails the request, with no default identity", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    class Broken extends ShopMcp {
+      // @ts-expect-error ShopMcp's own server is an object.
+      server = (): McpServerInfo => {
+        throw new Error("tenant lookup failed");
+      };
+    }
+    const app = makeApp({ endpoint: Broken });
+    const failed = await rpc(app, "acme.shop.test", "initialize", { protocolVersion: "2025-06-18" });
+    expect(failed.status).toBe(500);
+    expect(failed.body.error).toEqual({ code: -32603, message: "Internal error." });
+    expect(failed.body.result).toBeUndefined();
+    // What doesn't describe the server still works.
+    expect((await rpc(app, "acme.shop.test", "ping")).body.result).toEqual({});
+
+    // In the 2026-07-28 era every result carries serverInfo: it is resolved
+    // before the tool runs, so the tool never does its work.
+    const modern = await post(
+      app,
+      "acme.shop.test",
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "search_catalog",
+          arguments: { catalog: { query: "x" } },
+          _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+        },
+      },
+      { headers: { "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": "search_catalog" } },
+    );
+    expect(modern.status).toBe(500);
+    expect(((await modern.json()) as any).error).toEqual({ code: -32603, message: "Internal error." });
+    expect(searched).toEqual([]);
+  });
+
+  test("refuses a server that is neither an object nor a function at mount", () => {
+    class Bad extends ShopMcp {
+      server = "shop" as never;
+    }
+    expect(() => new (class extends ApiRouter {})().mcp(Bad)).toThrow(/server must be an object or a function/);
   });
 
   test("lives beside the app-wide route.mcp.remote, whose resolver guard is untouched", async () => {

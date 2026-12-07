@@ -48,6 +48,8 @@ export {
   type McpEndpointCaller,
   type McpEndpointTool,
   type McpEndpointResource,
+  type McpServerIcon,
+  type McpServerInfo,
 } from "./McpEndpoint";
 export type { McpGrant, ProgressUpdate } from "./modelOriginated";
 export {
