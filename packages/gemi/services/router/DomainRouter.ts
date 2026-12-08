@@ -1,15 +1,17 @@
 import { ApiRouteDispatcher } from "./ApiRouteDispatcher";
 import { ViewRouteDispatcher } from "./ViewRouteDispatcher";
+import { isApiPath } from "./apiPath";
 import {
   DomainResolver,
   FALLBACK_GROUP,
+  groupKey,
   ROOT_GROUP,
   secretMatches,
   type ResolvedDomain,
 } from "./DomainResolver";
 import type { AuthConfig } from "../../auth/config";
 import type { ApiRouteConfig, DomainGroupRouters, DomainsConfig, ViewRouteConfig } from "./config";
-import { setRequestDomain, withholdFromUpstream } from "../../http/requestDomain";
+import { requestDomain, setRequestDomain, withholdFromUpstream } from "../../http/requestDomain";
 import { type ClientIpHeaderTrust, trustedHeaderClientIp } from "../../server/forwardedFor";
 
 /**
@@ -18,6 +20,18 @@ import { type ClientIpHeaderTrust, trustedHeaderClientIp } from "../../server/fo
  * proxy calls it on whatever host it reaches the app by.
  */
 export const DOMAIN_ASK_PATH = "/__gemi__/domains/ask";
+
+/**
+ * How the servers serve static files to a request's host (#1015): see
+ * `ViewRouteConfig.publicFiles` and `ViewRouteConfig.assetRoutes`, and
+ * whether `/assets` files carry `Access-Control-Allow-Origin: *` (#1311,
+ * `ViewRouteConfig.assetCors`).
+ */
+export interface StaticFilesPolicy {
+  publicFiles: boolean;
+  assetRoutes: boolean;
+  assetCors: boolean;
+}
 
 export interface DomainDispatchers {
   api: ApiRouteDispatcher;
@@ -43,6 +57,12 @@ export class DomainRouter {
    */
   readonly clientIpTrust: ClientIpHeaderTrust | null;
   private readonly groups = new Map<string, DomainDispatchers>();
+  /**
+   * Whether any group serves static files differently from the root, so a
+   * static file request has to resolve its host first. Without one, the
+   * root's policy answers every request and no host is resolved for it.
+   */
+  private staticFilesVary = false;
 
   constructor(
     root: DomainDispatchers,
@@ -66,21 +86,43 @@ export class DomainRouter {
     this.resolver = new DomainResolver(domains);
 
     const build = (routers: DomainGroupRouters): DomainDispatchers => ({
-      api: routers.api ? new ApiRouteDispatcher({ ...config.api, ...routers.api }) : root.api,
+      // The root's hooks carry over, its unprefixed routes do not: they are
+      // the root api's paths, as its rootRouter is (#1426).
+      api: routers.api
+        ? new ApiRouteDispatcher({ ...config.api, unprefixedRouter: undefined, ...routers.api })
+        : root.api,
       view: routers.view ? new ViewRouteDispatcher({ ...config.view, ...routers.view }, config.auth) : root.view,
     });
     for (const group of domains.groups ?? []) {
-      this.groups.set(group.subdomain, build(group));
+      this.groups.set(groupKey(group), build(group));
     }
     if (domains.custom?.fallback) {
       this.groups.set(FALLBACK_GROUP, build(domains.custom.fallback));
     }
+    this.staticFilesVary = this.viewDispatchers().some(
+      (view) =>
+        view.publicFiles !== root.view.publicFiles ||
+        view.assetRoutes !== root.view.assetRoutes ||
+        view.assetCors !== root.view.assetCors,
+    );
+  }
+
+  /**
+   * How static files are served to `req`'s host (#1015): its group's view
+   * config, or the root's for a host no group serves. Resolves the host (and
+   * records it for `route`, which then reuses it) only when some group
+   * differs from the root.
+   */
+  async staticFiles(req: Request): Promise<StaticFilesPolicy> {
+    const view = (this.staticFilesVary ? await this.route(req) : null)?.view ?? this.dispatchers(null).view;
+    return { publicFiles: view.publicFiles, assetRoutes: view.assetRoutes, assetCors: view.assetCors };
   }
 
   /**
    * Makes the address a proven proxy names the one the rest of gemi reads: the
    * only entry of `X-Forwarded-For`, with `X-Real-IP` dropped. The proxy is
-   * `route.domains.trustProxy` (`clientIpHeader` + `secret`) or, failing that,
+   * the first `route.domains.trustProxy` entry whose secret matches (and that
+   * names the client in its `clientIpHeader`) or, failing that,
    * `GEMI_CLIENT_IP_HEADER` + `GEMI_PROXY_SECRET_HEADER`/`GEMI_PROXY_SECRET`.
    * A request without the secret keeps the address `GEMI_TRUST_PROXY` settled
    * on. Idempotent. Lives here so the secret is withheld from `proxy()` routes
@@ -112,12 +154,15 @@ export class DomainRouter {
     if (!this.resolver) {
       return this.dispatchers(null);
     }
-    // The proxy's secret is for this app alone; a `proxy()` route forwards the
-    // client's headers upstream, and must not hand it to whoever is there.
-    if (this.resolver.proxySecretHeader) {
-      withholdFromUpstream(req, this.resolver.proxySecretHeader);
+    // The proxies' secrets are for this app alone; a `proxy()` route forwards
+    // the client's headers upstream, and must not hand them to whoever is
+    // there. Every entry's header, not just the one that matched: a request
+    // can carry several, as one that came through two trusted proxies does.
+    for (const header of this.resolver.proxySecretHeaders) {
+      withholdFromUpstream(req, header);
     }
-    const domain = await this.resolver.resolve(req);
+    // `staticFiles` may have resolved it already, for the same request.
+    const domain = requestDomain(req) ?? (await this.resolver.resolve(req));
     if (!domain) {
       return null;
     }
@@ -153,6 +198,24 @@ export class DomainRouter {
     return new Response(null, { status: allowed ? 200 : 404 });
   }
 
+  /**
+   * Whether `req` is answered by the api: a path under `/api`, or one its
+   * host group's `unprefixedRouter` declares (#1426). What shapes a global
+   * middleware's break and the server's last-resort 500 (#1434), with the
+   * same rule `App.fetch` routes by. The host is resolved only when some
+   * group declares the path, so a page or a file costs nothing more.
+   */
+  async servesApi(req: Request): Promise<boolean> {
+    const { pathname } = new URL(req.url);
+    if (isApiPath(pathname)) {
+      return true;
+    }
+    if (!Array.from(this.groups.values()).some((group) => group.api.servesUnprefixed(pathname))) {
+      return false;
+    }
+    return (await this.route(req))?.api.servesUnprefixed(pathname) ?? false;
+  }
+
   /** The dispatchers of `domain`'s group; the root's for `null`. */
   dispatchers(domain: ResolvedDomain | null): DomainDispatchers {
     return this.groups.get(domain?.group ?? ROOT_GROUP)!;
@@ -165,7 +228,7 @@ export class DomainRouter {
 
   /**
    * Every distinct view dispatcher with the group key it is first served
-   * under (`""` for the root, a subdomain, `"*"` for the custom fallback), the
+   * under (`""` for the root, a subdomain or a group's name, `"*"` for the custom fallback), the
    * root's first. A group that reuses the root's view routes is not repeated.
    * For tooling that reports per route (`gemi stats`).
    */

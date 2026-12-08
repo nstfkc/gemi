@@ -12,6 +12,7 @@
  */
 
 import type { ToolAttachmentRecord } from "./store/Attachments";
+import type { Jsonify } from "../utils/jsonify";
 
 /**
  * Tools reduced to just their payload types.
@@ -27,16 +28,58 @@ import type { ToolAttachmentRecord } from "./store/Attachments";
  * existed is still a valid one, and every `T[K]["progress"]` below resolves for
  * it rather than failing to compile. That is why this is a third member of the
  * existing type and not a second type beside it.
+ *
+ * `preview` is what the tool's `approvalPreview` returns (#1100), and optional
+ * for the same reason: `ToolShapesOf` emits it for every tool (`never` for one
+ * without a preview), and a hand-written shape without it types a pending
+ * call's `preview` as `unknown`, as before.
  */
-export type ToolShape = { input: unknown; output: unknown; progress?: unknown };
+export type ToolShape = { input: unknown; output: unknown; progress?: unknown; preview?: unknown };
 export type ToolShapes = Record<string, ToolShape>;
+
+/**
+ * Tool shapes as the browser receives them (#1107): `output`, `progress` and
+ * `preview` in their JSON form (`Jsonify`), since that is how they travel. A
+ * `Date` in a tool's output or preview is a `string` here, `undefined` members
+ * are optional or gone, and `toJSON` is honoured. `input` is left as the
+ * schema types it, which is JSON already.
+ *
+ * What `useChat` reads off a route (`AgentRouteRPC`'s `tools`) and what
+ * `readThread` answers (`ThreadMessage`). Server-side hooks keep the tools'
+ * own types, because they get the values themselves.
+ */
+export type JsonToolShapes<T extends ToolShapes> = {
+  [K in keyof T]: JsonToolShape<T[K]>;
+};
+
+// Homomorphic over the shape, so a member a hand-written shape leaves out
+// (`progress`, `preview`) stays left out, and `PreviewOf` still reads it as
+// `unknown`. `preview` is awaited first: the shape carries what
+// `approvalPreview` returns, which may be a promise.
+type JsonToolShape<S> = {
+  [M in keyof S]: M extends "input"
+    ? S[M]
+    : M extends "preview"
+      ? Jsonify<Awaited<S[M]>>
+      : Jsonify<S[M]>;
+};
 
 export type Usage = {
   inputTokens: number;
   outputTokens: number;
   /** Billed separately by OpenAI and worth surfacing on its own. */
   reasoningTokens?: number;
+  /** The part of `inputTokens` read from the provider's prompt cache. */
   cachedInputTokens?: number;
+  /**
+   * The part of `inputTokens` written to the prompt cache on this call, which
+   * Anthropic bills above the normal input price (1.25x for the 5-minute
+   * cache). A breakdown like `cachedInputTokens`, not a separate bucket: the
+   * provider reports the three apart, and `inputTokens` is their sum. Absent on
+   * a provider that does not report writes (OpenAI caches without charging
+   * for it).
+   */
+  cacheWriteInputTokens?: number;
   /**
    * How much of `inputTokens` / `outputTokens` was image rather than text, on a
    * generation or an edit.
@@ -79,6 +122,19 @@ export type Usage = {
   cachedAudioInputTokens?: number;
   audioOutputTokens?: number;
   totalTokens: number;
+  /**
+   * What this usage cost in USD, at the prices `Usage.configure({ pricing })`
+   * (or the innermost `Usage.meter`'s) gives as a table (`ModelPrices`).
+   * Set per model call when the call finishes, and summed with the usage, so
+   * a run's `usage.costUsd` is its calls' total.
+   *
+   * - Absent when no table is in effect (no pricing, or a pricing function,
+   *   whose unit isn't known to be USD).
+   * - `null` when a call's model isn't in the table: gemi has no built-in
+   *   prices and never guesses one. A total with an unpriced call in it is
+   *   `null` too. The first unpriced call of each model warns once.
+   */
+  costUsd?: number | null;
 };
 
 export type FinishReason =
@@ -128,8 +184,60 @@ export type AgentErrorCode =
    *  `error`), or a tool's `timeoutMs` (on that call's `tool-result`, with
    *  `toolCallId` set, and the run carries on). */
   | "timeout"
+  /** A usage limit was reached (#1124): the run's own or a scope's
+   *  (`usageLimits`). On the run's `error`, and on the result of a tool call
+   *  refused by one. Not retryable until the budget is raised or renewed. */
+  | "usage_limit"
+  /** A background job was cancelled (`AgentJobs.cancel`), or it waited for
+   *  one that was (#1222). */
+  | "cancelled"
+  /** A background job waited for another (`after`) that failed (#1222). */
+  | "dependency_failed"
   | "aborted"
   | "unknown";
+
+/**
+ * A tool call the provider cut because its arguments went past
+ * `maxToolArgumentChars` (#1259): which call, the limit, and how many
+ * characters it had streamed when it was cut. Server-side detail, on
+ * `AgentRunFailure.toolArgumentsTooLong` and `ToolArgumentsTooLongError`.
+ */
+export type ToolArgumentsTooLong = {
+  tool: string;
+  toolCallId: string;
+  limit: number;
+  chars: number;
+  /**
+   * Set when the call was cut because its arguments ran away in white space
+   * (#1334) rather than at `maxToolArgumentChars`: the length of the run of
+   * white space it ended in. `limit` is then `maxToolArgumentWhitespace`.
+   */
+  whitespace?: number;
+};
+
+/**
+ * What the provider said about a failed call, beside gemi's own `AgentError`
+ * (#1302): the HTTP `status` and `requestId` of its response, and its own
+ * error `type`, `code` and `param` from the error body when it sent them.
+ * For Anthropic `providerType` is `authentication_error`,
+ * `invalid_request_error`, `overloaded_error` and so on; for OpenAI and Azure
+ * `providerType` and `providerCode` are the body's `type` and `code` (Azure's
+ * `innererror.code` when it has one). Server-side detail, on
+ * `AgentRunFailure`, `onError` and `onProviderRetry`; never written to a
+ * client frame.
+ */
+export type ProviderErrorDetail = {
+  /** The provider's HTTP status, when the failure was a non-2xx response. */
+  status?: number;
+  /** The provider's request id (`x-request-id`), when it sent one. */
+  requestId?: string;
+  /** The error body's `type`. */
+  providerType?: string;
+  /** The error body's `code`. */
+  providerCode?: string;
+  /** The error body's `param`: the request field it objected to. */
+  providerParam?: string;
+};
 
 export type AgentError = {
   code: AgentErrorCode;
@@ -150,8 +258,24 @@ export type TextPart = { type: "text"; text: string };
  * Reasoning is kept as its own part rather than folded into text: it must be
  * renderable separately (or not at all), and on the next turn it has to be sent
  * back to the provider in its original form for cache hits to survive.
+ *
+ * `id` is the Responses API's handle on a reasoning item. `providerMetadata`
+ * is everything else a provider needs to send the part back (#477): written by
+ * the provider that produced the part, under its own key (`{ anthropic: {
+ * signature } }`), and passed back untouched. Opaque to everything else, and
+ * ignored by a provider that finds no key of its own in it, so a part from one
+ * provider's turn is never sent to another as if it were its own.
+ *
+ * A part that has `providerMetadata` is complete: the provider sends it once a
+ * block has ended (a thinking block's signature arrives after its text), so a
+ * later reasoning delta starts a new part rather than joining this one.
  */
-export type ReasoningPart = { type: "reasoning"; id?: string; text?: string };
+export type ReasoningPart = {
+  type: "reasoning";
+  id?: string;
+  text?: string;
+  providerMetadata?: Record<string, unknown>;
+};
 
 /**
  * An uploaded file: the provider's copy, gemi's copy, or both.
@@ -406,6 +530,18 @@ export type ToolApprovalRecord = {
   reason?: string;
 };
 
+/**
+ * An approval a person refused in this run (#1260): the call, with the input
+ * the server signed, and the refusal. On `AgentRun.denials` and
+ * `AgentHookContext.denials`.
+ */
+export type ToolDenial = {
+  toolCallId: string;
+  name: string;
+  input: unknown;
+  approval: ToolApprovalRecord;
+};
+
 export type ToolResultPart<T extends ToolShapes = ToolShapes> = {
   [K in keyof T]: {
     type: "tool-result";
@@ -449,7 +585,11 @@ export type ToolResultPart<T extends ToolShapes = ToolShapes> = {
     /**
      * The call did not run. `refused` is the client declining an approval or
      * answering something else instead; `stopped` is a cancel that landed while
-     * the call was in flight.
+     * the call was in flight. `denied-earlier` is a call the user already
+     * refused in this run, asked again with the same input (or, for a tool
+     * remembering by name, any input), and refused without asking (#1260, see
+     * `rememberDenials`): it carries the earlier refusal's `reason` and no
+     * `approval`, since nobody answered it.
      *
      * `interrupted` is a call whose run died while it was in flight (see
      * `FinishReason`). Unlike `stopped` it may have run, in part or in full:
@@ -461,7 +601,11 @@ export type ToolResultPart<T extends ToolShapes = ToolShapes> = {
      * also happens to be true — the model asked for something and did not get
      * it, and the next turn goes better for knowing which.
      */
-    | { status: "denied"; cause: "refused" | "stopped" | "interrupted"; reason?: string }
+    | {
+        status: "denied";
+        cause: "refused" | "stopped" | "interrupted" | "denied-earlier";
+        reason?: string;
+      }
   );
 }[keyof T];
 
@@ -469,6 +613,13 @@ export type ToolResultPart<T extends ToolShapes = ToolShapes> = {
 export type OutputPart<O = unknown> = {
   type: "output";
   value: O;
+  /**
+   * The answer exactly as the model wrote it, which `value` was parsed from.
+   * Sent back in place of a re-serialized `value`, so a provider that checks
+   * its own history (Anthropic's preserved thinking) sees what it produced.
+   * Set by the server; absent on parts a client built.
+   */
+  text?: string;
   /** True while the object is still being assembled from the token stream. */
   partial?: boolean;
 };
@@ -576,6 +727,57 @@ export type AgentMessage<T extends ToolShapes = ToolShapes, O = unknown> = {
    * per-send `body`.
    */
   metadata?: Record<string, unknown>;
+  /**
+   * Set on a user message that server code wrote, not a person (#1181): a
+   * turn started with `startTurn({ event })` because something happened (a
+   * background job finished, a record changed). Its text, if any, is the
+   * event's `text`. Stored with the message, so a re-read thread has it.
+   *
+   * The model reads such a message as `<event name="…">…</event>`, not as
+   * the person's words, and a UI can render it as a status line rather than
+   * a bubble. Only the server sets it: a client cannot send one.
+   */
+  event?: TurnEvent;
+  /**
+   * Set on a user message that joined a turn still going (`ifBusy: "join"`):
+   * the id of the message that started that turn. Sent while the run was
+   * answering, and read by that run at its next model call. Stored with the
+   * message.
+   *
+   * It belongs to the turn it names, wherever it is stored: with runs side by
+   * side (`"parallel"`) another turn's messages can come between. So it is
+   * not a turn start, `splitTurns` puts it with its turn, `contextWindow`
+   * never cuts between it and its turn, and a tool after it sees the turn's
+   * files and its own (`ctx.turn`). A message that came too late to join (its
+   * run had just ended) starts a turn of its own and does not carry this.
+   *
+   * @deprecated Read `turn`: a joined message carries the same id there. Kept
+   * for one minor version, for code that reads it (#1339).
+   */
+  joined?: string;
+  /**
+   * The turn this message belongs to: the id of the user message that started
+   * it, or the message's own id when it starts one (#1339). Set on every
+   * message a run writes: the turn's own message, each assistant message, a
+   * file a tool showed, a message that joined the turn, and the messages a
+   * turn that answers tool calls writes (those belong to the turn that asked).
+   * Stored with the message.
+   *
+   * It is what ties a reply to its message when parallel runs
+   * (`ifBusy: "parallel"`) interleave their messages in storage:
+   * `splitTurns` groups by it and `contextWindow` never cuts a message off
+   * from its turn. A message stored before gemi set it has none, and is grouped by
+   * position as before.
+   */
+  turn?: string;
+};
+
+/** What `AgentMessage.event` carries (#1181). */
+export type TurnEvent = {
+  /** The app's name for what happened: `"job-settled"`, `"order.paid"`. */
+  name: string;
+  /** Plain data the app attached. JSON; shown to the model after the text. */
+  data?: unknown;
 };
 
 // --- what the client sends ----------------------------------------------
@@ -626,6 +828,13 @@ export type PendingToolCall<T extends ToolShapes = ToolShapes> = {
      */
     path?: string[];
     /**
+     * The turn that asked it (#1355): `AgentMessage.turn` of the message
+     * holding the call. A request answering it settles that turn's calls
+     * only, so a client keeps the questions of other turns open. Not signed,
+     * and absent on calls stored before it.
+     */
+    turn?: string;
+    /**
      * What the tool's `approvalPreview` computed for this call (#1060): the
      * dry run to show next to Approve and Reject, such as the SQL and how many
      * rows it changes. Only on `approval` calls of a tool that has one, and
@@ -634,10 +843,20 @@ export type PendingToolCall<T extends ToolShapes = ToolShapes> = {
      * Display data, and not signed: the signature covers the input, so the
      * approval is of the call, not of the preview. Things can change between
      * the preview and the click, and `execute` re-checks what it relies on.
+     *
+     * Typed by what that tool's `approvalPreview` returns (#1100), so
+     * narrowing on `name` types it with no cast. `never` for a tool without
+     * one, and `unknown` for a hand-written shape that does not say.
      */
-    preview?: unknown;
+    preview?: PreviewOf<T[K]>;
   };
 }[keyof T];
+
+/**
+ * A tool shape's `preview`, awaited. `never` stays `never` (a tool with no
+ * `approvalPreview`), and a shape with no `preview` member is `unknown`.
+ */
+type PreviewOf<S> = S extends { preview: infer V } ? ([V] extends [never] ? never : Awaited<V>) : unknown;
 
 /**
  * The client's half of a pending call.
@@ -710,7 +929,16 @@ export type ClientTurn = {
  */
 export type AgentStreamEvent<T extends ToolShapes = ToolShapes, O = unknown> =
   | { type: "run-start"; runId: string; threadId?: string }
-  | { type: "message-start"; messageId: string; role: "assistant" }
+  | {
+      type: "message-start";
+      messageId: string;
+      role: "assistant";
+      /**
+       * The message's `AgentMessage.turn` (#1344), when the run knows it: the
+       * turn a client shows the reply under while it streams.
+       */
+      turn?: string;
+    }
   | { type: "text-delta"; messageId: string; delta: string }
   /**
    * `id` is the provider's own reasoning-item id, and it is carried for one
@@ -722,8 +950,18 @@ export type AgentStreamEvent<T extends ToolShapes = ToolShapes, O = unknown> =
    * cache, which keys on the literal item. Optional because a provider need
    * not supply one (Azure does not always); such a part still renders, it just
    * cannot be echoed back.
+   *
+   * `providerMetadata` is the part's `ReasoningPart.providerMetadata` (#477),
+   * for the same reason: a stateless client has to post it back. It arrives on
+   * the part's last delta (often with an empty `delta`), and closes the part.
    */
-  | { type: "reasoning-delta"; messageId: string; delta: string; id?: string }
+  | {
+      type: "reasoning-delta";
+      messageId: string;
+      delta: string;
+      id?: string;
+      providerMetadata?: Record<string, unknown>;
+    }
   /** Emitted only for an agent with an `output` schema: `delta` is raw JSON
    *  text, `snapshot` the best-effort parse so far, so a UI can bind fields
    *  before the object closes. */
@@ -742,6 +980,15 @@ export type AgentStreamEvent<T extends ToolShapes = ToolShapes, O = unknown> =
        */
       resent?: true;
     }
+  /**
+   * The partial calls named here are void: the model call that was streaming
+   * their arguments broke before any of them completed, and the provider is
+   * asking again (#1169). The reducer removes those `partial` tool-call parts
+   * from the message; the retried answer's calls arrive under new ids. A
+   * client that does not know the event keeps the stale partial until it
+   * reloads the thread, which the server stored without it.
+   */
+  | { type: "tool-call-discard"; messageId: string; toolCallIds: string[] }
   /** The model searched for deferred tools and loaded these. A UI can say "…
    *  looking for the right tool" instead of showing an unexplained pause. */
   | { type: "tool-search"; loaded: string[] }
@@ -853,6 +1100,23 @@ export type AgentStreamEvent<T extends ToolShapes = ToolShapes, O = unknown> =
    * — that is on `message-end` and `AgentMessage.usage`.
    */
   | { type: "usage"; usage: Usage }
+  /**
+   * A model call failed and is being asked again (#1192): `attempt` failed,
+   * and the next one starts after `delayMs`. For a UI that says "still
+   * working" instead of showing an unexplained pause. Only the error's `code`
+   * is sent; the full detail goes to `onProviderRetry` on the server. Not
+   * stored in the thread, and the reducer leaves the state as it is.
+   */
+  | {
+      type: "retry";
+      messageId: string;
+      attempt: number;
+      maxRetries: number;
+      code: AgentErrorCode;
+      delayMs: number;
+      /** With a provider `retry` policy (#1258): what is left of its budget after this wait. */
+      remainingMs?: number;
+    }
   /**
    * An error after the headers are flushed cannot be an HTTP status, so it is an
    * event. Pre-flight failures — auth, validation, an unknown agent — stay

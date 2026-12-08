@@ -135,11 +135,146 @@ export class AppMcpRouter extends McpRouter<RPC> {
 - The `routes` key is the tool's name. The input and output schemas, `requiresApproval`, `timeoutMs` and `async` come from the tool. The meta can set `description` (overrides the tool's), `tags`, `title`, `annotations` (no verb defaults: only what you write) and `requiresApproval: true`. `false` on a tool that requires approval fails the boot. A tool whose `requiresApproval` is a function keeps deciding per call, for an agent in this server and for a remote client; the meta's `true` makes it ask every time instead (see [AI Tool Approvals](./ai-tool-approvals.md#through-the-mcp-registry)).
 - The tool must be a server tool with a fixed `inputSchema`. A client tool, or one whose schema is resolved per run, fails the boot.
 - **For the app's agents** (`toAgentTools`), the tool runs with the run's own `ToolContext`, as if the agent held it directly: its yields are `tool-progress`, `ctx.jobs` starts background jobs, and a `ToolError` reaches the model.
-- **For a remote client**, the tool is listed and callable only when the meta has `remote`, and only for scopes that reach it. `requiresApproval` asks through the same elicitation as a route. The tool runs with a `ToolContext` built for the call: `context` is what `remote.context(call)` answers, `body` is `{}`, `runId` is fresh, there is no `threadId`, and `signal` aborts when the client cancels or the tool's `timeoutMs` passes. `ctx.generate` works. `ctx.attachments`, `generateImage`, `editImage`, `runAgent` and `jobs` throw a sentence saying a remote call has none, because there is no run, thread or attachment store behind it.
+- **For a remote client**, the tool is listed and callable only when the meta has `remote`, and only for scopes that reach it. `requiresApproval` asks through the same elicitation as a route. The tool runs with a `ToolContext` built for the call: `context` is what `remote.context(call)` answers, `body` is `{}`, `runId` is fresh, there is no `threadId`, and `signal` aborts when the client cancels or the tool's `timeoutMs` passes. `ctx.generate` works. `ctx.attachments.put(blob, { showModel: true })` works for an image (see below). The rest of `ctx.attachments`, `generateImage`, `editImage`, `runAgent` and `jobs` throw a sentence saying a remote call has none, because there is no run, thread or attachment store behind it.
 - Yields become `notifications/progress`. A yield with a numeric `progress` is sent as it is, a string as the message, and anything else as one step. `remote.progress(value, n)` maps each yield yourself (answer `undefined` to skip one).
 - **A native tool is its own authorization.** A route tool goes through the route's middleware, but a native tool runs its own code, so it can do whatever that code does. Before you add `remote`, make sure the tool (or `remote.context`) checks what the caller may do. `call.caller.principal` holds the credential's user and scopes. A route the tool composes through `registry.execute(call.caller, ...)` is still dispatched through that route's middleware and held to the caller's scopes.
 - A `ToolError` is an error result the model reads. Any other throw is logged and answered "failed on the server". When the tool has an `outputSchema`, its answer is parsed with it and sent as `structuredContent`.
+- **Images.** An image the tool shows the model with `ctx.attachments.put(blob, { showModel: true })` reaches a remote client as MCP image content (`{ type: "image", data, mimeType }`, base64), after the answer's text and in the order the tool put them. So one tool serves both audiences: an agent in this server sees the image through its run, a remote client sees it in the tool result. A tool that answers nothing (`undefined`) and shows images is answered with the images alone. `structuredContent` is unchanged. Remotely, the type (`mimeType`, else `blob.type`) must be `image/*`, other types throw a `ToolError`. A `put` without `showModel` still throws, and the record a remote `put` answers names no stored bytes, so `get`, `read` and `file` of its id throw. The images are only sent when the tool succeeds.
+
+```ts
+const look = AgentTool.create({
+  name: "look",
+  description: "Screenshots a page.",
+  inputSchema: s.object({ path: s.string() }),
+  async execute({ path }, ctx) {
+    const png = await screenshot(path); // a Blob
+    await ctx.attachments.put(png, { name: "page.png", mimeType: "image/png", showModel: true });
+    return `A screenshot of ${path}.`;
+  },
+});
+// remote call → content: [{ type: "text", text: "A screenshot of /about." }, { type: "image", data: "iVBOR…", mimeType: "image/png" }]
+```
 - `mcpCallOf(ctx)` answers the call (caller, request, tool, input) inside a native tool called through the registry. It answers `undefined` when the agent holds the tool directly, or when the run was not started inside a request.
+
+## A public endpoint on every host
+
+`route.mcp.remote` serves the app's own tools at one URL, to callers who signed in. Some protocols need the other kind: an MCP binding that anyone may call without an account, on every host of a [domain group](./domains.md) (each tenant's subdomain and custom domain), whose tools depend on the host. An `McpEndpoint` is that. It is a route, so it answers wherever its router is mounted, and the request decides everything. Both kinds can live in one app.
+
+```ts
+// app/http/mcp/ShopMcp.ts
+import { s } from "gemi/ai";
+import { HttpRequest, McpEndpoint, McpEndpointError } from "gemi/http";
+
+export class ShopMcp extends McpEndpoint<Shop> {
+  // Required: who may call. "anonymous" is the only value, and it has to be written down.
+  caller = "anonymous" as const;
+  server = { name: "shop", version: "1.0.0", instructions: "This shop's catalog and checkout." };
+
+  // Once per request, before the body is read. null answers 404.
+  context(req: HttpRequest) {
+    return Shop.forHost(req.domain?.params.shop);
+  }
+
+  tools = {
+    search_catalog: this.tool({
+      title: "Search the catalog",
+      description: "Searches this shop's catalog.",
+      inputSchema: s.object({ query: s.string() }),
+      annotations: { readOnlyHint: true },
+      offered: (shop) => shop.hasCatalog,
+      rateLimit: "POST /catalog/search",
+      run: ({ query }, { context }) => context.search(query),
+    }),
+    cancel_checkout: this.tool({
+      description: "Cancels a checkout.",
+      // A JSON Schema is listed as written and not checked: `run` checks the arguments.
+      inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      offered: (shop) => shop.hasCheckout,
+      rateLimit: "POST /checkout/:id/cancel",
+      run: async (args, { context }) => {
+        const reply = await context.cancelCheckout(args.id);
+        if (reply.status === 409) throw new McpEndpointError(-32000, "Conflict", { status: 409, data: reply.body });
+        return reply.status < 400 ? reply.body : McpEndpoint.result(reply.body, { isError: true });
+      },
+    }),
+  };
+}
+
+// app/http/routes/shop/api.ts, the api router of the ":shop" group
+"/mcp": this.mcp(ShopMcp).middleware(["rate-limit:120"]),
+```
+
+- **Caller.** `caller = "anonymous"` is required, and mounting a class without it fails the boot, so an endpoint open to everyone is always a decision someone wrote. No user is resolved for a call and no credential is read. `route.mcp.remote` still refuses to boot without a resolver.
+- **Hosts.** The endpoint answers on every host its router serves, custom domains included, and `call.req.domain.params` is the host's. It has no OAuth metadata, registration or consent paths. GET and DELETE answer 405.
+- **Describing the server.** `server` is what `initialize` and `server/discover` say: `name` and `version` (default `"gemi"` and `"1.0.0"`), and, only when set, `title` (what clients show in their connector lists), `description`, `websiteUrl` and `icons` (`[{ src, mimeType?, sizes?, theme? }]`, MCP 2025-11-25's `serverInfo`), plus `instructions` for the model. It can be a function of the request's context instead, resolved per request with the same context the tools get, so each tenant names itself, shows its own logo and tells the model whose catalog it is (`McpServerInfo` is the type):
+
+  ```ts
+  server = (shop: Shop): McpServerInfo => ({
+    name: "shop",
+    version: "1.0.0",
+    title: shop.name,
+    websiteUrl: shop.url,
+    icons: [{ src: shop.logoUrl, mimeType: "image/png", sizes: ["128x128"] }],
+    instructions: `The catalog and checkout of ${shop.name}.`,
+  });
+  ```
+
+  It runs for `initialize`, `server/discover` and every 2026-07-28 result (whose `_meta` carries the `serverInfo`), at most once a request. One that throws fails the request like any other unexpected error (reported, a 500 `Internal error.`): there is no fallback identity.
+- **Context and tools per request.** `context(req)` runs once per POST. It answers what the tools work on, `null` for a 404 or a `Response` to answer as it is. Each tool's `offered(context, req)` decides `tools/list` and `tools/call` alike. A call to a tool the host does not offer answers `-32602 Unknown tool`, the same as one that does not exist.
+- **Arguments.** An `s` schema is listed as JSON Schema and parses the arguments, and a failure is an error result the model can act on. A JSON Schema object is listed exactly as written and not checked, for a protocol that fixes its schemas in its own document. Either way the arguments must be an object.
+- **Results.** An object is `structuredContent`, with the same JSON as text. A string is text. `McpEndpoint.result(body, { isError: true })` is a business outcome (not found, invalid) as an error result, `structuredContent` included. Throw `McpEndpointError(code, message, { status, data, headers })` to answer a JSON-RPC error with that HTTP status instead. Anything else thrown is logged, and the client is only told that the tool failed.
+- **Errors and `onRequestFail`.** An unexpected error is handed to the api router's `onRequestFail` (the host group's own when it sets one) with the request, as a controller's throw is, before it is answered: a tool's `run` that throws something other than `McpEndpointError`, and anything else thrown while the message is dispatched (a tool's `offered`, a twin that is not a route), which answers a 500 `Internal error.`. The client's answer is unchanged, and a hook that throws is logged without changing it. An `McpEndpointError`, an unknown tool or method and a malformed request are answers, not failures, and are not reported. A throw in `context(req)` leaves the route like a controller's throw.
+- **Transport.** Streamable HTTP, stateless: one JSON response per POST. No session id is issued, no SSE stream is opened and a progress token is ignored. It speaks `initialize`, `ping`, `tools/list` and `tools/call`, `resources/list` and `resources/read` when it has [resources](#resources-and-an-mcp-apps-ui), plus the 2026-07-28 stateless requests (`server/discover`, `_meta`, the `Mcp-Method` and `Mcp-Name` headers checked against the body). Notifications answer 202, batches 400, a body that is not `application/json` 415, an unknown `MCP-Protocol-Version` 400. `maxBodyBytes` defaults to 1 MiB.
+
+### Resources and an MCP Apps UI
+
+An `McpEndpoint` can serve static resources beside its tools: `resources` maps a URI to `{ name, title?, description?, mimeType, _meta?, offered?, read(context, req) }`, where `read` answers the text. A tool's `_meta` is listed in `tools/list` exactly as written. Together they serve an [MCP Apps](https://modelcontextprotocol.io/extensions/apps) UI (`io.modelcontextprotocol/ui`): the tool's `_meta.ui.resourceUri` names a `ui://` resource, the host reads its HTML with `resources/read`, renders it in a sandboxed iframe and hands it the tool's result.
+
+```ts
+export class ShopMcp extends McpEndpoint<Shop> {
+  caller = "anonymous" as const;
+
+  tools = {
+    search_catalog: this.tool({
+      description: "Searches the catalog.",
+      inputSchema: s.object({ query: s.string() }),
+      _meta: { ui: { resourceUri: "ui://shop/product-card.html" } },
+      run: ({ query }, { context }) => context.search(query),
+    }),
+  };
+
+  resources = {
+    "ui://shop/product-card.html": {
+      name: "product-card",
+      mimeType: "text/html;profile=mcp-app",
+      _meta: { ui: { csp: { resourceDomains: ["https://cdn.example.com"] } } },
+      offered: (shop: Shop) => shop.hasCatalog,
+      read: (shop: Shop) => renderProductCard(shop),
+    },
+  };
+}
+```
+
+- **Capability.** `initialize` (and `server/discover`) declares `resources` only when the map is not empty. Without resources, `resources/list` and `resources/read` answer `-32601 Method not found`, as before.
+- **`resources/list`** lists the resources this host is offered, each with its `_meta`. `read` does not run for it.
+- **`resources/read`** answers `{ contents: [{ uri, mimeType, text, _meta? }] }`. A URI that is not in the map, or whose `offered(context, req)` answers false, answers `-32002 Resource not found` with `data: { uri }`, and its `read` does not run.
+- **Errors.** `read` follows a tool's path: an `McpEndpointError` is answered as the JSON-RPC error it names, and anything else thrown (or a `read` that answers no string) is handed to `onRequestFail`, logged and answered with a 500 `Internal error.`.
+- **Not served:** subscriptions, `listChanged`, resource templates and prompts.
+
+### Rate limits of a public endpoint
+
+Every limit of a public endpoint is keyed on the client's address, since there is no credential to key it on:
+
+- **The endpoint:** `rateLimit = { limit, window }` on the class, every POST counted once per address. The default is 600 per 60 seconds, and `false` turns it off. The route's own middleware (`rate-limit:120` above) runs too.
+- **A tool's twin:** `rateLimit: "POST /catalog/search"` names the REST route the tool is another way into. A call runs the `rate-limit` middleware of that route's list (and any alias built with `RateLimitMiddleware.configure`, whatever `key` it was given), with the route's `routePath` and the caller's address, before the arguments are read. It is the same middleware with the same key, so a tool call and a direct request share one counter, in both directions. Over budget answers JSON-RPC `-32000`, HTTP 429, with `Retry-After`. The route is looked up in the api of the request's host group by its full path without `/api`. A twin that is not there fails every call of the tool with a logged error, never an unlimited run. The rest of the twin's middleware (auth, policies) does not run: the tool is its own authorization.
+- **A tool's own budget:** `rateLimit: { limit, window }` on the tool, per address.
+
+### Security notes for a public endpoint
+
+- **A tool is its own authorization.** Nothing runs before `run` but the rate limits and `offered`. Answer only what the host offers to anyone.
+- **Do not read the session.** `call.req` is the raw request, cookies included, and gemi resolves no user for it. A tool that looked one up would let a page the user visits act as them. The endpoint takes only `application/json`, so a plain cross-site form cannot post to it, and it sends no CORS headers unless the route sets `.cors()`.
+- **No Origin check.** Streamable HTTP's Origin check protects credentials from DNS rebinding. This endpoint reads none, and it answers only on hosts the domain group resolved.
+- **Addresses.** Every budget is keyed on `clientAddress(req)`. Behind a proxy, set it up so that is the visitor's address (`trustProxy.clientIpHeader`, [domains](./domains.md#the-clients-address)), or every visitor shares one budget.
 
 ## Remote access
 
@@ -175,6 +310,7 @@ export default {
 - **`enabled`** must be `true` (a boolean) for anything to be mounted.
 - **`url`** is the endpoint's canonical URL: its path is where it is served, its host is the only host it answers on, and it is the OAuth `resource` tokens are issued for. `https`, or `http` on `localhost`. No query, fragment or trailing slash, and not `/`.
 - **`resolvers`** turn the request's credential into a user. The boot is refused without one, and without `SECRET` (the transport signs what it hands clients).
+- **`hosts`**: other hosts (`host[:port]`) the endpoint answers on, besides `url`'s. For a proxy that rewrites `Host`, like a tunnel run as `ngrok http 5192 --host-header=localhost:5192`: set `url` to the public URL (`https://<tunnel>/mcp`), which the OAuth metadata, the `resource` and every endpoint URL advertise, and list the host the app sees (`hosts: ["localhost:5192"]`). Any other host still gets the app's own routes.
 - **`allowedOrigins`**: browser origins allowed besides the endpoint's own (a web-based inspector, say). Requests with any other `Origin` get 403. Non-browser clients send none and are not affected.
 - **`rateLimit`**: each credential's budget at the endpoint, default `{ limit: 600, window: 60 }` requests; `false` turns it off.
 - **`maxBodyBytes`**, **`server`** (`name`, `version`, `instructions`), **`nonces`**, **`approvalTimeoutMs`**, **`onCall`** (an audit hook): see below.

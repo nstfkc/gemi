@@ -6,9 +6,19 @@ export interface RouteState {
   params: Record<string, string>;
   search: string;
   state: Record<string, unknown>;
+  /** The resolved URL path, without its locale segment: `/users/7/ai`. */
   pathname: string;
   hash: string;
   action: Action | null;
+  /**
+   * The history entry the route is on (`scrollRestoration.entryKey`): new on
+   * every navigation, including to the same URL. Absent on the server.
+   */
+  key?: string;
+  /**
+   * The matched route's template: `/users/:userId/ai`. Empty when no route
+   * matched (a `404`).
+   */
   routePath: string;
   locale: string | null;
 }
@@ -22,6 +32,8 @@ export type PageData = {
     defaultLocale?: string;
     /** The IANA zone dates are formatted in, resolved on the server. */
     timeZone?: string;
+    /** The direction the locale is written in, resolved on the server. */
+    dir?: "ltr" | "rtl";
   };
   prefetchedData: Record<string, unknown>;
   breadcrumbs: any;

@@ -1,6 +1,6 @@
 import { stringEraRefusal } from "../http/Error";
-import { join } from "node:path";
-import { existsSync } from "node:fs";
+import { join, sep } from "node:path";
+import { existsSync, statSync } from "node:fs";
 import { missingRequiredViewError } from "./requiredViews";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
@@ -8,7 +8,6 @@ import { Socket } from "node:net";
 import type { RunnableDevEnvironment, ViteDevServer } from "vite";
 
 import type { App } from "../app";
-import { isApiPath } from "../services/router/apiPath";
 import { renderErrorPage } from "./renderErrorPage";
 import { createDevStyles } from "./styles";
 import type { Instrumentation } from "./types";
@@ -196,6 +195,12 @@ window.__vite_plugin_react_preamble_installed__ = true;
  * have no production counterpart, but a gate that must hold in dev as well,
  * one that refuses traffic without a header, is only complete if nothing the
  * dev server answers goes around it.
+ *
+ * Sent with `Access-Control-Allow-Origin: *` (#1311): a view in a sandboxed
+ * frame has an opaque origin, so its module scripts are CORS requests with
+ * `Origin: null`. These are fixed framework snippets with nothing of the app
+ * in them, so any origin may read them. The modules Vite serves follow
+ * `vite.server.cors` instead.
  */
 function devScript(req: Request): Response | null {
   const { pathname } = new URL(req.url);
@@ -203,6 +208,7 @@ function devScript(req: Request): Response | null {
     new Response(source, {
       headers: {
         "Content-Type": "application/javascript",
+        "Access-Control-Allow-Origin": "*",
       },
     });
   if (pathname === DEV_ENTRY_PATH) {
@@ -215,6 +221,37 @@ function devScript(req: Request): Response | null {
     return script(REFRESH_PREAMBLE_SOURCE);
   }
   return null;
+}
+
+/**
+ * Whether `pathname` names a file in the app's `public/`, which Vite serves
+ * as is. Outside `/assets` and dot-named paths, as in production; a
+ * malformed escape or a path that climbs out of the directory names none.
+ */
+function isPublicFile(vite: ViteDevServer, pathname: string): boolean {
+  const publicDir = vite.config?.publicDir;
+  if (!publicDir || pathname === "/assets" || pathname.startsWith("/assets/")) {
+    return false;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  // Dot-named files (`/.well-known/*`) are served on every host, as in production.
+  if (decoded.split("/").some((segment) => segment.startsWith("."))) {
+    return false;
+  }
+  const path = join(publicDir, decoded);
+  if (!path.startsWith(publicDir + sep)) {
+    return false;
+  }
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -232,7 +269,7 @@ export function createDevFetch(
 
   return async (req) => {
     const { pathname } = new URL(req.url);
-    const errorResponse = (err: any): Response => {
+    const errorResponse = async (err: any): Promise<Response> => {
       // Errors thrown *while handling a request* (a controller throwing, a
       // failing view import, ...) never hit `httpDev`'s module-load hooks,
       // so surface them here: forward to the overlay for any already-open
@@ -242,7 +279,8 @@ export function createDevFetch(
       vite.ssrFixStacktrace?.(err);
       sendErrorToClient(err);
 
-      if (isApiPath(pathname)) {
+      // A path an `unprefixedRouter` declares is the api's too (#1434).
+      if (await app.servesApi(req)) {
         return new Response(
           JSON.stringify({
             error: stringEraRefusal("server_error", err?.message ?? String(err), 500),
@@ -269,7 +307,10 @@ export function createDevFetch(
       }
       try {
         const handler = app.fetch.bind(app);
-        const result = (await viteMiddleware(vite, req)) ?? (await handler(req));
+        // Vite serves `public/` on every host; a host whose views opt out
+        // (#1015) gets its routes there, as in production.
+        const skipVite = isPublicFile(vite, pathname) && !(await app.staticFiles(req)).publicFiles;
+        const result = (skipVite ? null : await viteMiddleware(vite, req)) ?? (await handler(req));
         if (result instanceof Response) {
           return result;
         }
@@ -328,7 +369,7 @@ export function createDevFetch(
           cssManifest: {},
         });
       } catch (err: any) {
-        return errorResponse(err);
+        return await errorResponse(err);
       }
     };
 

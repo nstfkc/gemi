@@ -15,7 +15,8 @@ import {
 import type { App } from "../app";
 import { Instrumentation } from "./types";
 import { printStartupBanner } from "./banner";
-import { isReservedAssetPath, staticAssetMiss } from "./staticAssetMiss";
+import { isBuildChunkPath, isReservedAssetPath, staticAssetMiss } from "./staticAssetMiss";
+import { assetFallbackBase, createAssetFallback } from "./assetFallback";
 import { BUILD_HEADER } from "../client/chunkLoadRecovery";
 import { assetUrl, readBuiltAssetBase } from "../config/assetBase";
 import { isApiPath } from "../services/router/apiPath";
@@ -218,6 +219,12 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
     }
   }
 
+  // Where a build asset this release does not have is looked for next: a
+  // store every release uploads its assets to, so a document of another
+  // release still gets its files while two serve at once.
+  const fallbackBase = assetFallbackBase(process.env.GEMI_ASSET_FALLBACK_URL);
+  const assetFallback = fallbackBase ? createAssetFallback({ base: fallbackBase }) : undefined;
+
   async function requestHandler(req: Request) {
     const { pathname } = new URL(req.url);
 
@@ -226,10 +233,15 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
     }
 
     const distPath = clientFilePath(pathname);
-    const isFileRequest =
-      isReservedAssetPath(pathname) ||
-      pathname.startsWith("/.well-known") ||
-      (distPath !== null && publicFiles.has(distPath));
+    const isAssetPath = isReservedAssetPath(pathname);
+    const isPublicFile = !isAssetPath && distPath !== null && publicFiles.has(distPath);
+    const isFileRequest = isAssetPath || pathname.startsWith("/.well-known") || isPublicFile;
+
+    // A host whose views opt out of `public/` (#1015) gets its routes there,
+    // e.g. a `/robots.txt` of its own.
+    if (isPublicFile && !(await staticFilesPolicy(req)).publicFiles) {
+      return await handleWithApp(req, pathname);
+    }
 
     if (isFileRequest) {
       // Served from here whatever the asset base is: a CDN in front of the
@@ -242,15 +254,30 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
       // with the response already committed as 200. So existence is checked
       // here, per request, even for a path `publicFiles` lists.
       if (!distPath || !(await isFile(distPath))) {
-        return staticAssetMiss(pathname) ?? (await handleWithApp(req, pathname));
+        // Another release's file, from the store every release uploads to.
+        if (isAssetPath && assetFallback) {
+          const fallback = await assetFallback(req, pathname);
+          if (fallback) return await withAssetCors(req, fallback);
+        }
+        // A host whose views own `/assets` (#1015) gets its routes for what
+        // the build has no file for; a missing chunk keeps its reload stub.
+        // A route's answer keeps its own headers: `assetCors` is for the
+        // build's files only.
+        if (isAssetPath && !isBuildChunkPath(pathname) && (await staticFilesPolicy(req)).assetRoutes) {
+          return await handleWithApp(req, pathname);
+        }
+        const miss = staticAssetMiss(pathname);
+        return miss ? await withAssetCors(req, miss) : await handleWithApp(req, pathname);
       }
 
+      let response: Response;
       try {
-        return await staticFileResponse(req, distPath, staticAssets.get(distPath));
+        response = await staticFileResponse(req, distPath, staticAssets.get(distPath));
       } catch (error) {
         app.onException?.(error);
         return new Response("Not found", { status: 404 });
       }
+      return isAssetPath ? await withAssetCors(req, response) : response;
     }
 
     const response = await handleWithApp(req, pathname);
@@ -262,6 +289,34 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
       try {
         response.headers.set(BUILD_HEADER, buildId);
       } catch {}
+    }
+    return response;
+  }
+
+  // How static files are served to the request's host (#1015). An app
+  // built against a gemi without it serves them as before. A host that fails
+  // to resolve (a `custom.resolve` that throws) gets no `public/` file it may
+  // not be meant to have, and no `/assets` 404: the request goes to the app,
+  // which answers the same failure as for any route.
+  async function staticFilesPolicy(req: Request) {
+    try {
+      return (await app.staticFiles?.(req)) ?? { publicFiles: true, assetRoutes: false, assetCors: false };
+    } catch {
+      return { publicFiles: false, assetRoutes: true, assetCors: false };
+    }
+  }
+
+  // A build file under `/assets`, with `Access-Control-Allow-Origin: *` on a
+  // host whose views set `assetCors` (#1311), so a sandboxed frame (`Origin:
+  // null`) or a page on another origin can load it as a module script or a
+  // font. The files are public and immutable, and the header allows no
+  // credentials. Set in place, never by rebuilding the Response: a file's body
+  // must stay the `Bun.file` it is (see `isOpenEndedBody` in the api
+  // dispatcher, #725). Every response here was built by gemi, so its headers
+  // are mutable.
+  async function withAssetCors(req: Request, response: Response) {
+    if ((await staticFilesPolicy(req)).assetCors) {
+      response.headers.set("Access-Control-Allow-Origin", "*");
     }
     return response;
   }
@@ -319,7 +374,7 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
         });
       }
     } catch (err) {
-      return unhandledErrorResponse(err, pathname, app.onException);
+      return unhandledErrorResponse(err, pathname, app.onException, await app.servesApi(req));
     }
   }
 
@@ -362,8 +417,8 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
       // The app's global middleware goes in front of the static handler as well
       // as the router, so it can refuse `/assets/*` too.
       const res = await instrumentation(req, (req) =>
-        app.withGlobalMiddleware(req, requestHandler, (err) =>
-          unhandledErrorResponse(err, new URL(req.url).pathname, app.onException),
+        app.withGlobalMiddleware(req, requestHandler, async (err) =>
+          unhandledErrorResponse(err, new URL(req.url).pathname, app.onException, await app.servesApi(req)),
         ),
       );
       // Applied at the very edge, after instrumentation, so every HTML response

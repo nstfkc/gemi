@@ -2,16 +2,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RPC } from "../client/rpc";
 import { useParams } from "../client/useParams";
 import {
-  applyFrame,
+  applyRunFrame,
   initialChatState,
-  markAborted,
+  liveRunIds,
+  markAllAborted,
   openPending,
+  settledBy,
+  runCursor,
   type ChatState,
 } from "./client/reducer";
 import { decodeSSE } from "./client/sse";
+import { injectedMessageIds, splitTurns } from "./contextWindow";
 import type {
   AgentError,
   AgentMessage,
+  AgentStreamEvent,
   ClientToolResult,
   ClientTurn,
   PendingToolCall,
@@ -63,6 +68,63 @@ type BodyOf<P extends keyof AgentRoutes> = AgentRoutes[P] extends { body: infer 
  * the difference will either look hung or look finished.
  */
 export type ChatStatus = "idle" | "submitted" | "streaming" | "awaiting-input" | "error";
+
+/**
+ * One reply of the chat's (#1344): a run streaming into it, or a turn waiting
+ * on its questions. With runs side by side (`ifBusy: "parallel"`) there is one
+ * per running reply, so a UI can show each with its own status and questions.
+ *
+ * - `id`: a client-side id, the same for as long as the entry is listed: a
+ *   key for the UI. A turn waiting on its questions is keyed by its turn
+ *   (`turn:<turn>`), and the answer to that turn alone keeps the id while it
+ *   streams. An answer that covers several turns' questions gets a new id.
+ * - `runId`: the run, once its stream says (`run-start`, or the run an attach
+ *   asked for). None before that, and none for a turn waiting on its
+ *   questions: its run has ended.
+ * - `turn`: the turn the reply belongs to, `AgentMessage.turn` of its
+ *   messages, once known: the pending calls of `pending` with the same `turn`
+ *   are its questions. None until the run's first message starts, for a run
+ *   answering calls that carry none, or a server older than this field.
+ * - `status`: `"submitted"` before the stream says anything, `"streaming"`
+ *   once a frame of it has landed, `"awaiting-input"` for a turn whose run
+ *   ended asking.
+ */
+export type ChatRun = {
+  id: string;
+  runId?: string;
+  turn?: string;
+  status: "submitted" | "streaming" | "awaiting-input";
+};
+
+/**
+ * A pending call as `useChat` holds it: the server's `PendingToolCall`, plus
+ * whether this client is answering it right now (#1106).
+ *
+ * `answering` is `true` from the moment `approve`/`answer` is called until the
+ * server takes the turn. The call stays in `pending` meanwhile, so the card
+ * that asked is still on screen and can disable its buttons. If the request
+ * fails, the call goes back to plain pending (`answering` absent) next to the
+ * error, and the same card can answer again; once the server has the answer,
+ * the call leaves `pending` as before.
+ */
+export type ChatPendingToolCall<T extends ToolShapes = ToolShapes> = PendingToolCall<T> & {
+  answering?: boolean;
+};
+
+/** The calls named in `ids` marked as being answered (or, with `answering`
+ *  false, back to plain pending). Untouched calls keep their identity. */
+function withAnswering(
+  pending: ChatPendingToolCall[],
+  ids: ReadonlySet<string>,
+  answering: boolean,
+): ChatPendingToolCall[] {
+  return pending.map((call) => {
+    if (!ids.has(call.toolCallId) || Boolean(call.answering) === answering) return call;
+    if (answering) return { ...call, answering: true };
+    const { answering: _, ...rest } = call;
+    return rest as ChatPendingToolCall;
+  });
+}
 
 export interface UseChatParams<P extends keyof AgentRoutes> {
   /** Continues a server-side thread. Omitted, the hook keeps history itself and
@@ -128,6 +190,41 @@ export interface UseChatParams<P extends keyof AgentRoutes> {
    * from it. Defaults to false; needs a thread, like `attach`.
    */
   reattachOnFocus?: boolean;
+  /**
+   * Follow the thread (#1180): keep a small stream open to `/<path>/watch`,
+   * which announces every run that starts on the thread, whoever started it
+   * (another tab, or server code with `AgentController.startTurn`), and
+   * stream each one into this chat as `reattach()` would.
+   *
+   * A run announced while this chat is idle is attached at once; one
+   * announced while it is sending or streaming is attached when that ends.
+   * Runs this chat started itself are not attached twice. The stream
+   * reconnects on its own after a dropped connection, and gives up on a
+   * refusal (a 4xx). Needs a thread. Per server process, like `attach`: with
+   * more than one instance, route a thread's requests to one of them.
+   * Defaults to false.
+   */
+  watch?: boolean;
+  /**
+   * What a message sent while a reply is still coming does to it, asked of
+   * the server with each turn (`ifBusy`): `"supersede"` cuts the reply off
+   * and answers the new message, `"queue"` answers it once the reply is done,
+   * `"join"` hands it to the running reply, which reads it at its next step
+   * and goes on, and `"parallel"` starts a second reply beside the first.
+   * The controller's `busyPolicy` decides in the end, so an app can pick per
+   * message (join when it is about the same thing, parallel otherwise).
+   *
+   * Left out, the hook behaves as it always has: a send cuts off the reply
+   * this chat is streaming, here and on the server, before it posts, and
+   * sends no `ifBusy` (the server supersedes). Given, the hook leaves the
+   * running reply alone and follows whatever the server did: the reply it
+   * was showing goes on (and takes the new message, for a join), a parallel
+   * reply streams in beside it, each finishing on its own, and a superseded
+   * one ends `aborted` from the server's own frames. Threaded chats only:
+   * a stateless chat has no run to join and supersedes as before.
+   * `sendMessage`'s `ifBusy` overrides it per message.
+   */
+  ifBusy?: ChatBusyPolicy;
   /**
    * Merged into the request body, and read back on the server in
    * `instructions(req, { body })` and on every tool's `ctx.body`. `uploadFile`
@@ -197,7 +294,16 @@ export interface UseChatParams<P extends keyof AgentRoutes> {
    * arrives inside nested frames and belongs to the call that started them.
    */
   onToolProgress?: (progress: ToolProgress<ToolsOf<P>>) => void;
-  onError?: (error: AgentError) => void;
+  onError?: (error: ChatError) => void;
+  /**
+   * Fires when one of the agent's model calls failed and is being asked again
+   * (#1192): `attempt` failed, the next one starts after `delayMs`, and `code`
+   * says why. For showing "still working, retrying…" instead of an
+   * unexplained pause. The transcript is not changed. A sub-agent's retries
+   * arrive inside nested frames and do not fire it. A reattach that replays
+   * the run's frames fires it again for retries already reported.
+   */
+  onRetry?: (retry: ChatRetry) => void;
   onAwaitingInput?: (pending: PendingToolCall<ToolsOf<P>>[]) => void;
   /**
    * The mount probe found no run to attach to. So did a `reattachOnFocus`
@@ -245,8 +351,14 @@ export interface UseChatResult<P extends keyof AgentRoutes> {
    */
   messages: AgentMessage<ToolsOf<P>, OutputOf<P>>[];
   status: ChatStatus;
-  /** Cleared by the next successful send, so a retry does not have to clear it. */
-  error: AgentError | null;
+  /**
+   * Cleared by the next successful send, so a retry does not have to clear it.
+   *
+   * A request the server refused before its stream started (a 401 from the
+   * route's middleware, a 402 or 403 from `authorizeRequest`, a 429) also has
+   * the answer's `status`, its `error.code` as `serverCode` and its `body`.
+   */
+  error: ChatError | null;
   /** Set once the server has assigned one. */
   threadId?: string;
   /** The run being streamed or attached to, if any. */
@@ -314,9 +426,11 @@ export interface UseChatResult<P extends keyof AgentRoutes> {
    */
   reattach(): Promise<boolean>;
   /**
-   * Drops the last assistant turn and re-runs from the user turn before it.
-   * On a thread the server replaces its stored answer too (`regenerate: true`
-   * on the request), so the model sees the question once, not a repeat.
+   * Drops the last turn a person started, with its answer, and runs it
+   * again. A turn a server event started (`startTurn({ event })`) is stepped
+   * over, and other turns' messages stay (#1405). On a thread the server
+   * replaces its stored turn too (`regenerate: true` on the request), so the
+   * model sees the question once, not a repeat.
    */
   regenerate(): Promise<void>;
   /**
@@ -332,8 +446,20 @@ export interface UseChatResult<P extends keyof AgentRoutes> {
    * tool calls it is nested under. Nothing else about it is different, and that
    * is the point: it is answered by `approve`/`answer` like any other, and
    * `path` is there only so a UI can say which agent is asking.
+   *
+   * A call being answered stays here, with `answering: true`, until the server
+   * takes the answer; if the request fails it is plain pending again (#1106).
    */
-  pending: PendingToolCall<ToolsOf<P>>[];
+  pending: ChatPendingToolCall<ToolsOf<P>>[];
+  /**
+   * The replies in progress (#1344): the requests in flight (a send, an
+   * answer, an attach that found a run), in the order they started, then the
+   * turns waiting on their questions. Empty when the chat is idle: an attach
+   * or a probe that has not found a run yet is not listed. One entry for a
+   * chat that never runs side by side; several with `ifBusy: "parallel"`.
+   * See `ChatRun`.
+   */
+  runs: ChatRun[];
   /**
    * The deferred tools the model has pulled in during the run in flight.
    *
@@ -355,10 +481,18 @@ export interface UseChatResult<P extends keyof AgentRoutes> {
    * untouched, so an app answers with a boolean and never sees the mechanism
    * that makes answering trustworthy. Answering a nested question is the same
    * call as answering a top-level one.
+   *
+   * The call is marked `answering` while the request is in flight and leaves
+   * `pending` once the server takes it. If the request fails (network error,
+   * non-2xx), the call is pending again and the failure is in `error` and
+   * `onError`, so calling this again retries. A second call for the same
+   * `toolCallId` while the first is in flight sends nothing and resolves with
+   * the first (#1106).
    */
   approve(toolCallId: string, approve: boolean, reason?: string): Promise<void>;
   /** The same, for a `question` or `client` tool: the value is checked against
-   *  the tool's output schema server-side before the model sees it. */
+   *  the tool's output schema server-side before the model sees it. Kept,
+   *  marked and retried exactly like `approve`. */
   answer(toolCallId: string, output: unknown): Promise<void>;
 
   /**
@@ -441,6 +575,8 @@ export type SendMessageOptions<P extends keyof AgentRoutes> = {
    * answers) has nowhere to keep it.
    */
   metadata?: Record<string, unknown>;
+  /** This message's `ifBusy`, over the hook's. See `UseChatParams.ifBusy`. */
+  ifBusy?: ChatBusyPolicy;
 };
 
 /** The second argument to `attach()`. */
@@ -452,6 +588,30 @@ export type AttachOptions = {
    *  sends the upload with `XMLHttpRequest`, which can report it. */
   onProgress?: (progress: { loaded: number; total: number }) => void;
 };
+
+/**
+ * `useChat`'s `error` and what `onError` gets: an `AgentError`, plus, for a
+ * request the server refused before its stream started, the HTTP answer
+ * (#1151). An app tells a 401, a 402 or a 403 apart by `status` instead of by
+ * `message`.
+ *
+ * All three are absent for an error that came on the stream (the run's own
+ * `error` event, after a 2xx) and for a request that got no answer at all.
+ */
+export type ChatError = AgentError & {
+  /** The response's HTTP status. */
+  status?: number;
+  /** The `error.code` of the server's JSON answer, as it was sent, when it had
+   *  one. `code` names only the codes the client acts on (`rate_limited`,
+   *  `thread_not_found`); this keeps the rest, such as an app's own codes. */
+  serverCode?: string;
+  /** The response body, parsed as JSON, or its text when it was not JSON.
+   *  Absent when the body was empty. */
+  body?: unknown;
+};
+
+/** What `onRetry` is called with: the `retry` frame without its `type`. */
+export type ChatRetry = Omit<Extract<AgentStreamEvent, { type: "retry" }>, "type">;
 
 /**
  * Why `attach()` rejected, for that file alone.
@@ -506,7 +666,16 @@ export type AgentRequestBody = {
    * store and runs that turn again (#451). Sent by `regenerate()`.
    */
   regenerate?: boolean;
+  /** What to do if the thread has a run going. See `UseChatParams.ifBusy`. */
+  ifBusy?: ChatBusyPolicy;
 } & Record<string, unknown>;
+
+/**
+ * What a turn asks the server to do when its thread already has a run going:
+ * the server's `AgentTurnBusyPolicy` a client may ask for. See
+ * `UseChatParams.ifBusy`.
+ */
+export type ChatBusyPolicy = "supersede" | "queue" | "join" | "parallel";
 
 /**
  * What `POST /api<path>/attach` receives: which thread, and how far this client
@@ -515,8 +684,17 @@ export type AgentRequestBody = {
  * `runId` says which run the cursor counts within. Absent, or naming a run that
  * is not the live one, the cursor cannot be honoured and the run has to be
  * replayed from the start.
+ *
+ * `emptyMiss` asks for "no run in progress" as a `204 No Content` rather than
+ * a 404 `no_live_run` (#1211), which a browser logs as an error. `useChat`
+ * always sends it; a client that leaves it out keeps getting the 404.
  */
-export type AgentAttachBody = { threadId: string; cursor: number; runId?: string };
+export type AgentAttachBody = {
+  threadId: string;
+  cursor: number;
+  runId?: string;
+  emptyMiss?: boolean;
+};
 
 /**
  * What `POST /api<path>/stop` receives.
@@ -590,33 +768,53 @@ function isAbort(error: unknown) {
   );
 }
 
-async function httpError(response: Response): Promise<AgentError> {
+async function httpError(response: Response): Promise<ChatError> {
   // Anything that fails before the headers flush is an ordinary HTTP error —
   // auth, validation, an unknown agent — and never reaches the stream's own
   // error event, so it has to be translated into the same shape here.
   let message = response.statusText || `Request failed with status ${response.status}`;
   let code: AgentError["code"] = response.status === 429 ? "rate_limited" : "unknown";
+  // The status, the server's own code and the body are kept beside `code`
+  // (#1151): an app has its own states for a 401, a 402 or a 403 (a sign-in
+  // prompt, a paywall) and should not have to match on the message for them.
+  let serverCode: string | undefined;
+  let body: unknown;
   try {
-    const data = (await response.json()) as {
-      error?: { code?: string; message?: string };
-      message?: string;
-    };
-    message = data?.error?.message ?? data?.message ?? message;
+    const text = await response.text();
+    if (text) {
+      try {
+        body = JSON.parse(text);
+      } catch {
+        // Not JSON: a proxy's error page, say. Kept as text; the status line
+        // is the message.
+        body = text;
+      }
+    }
+  } catch {
+    // The body could not be read at all. The status line is all there is.
+  }
+  if (body && typeof body === "object") {
+    const data = body as { error?: { code?: unknown; message?: unknown }; message?: unknown };
+    const errorMessage = typeof data.error?.message === "string" ? data.error.message : undefined;
+    const topMessage = typeof data.message === "string" ? data.message : undefined;
+    message = errorMessage ?? topMessage ?? message;
+    if (typeof data.error?.code === "string") serverCode = data.error.code;
     // The one server code an app has something to do about: the thread it
     // holds is gone, and the fix is a new one or a stateless send, neither of
     // which "unknown" would suggest. Other codes stay folded into the status,
     // because the union names what the client can act on, not what the server
-    // can say.
-    if (data?.error?.code === "thread_not_found") {
+    // can say; they are still on `serverCode`.
+    if (serverCode === "thread_not_found") {
       code = "thread_not_found";
     }
-  } catch {
-    // Not JSON. The status line is all there is.
   }
   return {
     code,
     message,
     retryable: response.status === 429 || response.status >= 500,
+    status: response.status,
+    ...(serverCode !== undefined ? { serverCode } : {}),
+    ...(body !== undefined ? { body } : {}),
   };
 }
 
@@ -766,6 +964,73 @@ function turnFrom(message: AgentMessage): ClientTurn {
  * dropped, while `progress` is not. The client's own copy is untouched: this
  * shapes the request body only, so a UI still renders every yield it received.
  */
+/** Answers going out as one turn, and the turns of the calls they answer (`undefined` when one names none). */
+type AnswerBatch = {
+  results: ClientToolResult[];
+  flushed: Promise<void>;
+  turns?: ReadonlySet<string>;
+};
+
+/** The turns of the held calls `results` answer, or `undefined` when one can't be told. */
+function turnsOf(pending: readonly PendingToolCall[], results: readonly ClientToolResult[]) {
+  const turns = new Set<string>();
+  for (const result of results) {
+    const turn = pending.find((call) => call.toolCallId === result.toolCallId)?.turn;
+    if (!turn) return undefined;
+    turns.add(turn);
+  }
+  return turns;
+}
+
+/** Whether two answers are to different turns' questions, both known. */
+function besideEachOther(a: ReadonlySet<string> | undefined, b: ReadonlySet<string> | undefined) {
+  return a !== undefined && b !== undefined && ![...a].some((turn) => b.has(turn));
+}
+
+/**
+ * `next` with the `answering` mark kept on the calls `previous` had marked
+ * (#1380). An `awaiting-input` frame restates every open question of its
+ * turn, a card whose answer is waiting to go out among them, and the reducer
+ * takes the frame's copies. Untouched when nothing was marked.
+ */
+function keepAnswering<S extends { pending: PendingToolCall[] }>(previous: S, next: S): S {
+  if (next === previous || next.pending === previous.pending) return next;
+  const marked = new Set(
+    (previous.pending as ChatPendingToolCall[])
+      .filter((call) => call.answering)
+      .map((call) => `${(call.path ?? []).join("/")}#${call.toolCallId}`),
+  );
+  if (marked.size === 0) return next;
+  let changed = false;
+  const pending = (next.pending as ChatPendingToolCall[]).map((call) => {
+    if (call.answering || !marked.has(`${(call.path ?? []).join("/")}#${call.toolCallId}`))
+      return call;
+    changed = true;
+    return { ...call, answering: true as const };
+  });
+  return changed ? { ...next, pending } : next;
+}
+
+/**
+ * `history` with each held call in the `pending` of the message that made it
+ * (the top-level call, for a sub-agent's question), as a stored thread keeps
+ * them (#1052). Messages that hold none are left as they are.
+ */
+function withHeld(messages: AgentMessage[], held: readonly PendingToolCall[]): AgentMessage[] {
+  if (held.length === 0) return messages;
+  return messages.map((message) => {
+    const calls = new Set(
+      message.content.flatMap((part) => (part.type === "tool-call" ? [part.toolCallId] : [])),
+    );
+    const asked = held.filter((call) => calls.has(call.path?.[0] ?? call.toolCallId));
+    if (asked.length === 0) return message;
+    return {
+      ...message,
+      pending: asked.map(({ answering: _answering, ...call }: ChatPendingToolCall) => call),
+    };
+  });
+}
+
 function forWire(messages: AgentMessage[]): AgentMessage[] {
   return messages.map((full) => {
     // The client's own key and the app's notes on a message it sent (#818):
@@ -821,6 +1086,81 @@ function findToolCall(messages: AgentMessage[], toolCallId: string): ToolCallPar
 }
 
 /**
+ * One request of the hook's in flight: a send, or an attach. `runId` is the
+ * run its stream carries, once known (its `run-start`, or the run an attach
+ * asked for), which is what a later `stop()` or supersede names it by.
+ */
+type Flight = {
+  controller: AbortController;
+  clientRunId?: string;
+  runId?: string;
+  /**
+   * The run an attach asked for, which its frames are applied as until a
+   * `run-start` names one. Not a handle to stop by: the server may have
+   * answered with another run's tail.
+   */
+  asked?: string;
+  /**
+   * The turns this send carries on (#1355): the turns of the calls an
+   * answer answers, or `"new"` for a new message, which is a turn of its
+   * own. Unknown for an attach, or an answer to calls without a `turn`.
+   */
+  turns?: ReadonlySet<string> | "new";
+  /** The turn its stream's messages belong to, from their messages (#1344). */
+  turn?: string;
+  /** `ChatRun.id` of this request. */
+  id: string;
+  /** A frame of its stream has been applied: it is streaming. */
+  seen?: boolean;
+};
+
+/** `ChatRun` of a request in flight. */
+function flightRun(flight: Flight): ChatRun {
+  const answered = flight.turns instanceof Set && flight.turns.size === 1 ? [...flight.turns][0] : undefined;
+  const turn = flight.turn ?? answered;
+  const runId = flight.runId ?? flight.asked;
+  return {
+    id: flight.id,
+    ...(runId ? { runId } : {}),
+    ...(turn ? { turn } : {}),
+    status: flight.seen ? "streaming" : "submitted",
+  };
+}
+
+/**
+ * Whether `flight` is a reply in progress. An attach (a mount, focus or
+ * `watch` probe, `reattach`) is one only once a frame of a run has landed:
+ * until then it may find nothing, and showing it would show a reply that
+ * isn't there.
+ */
+const listed = (flight: Flight) => flight.clientRunId !== undefined || flight.seen === true;
+
+const sameRuns = (a: ChatRun[], b: ChatRun[]) =>
+  a.length === b.length &&
+  a.every(
+    (run, i) =>
+      run.id === b[i]!.id && run.runId === b[i]!.runId && run.turn === b[i]!.turn && run.status === b[i]!.status,
+  );
+
+/** How often a run announced mid-stream checks whether the chat is free to attach it. */
+const WATCH_RECHECK_MS = 100;
+/**
+ * How long the requests in flight outlive the hook's effects (#1391).
+ *
+ * React runs effect cleanups without unmounting: an `<Activity>` that hides
+ * the chat, and in development a `<StrictMode>` that reconnects effects when a
+ * re-suspended `<Suspense>` boundary shows its content again. The state
+ * survives and the effects run again on show, so a reply that is streaming
+ * must survive too. A cleanup only starts this timer; the effect running again
+ * cancels it. A chat still gone when it fires is taken as unmounted, and its
+ * requests are closed.
+ */
+const DISCONNECT_GRACE_MS = 30_000;
+/** The first wait before `watch` follows the thread again after a dropped stream. */
+const WATCH_RETRY_MS = 1_000;
+const WATCH_RETRY_MAX_MS = 30_000;
+
+/**
  * The path is the agent's route, exactly as mounted:
  *
  *   const { messages, sendMessage } = useChat("/chat")
@@ -841,6 +1181,8 @@ export function useChat<P extends keyof AgentRoutes>(
     cursor: initialCursor,
     attach: attachOnMount = true,
     reattachOnFocus = false,
+    watch = false,
+    ifBusy: hookIfBusy,
     body: extraBody,
     headers,
     onFinish,
@@ -849,6 +1191,7 @@ export function useChat<P extends keyof AgentRoutes>(
     onError,
     onAwaitingInput,
     onAttachMiss,
+    onRetry,
   } = params;
 
   const routeParams = useParams();
@@ -872,11 +1215,18 @@ export function useChat<P extends keyof AgentRoutes>(
    */
   const stateRef = useRef<ChatState<any, any> | null>(null);
   if (stateRef.current === null) {
+    const restored = (initialPending ?? (initialMessages && openPending(initialMessages))) as
+      | ChatPendingToolCall<any>[]
+      | undefined;
     stateRef.current = initialChatState<any, any>({
       messages: initialMessages,
-      pending: (initialPending ?? (initialMessages && openPending(initialMessages))) as
-        | PendingToolCall<any>[]
-        | undefined,
+      // A persisted `pending` can carry the `answering` mark of a request that
+      // never finished; nothing is in flight on a fresh mount (#1106).
+      pending: restored?.map((call) => {
+        if (!call.answering) return call;
+        const { answering: _, ...rest } = call;
+        return rest;
+      }) as PendingToolCall<any>[] | undefined,
       threadId: initialThreadId,
       seq: initialCursor?.seq,
       cursorRunId: initialCursor?.runId,
@@ -886,10 +1236,23 @@ export function useChat<P extends keyof AgentRoutes>(
   const [phase, setPhase] = useState<"idle" | "submitted" | "streaming">("idle");
 
   const mountedRef = useRef(true);
-  // The request in flight, carrying the id `stop()` names it by. The two travel
-  // together because a controller with no handle can only close the connection,
-  // and closing the connection is exactly what no longer stops a run.
-  const abortRef = useRef<{ controller: AbortController; clientRunId?: string } | null>(null);
+  // The requests in flight, each carrying the ids `stop()` names it by. The
+  // two travel together because a controller with no handle can only close
+  // the connection, and closing the connection is exactly what no longer
+  // stops a run. More than one when replies stream at once: a parallel turn,
+  // or a send while a reply streams that did not cut it off (`ifBusy`).
+  const flightsRef = useRef(new Set<Flight>());
+  // `runs` of the requests in flight, set whenever `flightsRef` or a
+  // flight's run or turn changes (`syncRuns`). A ref alone would not render.
+  const [flightRuns, setFlightRuns] = useState<ChatRun[]>([]);
+  const syncRuns = useCallback(() => {
+    if (!mountedRef.current) return;
+    const next = [...flightsRef.current].filter(listed).map(flightRun);
+    setFlightRuns((current) => (sameRuns(current, next) ? current : next));
+  }, []);
+  // The phase as last set, for a send that must not turn a streaming chat
+  // back to `submitted`.
+  const phaseRef = useRef<"idle" | "submitted" | "streaming">("idle");
   // The latest callbacks, so a stream started three renders ago still calls the
   // ones the component has now instead of a stale closure.
   const handlers = useRef({
@@ -899,6 +1262,7 @@ export function useChat<P extends keyof AgentRoutes>(
     onError,
     onAwaitingInput,
     onAttachMiss,
+    onRetry,
   });
   handlers.current = {
     onFinish,
@@ -907,18 +1271,58 @@ export function useChat<P extends keyof AgentRoutes>(
     onError,
     onAwaitingInput,
     onAttachMiss,
+    onRetry,
   };
-  const requestRef = useRef({ base, headers, extraBody });
-  requestRef.current = { base, headers, extraBody };
+  const requestRef = useRef({ base, headers, extraBody, ifBusy: hookIfBusy });
+  requestRef.current = { base, headers, extraBody, ifBusy: hookIfBusy };
 
+  // `mountedRef` is false once the chat is taken as gone: its effects cleaned
+  // up and not run again within `DISCONNECT_GRACE_MS` (#1391). Hidden, it
+  // keeps streaming and committing; React keeps a hidden component's updates.
+  const disconnectRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    mountedRef.current = true;
+    if (disconnectRef.current !== null) {
+      clearTimeout(disconnectRef.current);
+      disconnectRef.current = null;
+    }
+    if (!mountedRef.current) {
+      // Shown again after the grace ran out: what the refs moved on to while
+      // nothing was committed.
+      mountedRef.current = true;
+      setState(stateRef.current!);
+      setPhase(phaseRef.current);
+      syncRuns();
+    }
     return () => {
-      mountedRef.current = false;
-      abortRef.current?.controller.abort();
-      abortRef.current = null;
+      disconnectRef.current = setTimeout(() => {
+        disconnectRef.current = null;
+        mountedRef.current = false;
+        if (flightsRef.current.size === 0) return;
+        for (const flight of flightsRef.current) flight.controller.abort();
+        flightsRef.current.clear();
+        phaseRef.current = "idle";
+        // Not a stop: the server's run carries on. A chat shown again says
+        // its reply was cut rather than streaming forever; `reattach()`
+        // picks the run up again on a thread.
+        const cut = markAllAborted(stateRef.current!);
+        stateRef.current = {
+          ...cut,
+          // As `stop()` does: an answer cut before the server took it is
+          // answerable again (#1106).
+          pending: withAnswering(
+            cut.pending,
+            new Set(cut.pending.map((call: PendingToolCall) => call.toolCallId)),
+            false,
+          ),
+          error: {
+            code: "aborted",
+            message: "The chat was hidden while a reply streamed, and the request was closed.",
+            retryable: true,
+          },
+        };
+      }, DISCONNECT_GRACE_MS);
     };
-  }, []);
+  }, [syncRuns]);
 
   const commit = useCallback((next: ChatState<any, any>) => {
     stateRef.current = next;
@@ -928,8 +1332,19 @@ export function useChat<P extends keyof AgentRoutes>(
   }, []);
 
   const setPhaseSafe = useCallback((next: "idle" | "submitted" | "streaming") => {
+    phaseRef.current = next;
     if (mountedRef.current) setPhase(next);
   }, []);
+
+  /** Ends a request: idle once none is left. */
+  const land = useCallback(
+    (flight: Flight) => {
+      if (!flightsRef.current.delete(flight)) return;
+      syncRuns();
+      if (flightsRef.current.size === 0) setPhaseSafe("idle");
+    },
+    [setPhaseSafe, syncRuns],
+  );
 
   /**
    * Report a failure without touching the conversation.
@@ -947,7 +1362,7 @@ export function useChat<P extends keyof AgentRoutes>(
    * clears it in the reducer.
    */
   const fail = useCallback(
-    (error: AgentError) => {
+    (error: ChatError) => {
       commit({ ...stateRef.current!, error });
       handlers.current.onError?.(error);
     },
@@ -972,7 +1387,7 @@ export function useChat<P extends keyof AgentRoutes>(
    * is depends on who asked.
    */
   const postStop = useCallback(
-    async (body: AgentStopBody, report: (error: AgentError) => void) => {
+    async (body: AgentStopBody, report: (error: ChatError) => void) => {
       const { base: url } = requestRef.current;
       try {
         const response = await post(`${url}/stop`, body);
@@ -990,16 +1405,35 @@ export function useChat<P extends keyof AgentRoutes>(
   );
 
   const consume = useCallback(
-    async (response: Response, signal: AbortSignal) => {
+    async (response: Response, flight: Flight) => {
+      const signal = flight.controller.signal;
       for await (const frame of decodeSSE(response.body)) {
         // The signal is checked here as well as by `fetch`, because `stop()`
         // has to stop the *UI* whether or not the transport under it honours an
         // abort promptly. A token that lands after the user cancelled is worse
         // than one that never arrives.
         if (!mountedRef.current || signal.aborted) return;
+        // Which run the stream carries, so each run is applied against its own
+        // cursor when several stream at once (`applyRunFrame`). A stream can
+        // carry a second run after the first: a joined message the run did
+        // not take starts a turn of its own on the same stream.
+        if (frame.event.type === "run-start") flight.runId = frame.event.runId;
         setPhaseSafe("streaming");
         const previous = stateRef.current!;
-        const next = applyFrame(previous, frame);
+        const next = keepAnswering(
+          previous,
+          applyRunFrame(previous, flight.runId ?? flight.asked, frame),
+        );
+        // `runs` (#1344): streaming from its first frame, and its turn from
+        // the message a frame names: a `message-start`, or for an attach
+        // whose tail began after it, the message already in the transcript.
+        const named = "messageId" in frame.event ? frame.event.messageId : undefined;
+        const turn = named ? next.messages.find((m: AgentMessage) => m.id === named)?.turn : undefined;
+        if (!flight.seen || frame.event.type === "run-start" || (turn && flight.turn !== turn)) {
+          flight.seen = true;
+          if (turn) flight.turn = turn;
+          syncRuns();
+        }
         // A frame at or below the cursor. Reattachment and retrying proxies both
         // produce these; applying the deltas again would double the text, and
         // firing `onFinish` again would double whatever the app does with it.
@@ -1066,10 +1500,13 @@ export function useChat<P extends keyof AgentRoutes>(
           handlers.current.onAwaitingInput?.(event.pending as PendingToolCall<ToolsOf<P>>[]);
         } else if (event.type === "error") {
           handlers.current.onError?.(event.error);
+        } else if (event.type === "retry") {
+          const { type: _type, ...retry } = event;
+          handlers.current.onRetry?.(retry);
         }
       }
     },
-    [commit, setPhaseSafe],
+    [commit, setPhaseSafe, syncRuns],
   );
 
   const send = useCallback(
@@ -1079,9 +1516,47 @@ export function useChat<P extends keyof AgentRoutes>(
         regenerate?: boolean;
         body?: Record<string, unknown>;
         metadata?: Record<string, unknown>;
+        ifBusy?: ChatBusyPolicy;
       } = {},
     ) => {
-      const { base: url, extraBody } = requestRef.current;
+      const { base: url, extraBody, ifBusy: defaultIfBusy } = requestRef.current;
+      // Only on a thread: a stateless chat has no run on the server to join or
+      // run beside, so it supersedes as it always has.
+      const asked = stateRef.current!.threadId ? (options.ifBusy ?? defaultIfBusy) : undefined;
+      // The turns an answer carries on, when every answered call names one.
+      const held = stateRef.current!.pending as ChatPendingToolCall[];
+      const answerTurns = (() => {
+        if (!turn.toolResults?.length || turn.text || turn.files?.length) return undefined;
+        const turns = new Set<string>();
+        for (const result of turn.toolResults) {
+          const call = held.find((candidate) => candidate.toolCallId === result.toolCallId);
+          if (!call?.turn) return undefined;
+          turns.add(call.turn);
+        }
+        return turns;
+      })();
+      // An answer to another turn's question than the ones this chat is
+      // streaming (#1355) is that turn's to carry on: it runs beside them
+      // (`parallel`), and cuts nothing. Without this, answering A while B's
+      // answer streams stopped B.
+      const beside =
+        stateRef.current!.threadId !== undefined &&
+        answerTurns !== undefined &&
+        flightsRef.current.size > 0 &&
+        // A flight whose turns are unknown (an attach, `reattach`, a run
+        // `watch` announced) counts as beside it too: the answer's own turns
+        // are known, so it is not the stream's to cut, and the server still
+        // decides through `busyPolicy`.
+        [...flightsRef.current].every(
+          (flight) =>
+            flight.turns === undefined ||
+            flight.turns === "new" ||
+            ![...flight.turns].some((id) => answerTurns.has(id)),
+        );
+      const ifBusy = beside ? "parallel" : asked;
+      // Whether this send cuts off what this chat is streaming itself. Asked
+      // for anything else, the server decides, and the streams show it.
+      const cuts = ifBusy === undefined || ifBusy === "supersede";
       // This send's own fields over the hook's (#818), read now rather than
       // through a render, so a send never goes out with another's.
       const body = options.body
@@ -1090,9 +1565,10 @@ export function useChat<P extends keyof AgentRoutes>(
             ...options.body,
           }
         : extraBody;
-      // One run at a time per hook. A second send while the first is streaming
-      // is a user who changed their mind, not a request to interleave two
-      // assistants into one transcript.
+      // One run at a time per hook, unless the app asked otherwise (`ifBusy`).
+      // A second send while the first is streaming is then a user who changed
+      // their mind, not a request to interleave two assistants into one
+      // transcript. With `ifBusy` the server decides, and nothing is cut here.
       //
       // The superseded turn is marked aborted as it is cut, not left to whatever
       // stamps it later: a message with no finish reason is indistinguishable
@@ -1100,13 +1576,28 @@ export function useChat<P extends keyof AgentRoutes>(
       // find it and label an answer that stopped mid-sentence "stop". In
       // stateless mode that reason is posted back to the server on every later
       // turn, so the model would be told the interruption never happened.
-      const superseded = abortRef.current;
-      superseded?.controller.abort();
+      const superseded = cuts ? [...flightsRef.current] : [];
+      for (const flight of superseded) {
+        flight.controller.abort();
+        flightsRef.current.delete(flight);
+      }
       const clientRunId = localId();
       const controller = new AbortController();
-      abortRef.current = { controller, clientRunId };
+      // An answer to one turn's questions keeps that turn's entry id, so a row
+      // keyed by `run.id` stays mounted from waiting to streaming. Unless a
+      // request in flight already carries it (a second answer to that turn).
+      const single = answerTurns?.size === 1 ? `turn:${[...answerTurns][0]}` : undefined;
+      const flight: Flight = {
+        controller,
+        clientRunId,
+        id: single && ![...flightsRef.current].some((other) => other.id === single) ? single : clientRunId,
+        ...(answerTurns ? { turns: answerTurns } : turn.text || turn.files?.length ? { turns: "new" as const } : {}),
+      };
+      const wasBusy = flightsRef.current.size > 0;
+      flightsRef.current.add(flight);
+      syncRuns();
 
-      if (superseded) {
+      for (const cut of superseded) {
         // Aborting the fetch only closes the connection, and a closed connection
         // no longer stops a run: the superseded one would keep going server
         // side, blind to this turn and still billing. So it is stopped the way
@@ -1117,10 +1608,14 @@ export function useChat<P extends keyof AgentRoutes>(
         // anyway when the new turn reaches the thread. Not awaited: the server
         // orders the two, and a round trip before every "changed my mind" would
         // be paid for nothing.
-        const { runId, threadId } = stateRef.current!;
+        const { threadId } = stateRef.current!;
+        // The run its stream named; a lone one that named none is the run the
+        // state is showing, as before.
+        const runId =
+          cut.runId ?? (superseded.length === 1 ? stateRef.current!.runId : undefined);
         const body: AgentStopBody = {
           ...(runId ? { runId } : {}),
-          ...(superseded.clientRunId ? { clientRunId: superseded.clientRunId } : {}),
+          ...(cut.clientRunId ? { clientRunId: cut.clientRunId } : {}),
         };
         if (Object.keys(body).length > 0) {
           // A failure here does not go through `fail`. The post is not awaited,
@@ -1135,7 +1630,8 @@ export function useChat<P extends keyof AgentRoutes>(
         }
       }
 
-      const previous = superseded ? markAborted(stateRef.current!) : stateRef.current!;
+      const previous =
+        superseded.length > 0 ? markAllAborted(stateRef.current!) : stateRef.current!;
       const history = previous.messages;
       // The id this turn's message shows under until the server's `message-id`
       // renames it (#466). The app's own when it passed one.
@@ -1159,21 +1655,74 @@ export function useChat<P extends keyof AgentRoutes>(
             ]
           : [];
 
+      // The calls this turn answers (#1106). Until the server takes the turn,
+      // they are still pending on its side, so they stay here, marked, and go
+      // back to plain pending if the request fails: dropping them on the way
+      // out left a failed approval with no card to answer again.
+      //
+      // Only the answered calls are marked (and the other questions of a
+      // sub-agent run one of them came from, which its answer re-enters
+      // once). The reply's other questions (#1380) and other turns' (#1355)
+      // stay open on the server, and here.
+      // A plain new message's held calls that name their turn: put back
+      // once the run ends if the server refused none of them (no result in
+      // the transcript), which is what a `busyPolicy` answering "parallel"
+      // does (#1355). A single-turn chat sees the refusals, and nothing
+      // comes back.
+      const setAside =
+        authored.length > 0 && !turn.toolResults?.length && ifBusy !== "parallel" && previous.threadId
+          ? // Not a card being answered: its answer settles it, whatever the
+            // message's run does.
+            (previous.pending as ChatPendingToolCall[]).filter((call) => call.turn !== undefined && !call.answering)
+          : [];
+      const answered = turn.toolResults?.length
+        ? settledBy(
+            previous.pending,
+            new Set(turn.toolResults.map((result) => result.toolCallId)),
+          )
+        : null;
+      // Run once the server has said whether it took the turn, and only while
+      // this send is still the hook's request: a send that superseded it has
+      // already settled `pending` for its own turn.
+      let settled = false;
+      const settle = (taken: boolean) => {
+        if (!answered || settled || !flightsRef.current.has(flight)) return;
+        settled = true;
+        const current = stateRef.current!;
+        commit({
+          ...current,
+          pending: taken
+            ? current.pending.filter((call: PendingToolCall) => !answered.has(call.toolCallId))
+            : withAnswering(current.pending, answered, false),
+        });
+      };
+
       commit({
         ...previous,
         messages: [...history, ...authored],
         // The error belonged to the attempt being retried. Leaving it up while
         // the retry streams is a UI that reports a failure and a success at once.
         error: null,
-        // Answered or not, this turn resolves every pending call — the server
-        // denies whatever the turn left out — so holding them would leave the UI
+        // A new message resolves every pending call — the server denies
+        // whatever the turn left out — so holding them would leave the UI
         // asking a question that is already settled. No local tool-result parts
         // are fabricated here: the server emits one per call, denials included,
         // and guessing at the output of a call it has not run yet would be a lie
-        // the stream then contradicts.
-        pending: [],
+        // the stream then contradicts. A turn that answers keeps them until the
+        // server takes it (`settle`), so a failed answer can be sent again.
+        // A new message beside other turns (`ifBusy: "parallel"`) leaves
+        // their questions open on the server (#1355), so they stay here too.
+        // Asked otherwise they go now, as before; the ones the server left
+        // open (the app's `busyPolicy` ran the message beside them) come
+        // back when the run ends (`setAside`).
+        pending: answered
+          ? withAnswering(previous.pending, answered, true)
+          : ifBusy === "parallel" && authored.length > 0
+            ? previous.pending
+            : [],
       });
-      setPhaseSafe("submitted");
+      // A reply still streaming beside this send keeps the chat `streaming`.
+      if (!wasBusy || phaseRef.current !== "streaming") setPhaseSafe("submitted");
 
       try {
         const payload: AgentRequestBody = {
@@ -1206,22 +1755,50 @@ export function useChat<P extends keyof AgentRoutes>(
           threadId: stateRef.current!.threadId,
           // Stripped of the progress logs, which no part of the server reads and
           // which every later turn would otherwise re-upload.
-          messages: stateRef.current!.threadId ? undefined : forWire(history),
+          // A stateless history carries the questions still held (#1380), on
+          // the messages that asked them, as a stored thread does: the server
+          // keeps a reply's other questions open only when it can see them.
+          messages: stateRef.current!.threadId
+            ? undefined
+            : forWire(withHeld(history, previous.pending as PendingToolCall[])),
           // On a thread the server holds the history, so trimming the local
           // copy alone changes nothing: this asks it to drop its last answer
           // and run the turn before it again (#451). Stateless needs no flag.
           ...(options.regenerate && stateRef.current!.threadId ? { regenerate: true } : {}),
+          // Asked only when the app chose one, so a chat that did not sends
+          // what it always sent.
+          ...(ifBusy !== undefined ? { ifBusy } : {}),
         };
         const response = await post(url, payload, controller.signal);
         if (!response.ok) {
-          fail(await httpError(response));
+          const error = await httpError(response);
+          settle(false);
+          fail(error);
           return;
         }
-        await consume(response, controller.signal);
+        // A 2xx is the server taking the turn: the answered calls are its now,
+        // and the stream reports what became of them.
+        settle(true);
+        await consume(response, flight);
+        if (setAside.length > 0) {
+          const current = stateRef.current!;
+          const resolved = new Set(
+            current.messages.flatMap((message: AgentMessage) =>
+              message.content.flatMap((part) => (part.type === "tool-result" ? [part.toolCallId] : [])),
+            ),
+          );
+          const held = new Set(current.pending.map((call: PendingToolCall) => call.toolCallId));
+          const open = setAside.filter(
+            (call) => !resolved.has(call.path?.[0] ?? call.toolCallId) && !held.has(call.toolCallId),
+          );
+          // Ahead of what the message's own run asked: they were asked first.
+          if (open.length > 0) commit({ ...current, pending: [...open, ...current.pending] });
+        }
       } catch (error) {
         // An abort is `stop()` or unmount; both already put the UI where it
         // belongs, and reporting it as a failure would be wrong twice.
         if (!isAbort(error)) {
+          settle(false);
           fail({
             code: "unknown",
             message: error instanceof Error ? error.message : String(error),
@@ -1229,13 +1806,10 @@ export function useChat<P extends keyof AgentRoutes>(
           });
         }
       } finally {
-        if (abortRef.current?.controller === controller) {
-          abortRef.current = null;
-          setPhaseSafe("idle");
-        }
+        land(flight);
       }
     },
-    [commit, consume, fail, post, postStop, setPhaseSafe],
+    [commit, consume, fail, land, post, postStop, setPhaseSafe, syncRuns],
   );
 
   const sendMessage = useCallback(
@@ -1243,6 +1817,7 @@ export function useChat<P extends keyof AgentRoutes>(
       send(typeof turn === "string" ? { text: turn } : turn, {
         ...(options.body ? { body: options.body as Record<string, unknown> } : {}),
         ...(options.metadata ? { metadata: options.metadata } : {}),
+        ...(options.ifBusy ? { ifBusy: options.ifBusy } : {}),
       }),
     [send],
   );
@@ -1250,30 +1825,96 @@ export function useChat<P extends keyof AgentRoutes>(
   /**
    * Answers queued within one tick become one turn.
    *
-   * This is not an optimisation. A turn that leaves a pending call unanswered
-   * denies it, so sending three approvals as three turns would have the first
+   * Since #1380 a turn of answers leaves the questions it does not answer
+   * open, so three turns would each carry the reply on; one turn carries it on
+   * once. Before that, a turn that left a pending call unanswered denied
+   * it, so sending three approvals as three turns would have the first
    * one refuse the other two — and the natural UI code, a loop over `pending`
    * calling `approve` for each, is exactly that shape. Coalescing on the
    * microtask is what makes the declared per-call signature safe to use the way
    * it reads.
    */
-  const queued = useRef<{ results: ClientToolResult[]; flushed: Promise<void> } | null>(null);
+  const queued = useRef<AnswerBatch | null>(null);
+  // The answer turn that has gone out and not settled yet, so an answer given
+  // while it flies (a double click) resolves with it instead of sending a
+  // second turn that would supersede it (#1106).
+  // One per turn being answered: answers for two turns' questions fly side
+  // by side (#1355).
+  const answering = useRef<AnswerBatch[]>([]);
+  /** Bumped by `stop()`, so an answer held behind another (#1380) is not sent after it. */
+  const stops = useRef(0);
 
   const queueResult = useCallback(
     (result: ClientToolResult) => {
-      if (queued.current) {
-        queued.current.results.push(result);
-        return queued.current.flushed;
+      const batch = queued.current;
+      if (batch) {
+        // The same call answered twice in one tick is one answer: the first.
+        if (!batch.results.some((queuedResult) => queuedResult.toolCallId === result.toolCallId)) {
+          batch.results.push(result);
+          // Another card answered in the same tick joins the batch, and is
+          // marked too.
+          const current = stateRef.current!;
+          commit({
+            ...current,
+            pending: withAnswering(
+              current.pending,
+              settledBy(current.pending, new Set([result.toolCallId])),
+              true,
+            ),
+          });
+        }
+        return batch.flushed;
       }
       const results: ClientToolResult[] = [result];
-      const flushed = Promise.resolve().then(() => {
+      const flushed: Promise<void> = Promise.resolve().then(async () => {
+        const batch = queued.current!;
         queued.current = null;
-        return send({ toolResults: results });
+        batch.turns = turnsOf(stateRef.current!.pending as PendingToolCall[], results);
+        // Another card of a reply whose earlier answer is still going out or
+        // streaming (#1380) waits for it here, then goes out with the history
+        // that answer left: nothing on the server overlaps, a stateless chat
+        // posts the first answer's result, and no run is cut. An answer to
+        // another turn's questions does not wait (it runs beside, #1355).
+        const ahead = answering.current.filter(
+          (other) => !besideEachOther(other.turns, batch.turns),
+        );
+        answering.current = [...answering.current, batch];
+        try {
+          let sending = results;
+          if (ahead.length > 0) {
+            const stopped = stops.current;
+            await Promise.allSettled(ahead.map((other) => other.flushed));
+            // `stop()` put the card back to plain pending; it is not sent.
+            if (stops.current !== stopped || !mountedRef.current) return;
+            // Only the cards still held and still marked: a new message sent
+            // meanwhile settled the others, and an answer to them now would
+            // cut that message's reply only to be refused as stale.
+            const held = stateRef.current!.pending as ChatPendingToolCall[];
+            sending = results.filter((result) =>
+              held.some((call) => call.toolCallId === result.toolCallId && call.answering),
+            );
+            if (sending.length === 0) return;
+          }
+          await send({ toolResults: sending });
+        } finally {
+          answering.current = answering.current.filter((other) => other !== batch);
+        }
       });
       queued.current = { results, flushed };
+      // Marked now rather than when the microtask runs, so a UI rendering off
+      // this click already sees the card as being answered.
+      const current = stateRef.current!;
+      commit({
+        ...current,
+        pending: withAnswering(
+          current.pending,
+          settledBy(current.pending, new Set([result.toolCallId])),
+          true,
+        ),
+      });
       return flushed;
     },
-    [send],
+    [commit, send],
   );
 
   /**
@@ -1337,35 +1978,99 @@ export function useChat<P extends keyof AgentRoutes>(
     [fail],
   );
 
+  /**
+   * One answer, unless one is already on its way.
+   *
+   * A call marked `answering` with no batch still collecting is in flight.
+   * Answering it again the same way (a double click) gets the request already
+   * going out, not another. A different answer to it, or another question of
+   * the same sub-agent run (which the answer in flight settles), cannot be
+   * honoured. So
+   * it is reported as `invalid_tool_result`, the way answering a call this
+   * client no longer holds is, rather than resolving as if it had been sent.
+   *
+   * A failed answer clears the mark before its promise settles, so retrying
+   * from `onError` goes through.
+   */
+  const submit = useCallback(
+    (
+      toolCallId: string,
+      build: (base: { toolCallId: string; signature: string; path?: string[] }) => ClientToolResult,
+    ): Promise<void> => {
+      const flying = answering.current;
+      if (!queued.current && flying.length > 0) {
+        const call = (stateRef.current!.pending as ChatPendingToolCall[]).find(
+          (candidate) => candidate.toolCallId === toolCallId,
+        );
+        if (call?.answering) {
+          const result = resultFor(toolCallId, build);
+          if (!result) return Promise.resolve();
+          const inFlight = flying.find((batch) =>
+            batch.results.some((sentResult) => sentResult.toolCallId === toolCallId),
+          );
+          const sent = inFlight?.results.find((sentResult) => sentResult.toolCallId === toolCallId);
+          if (inFlight && sent && JSON.stringify(sent) === JSON.stringify(result)) return inFlight.flushed;
+          fail({
+            code: "invalid_tool_result",
+            message: sent
+              ? `Tool call ${toolCallId} is already being answered differently`
+              : `Tool call ${toolCallId} is settled by the answer in flight, which refuses it`,
+            toolCallId,
+            retryable: false,
+          });
+          return Promise.resolve();
+        }
+      }
+      const result = resultFor(toolCallId, build);
+      return result ? queueResult(result) : Promise.resolve();
+    },
+    [fail, queueResult, resultFor],
+  );
+
   const approve = useCallback(
     async (toolCallId: string, approved: boolean, reason?: string) => {
-      const result = resultFor(toolCallId, (base) => ({
+      await submit(toolCallId, (base) => ({
         ...base,
         approve: approved,
         ...(reason ? { reason } : {}),
       }));
-      if (result) await queueResult(result);
     },
-    [queueResult, resultFor],
+    [submit],
   );
 
   const answer = useCallback(
     async (toolCallId: string, output: unknown) => {
-      const result = resultFor(toolCallId, (base) => ({ ...base, output }));
-      if (result) await queueResult(result);
+      await submit(toolCallId, (base) => ({ ...base, output }));
     },
-    [queueResult, resultFor],
+    [submit],
   );
 
   const stop = useCallback(async () => {
     const { runId, threadId } = stateRef.current!;
+    // Every run this chat is following, before they are marked: more than one
+    // when replies stream at once.
+    const live = liveRunIds(stateRef.current!);
     // The UI stops now. The POST below is what actually ends the generation and
     // any tool mid-flight, and it may take a moment; a user who clicked stop
     // must not keep watching tokens arrive while it flies.
-    const inFlight = abortRef.current;
-    inFlight?.controller.abort();
-    abortRef.current = null;
-    commit(markAborted(stateRef.current!));
+    const flights = [...flightsRef.current];
+    for (const flight of flights) flight.controller.abort();
+    flightsRef.current.clear();
+    stops.current++;
+    syncRuns();
+    const stopped = markAllAborted(stateRef.current!);
+    commit({
+      ...stopped,
+      // An answer cut off before the server said it took it may never have
+      // arrived, so its calls are answerable again rather than stuck on
+      // `answering` (#1106). If it did arrive, answering again is refused by
+      // the server like any stale answer.
+      pending: withAnswering(
+        stopped.pending,
+        new Set(stopped.pending.map((call: PendingToolCall) => call.toolCallId)),
+        false,
+      ),
+    });
     setPhaseSafe("idle");
     // Whether there is anything to stop is a question about the *request*, not
     // about `runId`. Gating on `runId` meant the whole time-to-first-token
@@ -1379,38 +2084,49 @@ export function useChat<P extends keyof AgentRoutes>(
     // that run as busy, and its stop button has to reach it. The route stops
     // whatever is live on the thread, and answers `{ stopped: false }` when
     // nothing is.
-    if (!inFlight && !runId && !threadId) return;
+    if (flights.length === 0 && !runId && !threadId) return;
     // Three handles, any of which the route can resolve by; which ones exist
     // depends on how far the run got. `clientRunId` is the one that is always
     // there for a turn this client started, which is what closes the window.
-    const body: AgentStopBody = {
-      ...(runId ? { runId } : {}),
-      ...(threadId ? { threadId } : {}),
-      ...(inFlight?.clientRunId ? { clientRunId: inFlight.clientRunId } : {}),
-    };
-    await postStop(body, fail);
-  }, [commit, fail, postStop, setPhaseSafe]);
+    // One stop per request in flight, and one for each run followed without
+    // one; with none of either, the thread (whose every run the route stops).
+    const bodies: AgentStopBody[] = [];
+    const named = new Set<string>();
+    for (const flight of flights) {
+      const id = flight.runId ?? (flights.length === 1 ? runId : undefined);
+      if (id) named.add(id);
+      bodies.push({
+        ...(id ? { runId: id } : {}),
+        ...(threadId ? { threadId } : {}),
+        ...(flight.clientRunId ? { clientRunId: flight.clientRunId } : {}),
+      });
+    }
+    for (const id of live) {
+      if (!named.has(id)) bodies.push({ runId: id, ...(threadId ? { threadId } : {}) });
+    }
+    if (bodies.length === 0) bodies.push(threadId ? { threadId } : {});
+    await Promise.all(bodies.map((body) => postStop(body, fail)));
+  }, [commit, fail, postStop, setPhaseSafe, syncRuns]);
 
   const regenerate = useCallback(async () => {
     const messages = stateRef.current!.messages as AgentMessage[];
-    let assistantIndex = -1;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i]!.role === "assistant") {
-        assistantIndex = i;
-        break;
-      }
+    // The last turn a person started, as the server picks it (#1405): not one a
+    // server event started, whose text is not their words, nor a file a tool
+    // showed. Only that turn's messages go: other turns' (a parallel run's, an
+    // event answered after it) stay.
+    const injected = injectedMessageIds(messages);
+    const turns = splitTurns(messages);
+    let own: AgentMessage[] | undefined;
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const first = turns[i]![0]!;
+      if (first.role !== "user" || first.event || injected.has(first.id)) continue;
+      if (!first.content.some((part) => part.type === "file" || (part.type === "text" && part.text))) continue;
+      own = turns[i];
+      break;
     }
-    if (assistantIndex === -1) return;
-    let userIndex = -1;
-    for (let i = assistantIndex - 1; i >= 0; i--) {
-      if (messages[i]!.role === "user") {
-        userIndex = i;
-        break;
-      }
-    }
-    if (userIndex === -1) return;
+    if (!own) return;
 
-    const question = messages[userIndex]!;
+    const question = own[0]!;
     // Under the key it was shown under, when this client sent it (#818): the
     // question is taken out and put back, and should not remount for it.
     const turn: ClientTurn = {
@@ -1419,15 +2135,27 @@ export function useChat<P extends keyof AgentRoutes>(
     };
     // The user turn goes too, because `send` re-appends it. Keeping it here and
     // sending it again would show the question twice.
+    const gone = new Set(own.map((message) => message.id));
+    const calls = new Set<string>();
+    for (const message of own) {
+      for (const part of message.content) if (part.type === "tool-call") calls.add(part.toolCallId);
+    }
     commit({
       ...stateRef.current!,
-      messages: messages.slice(0, userIndex),
-      pending: [],
+      messages: messages.filter((message) => !gone.has(message.id)),
+      // Other turns' questions stay open, on the server too (#1405).
+      pending: stateRef.current!.pending.filter(
+        (call: PendingToolCall) => !calls.has(call.path?.[0] ?? call.toolCallId),
+      ),
       error: null,
     });
+    // A message the server never took (its send failed before the server
+    // renamed it) is not in the thread, so it is sent again as it is: asked
+    // to regenerate, the server would replace the turn before it instead.
+    const unsent = question.localId !== undefined && question.id === question.localId;
     // Its `metadata` goes with it: the same question, the same kind of turn.
     await send(turn, {
-      regenerate: true,
+      regenerate: !unsent,
       ...(question.metadata ? { metadata: question.metadata } : {}),
     });
   }, [commit, send]);
@@ -1523,6 +2251,13 @@ export function useChat<P extends keyof AgentRoutes>(
     };
   }, []);
 
+  /** Whether a request in flight is streaming this run. */
+  const following = useCallback(
+    (runId: string) =>
+      [...flightsRef.current].some((flight) => (flight.runId ?? flight.asked) === runId),
+    [],
+  );
+
   /**
    * Ask `/attach` whether the thread has a run going, and stream it if it does.
    *
@@ -1534,13 +2269,24 @@ export function useChat<P extends keyof AgentRoutes>(
    * arrives, so a probe that finds nothing never shows as busy.
    */
   const probe = useCallback(
-    async (missed: boolean): Promise<boolean> => {
-      const { threadId, seq, cursorRunId } = stateRef.current!;
-      if (!threadId || abortRef.current) return false;
+    async (missed: boolean, target?: string): Promise<boolean> => {
+      const state = stateRef.current!;
+      const { threadId } = state;
+      if (!threadId) return false;
+      // A probe of the thread waits for a quiet chat; one for a named run
+      // (`watch`, with runs going in parallel) only for that run not being
+      // followed already.
+      if (target === undefined ? flightsRef.current.size > 0 : following(target)) return false;
+      const cursorRunId = target ?? state.cursorRunId;
+      const seq = target === undefined ? state.seq : (runCursor(state, target) ?? -1);
       const controller = new AbortController();
       // No `clientRunId`: this client did not start the run, so the thread is
-      // the only handle it has on it — and `/attach` needs one anyway.
-      abortRef.current = { controller };
+      // the only handle it has on it — and `/attach` needs one anyway. The run
+      // asked for is the one its frames are of until a `run-start` says
+      // otherwise.
+      const flight: Flight = { controller, id: localId(), ...(cursorRunId ? { asked: cursorRunId } : {}) };
+      flightsRef.current.add(flight);
+      syncRuns();
       try {
         const body: AgentAttachBody = {
           threadId,
@@ -1552,32 +2298,33 @@ export function useChat<P extends keyof AgentRoutes>(
           // start — the case for a run another client started.
           cursor: seq,
           ...(cursorRunId ? { runId: cursorRunId } : {}),
+          // A miss as a 204, so the probe every page load makes is not a red
+          // 404 in the console (#1211). A server from before it ignores this
+          // and answers 404, which reads as the same miss below.
+          emptyMiss: true,
         };
         const response = await post(`${requestRef.current.base}/attach`, body, controller.signal);
         // Nothing running is the ordinary answer, not a failure: the route says
-        // so with an empty response and the screen simply stays as it was —
-        // except that on more than one instance it is also what a refresh
-        // routed away from its run gets, which is not ordinary at all. The
-        // client cannot tell; `onAttachMiss` is how an app that runs more than
-        // one process gets to react.
+        // so with a 204 (a 404 from an older server) and the screen simply
+        // stays as it was — except that on more than one instance it is also
+        // what a refresh routed away from its run gets, which is not ordinary
+        // at all. The client cannot tell; `onAttachMiss` is how an app that
+        // runs more than one process gets to react.
         if (!response.ok || response.status === 204 || !response.body) {
           if (missed) handlers.current.onAttachMiss?.({ threadId });
           return false;
         }
-        await consume(response, controller.signal);
+        await consume(response, flight);
         return true;
       } catch {
         // A probe that could not be made leaves the client exactly where a
         // client without `attach` would be — with its own history and no run.
         return false;
       } finally {
-        if (abortRef.current?.controller === controller) {
-          abortRef.current = null;
-          setPhaseSafe("idle");
-        }
+        land(flight);
       }
     },
-    [consume, post, setPhaseSafe],
+    [consume, following, land, post, syncRuns],
   );
 
   const reattach = useCallback(() => probe(false), [probe]);
@@ -1608,6 +2355,83 @@ export function useChat<P extends keyof AgentRoutes>(
     };
   }, [reattachOnFocus, probe]);
 
+  // The thread the watch follows: the hook's, once it has one.
+  const watchedThreadId = state.threadId;
+
+  useEffect(() => {
+    if (!watch || !watchedThreadId || typeof fetch === "undefined") return;
+    const controller = new AbortController();
+    // Runs announced while a request had not named its run, attached once
+    // every one has.
+    const waiting = new Set<string>();
+    let waitTimer: ReturnType<typeof setTimeout> | null = null;
+
+    // Whether a request in flight has not said yet which run it carries: a
+    // send before its `run-start`. The run announced may be that one.
+    const unnamed = () =>
+      [...flightsRef.current].some(
+        (flight) => flight.runId === undefined && flight.asked === undefined,
+      );
+    const attachTo = (runId: string) => {
+      const state = stateRef.current!;
+      // This chat's own run, one it is streaming, or one it has already
+      // followed to its end.
+      if (following(runId)) return;
+      if (runCursor(state, runId) !== undefined && !liveRunIds(state).includes(runId)) return;
+      if (unnamed()) {
+        waiting.add(runId);
+        // Rechecked rather than hooked into every path that names a run.
+        waitTimer ??= setTimeout(function recheck() {
+          waitTimer = null;
+          if (controller.signal.aborted || waiting.size === 0) return;
+          if (unnamed()) {
+            waitTimer = setTimeout(recheck, WATCH_RECHECK_MS);
+            return;
+          }
+          const next = [...waiting];
+          waiting.clear();
+          for (const id of next) attachTo(id);
+        }, WATCH_RECHECK_MS);
+        return;
+      }
+      // Beside whatever else this chat is streaming: runs on one thread can
+      // go at once (parallel turns), each into its own message.
+      void probe(false, runId);
+    };
+
+    void (async () => {
+      let delay = WATCH_RETRY_MS;
+      while (!controller.signal.aborted) {
+        try {
+          const response = await post(
+            `${requestRef.current.base}/watch`,
+            { threadId: watchedThreadId },
+            controller.signal,
+          );
+          // Refused, or a server without the route: asking again changes nothing.
+          if (response.status >= 400 && response.status < 500 && response.status !== 429) return;
+          if (response.ok && response.body) {
+            for await (const frame of decodeSSE(response.body)) {
+              if (controller.signal.aborted) return;
+              delay = WATCH_RETRY_MS;
+              if (frame.event.type === "run-start") attachTo(frame.event.runId);
+            }
+          }
+        } catch {
+          if (controller.signal.aborted) return;
+        }
+        // Dropped, or the server answered 5xx: back off and follow again.
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(delay * 2, WATCH_RETRY_MAX_MS);
+      }
+    })();
+
+    return () => {
+      controller.abort();
+      if (waitTimer !== null) clearTimeout(waitTimer);
+    };
+  }, [watch, watchedThreadId, post, probe, following]);
+
   const status: ChatStatus =
     // Ordered so the declared invariant — `pending` non-empty exactly when the
     // status is `awaiting-input` — is true by construction rather than by
@@ -1620,9 +2444,30 @@ export function useChat<P extends keyof AgentRoutes>(
           ? "error"
           : "idle";
 
+  // The turns waiting on their questions, after the requests in flight: a
+  // turn that has one (an answer going out) is shown by it.
+  // A call without a turn (an older server) is one waiting reply, shown only
+  // when nothing is in flight.
+  const pendingNow = state.pending;
+  const runs = useMemo(() => {
+    const flying = new Set(flightRuns.map((run) => run.turn).filter(Boolean));
+    const waiting: ChatRun[] = [];
+    for (const call of pendingNow) {
+      // A call being answered is carried by a request in flight, which is
+      // the reply shown, whichever turns it answers.
+      if ((call as { answering?: boolean }).answering) continue;
+      const turn = call.turn;
+      if (turn ? flying.has(turn) : flightRuns.length > 0) continue;
+      if (waiting.some((run) => run.turn === turn)) continue;
+      waiting.push({ id: turn ? `turn:${turn}` : "turn", ...(turn ? { turn } : {}), status: "awaiting-input" });
+    }
+    return waiting.length === 0 ? flightRuns : [...flightRuns, ...waiting];
+  }, [flightRuns, pendingNow]);
+
   return {
     messages: state.messages as AgentMessage<ToolsOf<P>, OutputOf<P>>[],
     status,
+    runs,
     error: state.error,
     threadId: state.threadId,
     runId: state.runId,
@@ -1632,7 +2477,7 @@ export function useChat<P extends keyof AgentRoutes>(
     reattach,
     regenerate,
     setMessages,
-    pending: state.pending as PendingToolCall<ToolsOf<P>>[],
+    pending: state.pending as ChatPendingToolCall<ToolsOf<P>>[],
     loadedTools: state.loadedTools,
     usage: state.usage,
     approve,

@@ -1,3 +1,2157 @@
+# 0.255.0
+
+## Right-to-left support: direction from the locale, `useDirection`, bidi-safe interpolation (#1436)
+
+- **`useDirection()`** (gemi/client) returns `"ltr"` or `"rtl"`: the `dir`
+  `<html>` renders with, following the locale, `Meta.htmlAttributes` and client
+  navigations. `Lang.direction()` is the server's, `useFormatter().dir` the
+  formatter locale's.
+- **`translation.directions`** opts a locale into (or out of) right to left:
+  `{ "ku-IQ": "rtl", "en-XA": "rtl" }`, keyed by full tag or primary language.
+- **Direction resolution** now reads the script: `textDirection("pa-Arab")`,
+  `textDirection("az-Arab")` and `textDirection("uz-AF")` are `"rtl"` (they
+  were `"ltr"`), and `ar-Latn` is `"ltr"`. The page payload carries the
+  resolved `dir`, so the server and the browser agree on it.
+- **A client navigation into another locale** (`setLocale`) now moves
+  `<html lang dir>` along when the layout spread `htmlAttributes`; before, an
+  English page switched to Arabic kept `dir="ltr"` until a reload.
+- **`isolate(value)`** (gemi/client, gemi/i18n) and `format.isolate(value)`
+  wrap a value in FSI…PDI.
+
+**Behaviour change: interpolated values are bidi-isolated.** `t(...)`,
+`translate(...)`, `useTranslator` and `Dictionary.text` wrap an interpolated
+value in U+2068…U+2069 when the string's locale is right to left, or when the
+value itself holds right-to-left characters; `t.jsx(...)` wraps it in `<bdi>`.
+`format.list(...)` isolates items by the same rule. Left-to-right locales with
+left-to-right values print exactly what they did. If a test compares a
+translated Arabic/Hebrew string (or one with an Arabic/Hebrew name in it) with
+a plain literal, compare against the isolated text, or strip the marks:
+`text.replace(/[\u2068\u2069]/g, "")`. Strip them too before using a
+translated string as a slug or filename. See
+[Right-to-left languages](docs/i18n.md#right-to-left-languages), which also
+covers writing CSS with logical properties.
+
+# 0.254.0
+
+## McpEndpoint: a tool's `_meta` and static resources, for an MCP Apps UI (#1432)
+
+A tool of an `McpEndpoint` takes `_meta`, listed as written in `tools/list`,
+and the class takes `resources` beside `tools`: a URI to
+`{ name, title?, description?, mimeType, _meta?, offered?, read(context, req) }`.
+With resources, the endpoint declares the `resources` capability and answers
+`resources/list` and `resources/read`; an unknown URI, or one whose `offered`
+answers false, is `-32002 Resource not found`. That is what an MCP Apps UI
+needs: the tool's `_meta.ui.resourceUri` names a `ui://` resource whose HTML
+(MIME `text/html;profile=mcp-app`, `_meta.ui.csp`) the host renders.
+
+```ts
+tools = {
+  search: this.tool({ ..., _meta: { ui: { resourceUri: "ui://shop/card.html" } } }),
+};
+resources = {
+  "ui://shop/card.html": {
+    name: "card",
+    mimeType: "text/html;profile=mcp-app",
+    read: (shop) => renderCard(shop),
+  },
+};
+```
+
+A throw in `read` goes to `onRequestFail` like a tool's, and is answered as a
+500 `Internal error.`. Nothing changes for an endpoint without resources:
+`resources/list` and `resources/read` still answer `Method not found`. See
+[Resources and an MCP Apps UI](docs/mcp.md#resources-and-an-mcp-apps-ui).
+
+## A declared unprefixed path answers the api's 500 and break (#1434)
+
+A path an `unprefixedRouter` declares (#1426) is now an api path for the
+server's last-resort 500 and for a global middleware's break, as `/api` is:
+an uncaught error there (a controller's throw, a throw in an `McpEndpoint`'s
+`context(req)` on `POST /mcp`) answers the JSON 500 instead of the HTML page,
+and a global middleware's break answers its `api` payload instead of its
+`view` one. Paths no `unprefixedRouter` of the host's group declares are
+unchanged.
+
+A rewrite in front of the app that moved such a path onto its `/api` twin
+only to get JSON errors can be dropped.
+
+# 0.253.0
+
+## Api routes outside `/api`: `unprefixedRouter` (#1426)
+
+New on `route.api` and on a `route.domains` group's `api`: `unprefixedRouter`,
+an `ApiRouter` whose routes are served at their own path instead of under
+`/api`, ahead of the views. A host can now answer `POST /mcp` and `GET /search`
+at its root with the method handling and middleware of an api route, without
+a file route that branches on the method or an edge rewrite:
+
+```ts
+api: { rootRouter: ShopHomeApiRouter, unprefixedRouter: ShopHomeRootApi },
+```
+
+Nothing changes for an app that does not set it. See
+[API routes outside /api](docs/routing.md#api-routes-outside-api).
+
+# 0.252.1
+
+## McpEndpoint reports unexpected errors to `onRequestFail` (#1428)
+
+An unexpected error inside an `McpEndpoint` now reaches the api router's
+`onRequestFail` (the host group's own when it sets one), with the request: a
+tool's `run` that throws something other than `McpEndpointError`, and any
+other throw while the message is dispatched (a tool's `offered`, say). Before,
+it was only logged. The client's answer is unchanged: an `isError` result for
+the tool, a 500 `Internal error.` otherwise.
+
+An app that catches and reports inside its own `run` and then rethrows can
+drop that, or it reports the error twice.
+
+# 0.252.0
+
+## A `.json` navigation to a missing page answers its status (#1427)
+
+A view's navigation data (`GET /<path>.json`, what the client router fetches)
+now answers the status the page load answers whenever the page renders the
+`404` view: `404` for a path no route matches, a missing record or a gated
+feature, and `403` for a permission refusal. It used to answer `200`, with
+`is404` in the body as the only sign, so anything probing a `.json` address
+(`/.well-known/<x>.json`) read a missing page as one that exists.
+
+The body is unchanged: the same NDJSON envelope with `is404: true`. The client
+router reads it whatever the status, so navigating to a missing page still
+shows the `404` view. Nothing to change in your app, unless your own code,
+tests or monitoring fetch `/<path>.json` and expect a `200` for a missing page.
+
+# 0.251.0
+
+## The run in progress: `AgentRun.current()` (#1421)
+
+New in `gemi/ai`: `AgentRun.current()` answers the agent run the calling code
+is in, from any code inside it (a tool, a helper it calls however deep, after
+awaits and timers), and `null` outside a run:
+
+```ts
+import { AgentRun } from "gemi/ai";
+
+const run = AgentRun.current();
+// { runId, threadId?, turn?: { id, ... }, context, state } | null
+```
+
+`turn.id` is the id of the turn's user message, so a helper can stamp what it
+saves with the turn that made it without the id being passed down. `state`
+keeps the app's own values for the run, keyed by `stateKey` like `req.state`.
+It's held by the run, not the request, so it holds after the request ends, and
+it covers `startTurn` and voice turns. A sub-run has its own `runId` and reads
+its root run's thread, turn and state.
+
+`AgentRun` is now also a value. Nothing to change: as a type it's still the run
+handle `agent.stream()` answers. See
+[the run in progress](docs/ai-agent-context.md#the-run-in-progress).
+
+# 0.250.0
+
+## Runs across instances: `runRelay` (#1416)
+
+New on `AgentController`: `runRelay`, shared by every instance of the app.
+`DatabaseRunRelay` keeps it in two tables of the app's database (and the
+thread lock in `gemi_locks`):
+
+```ts
+export const runRelay = new DatabaseRunRelay(app(DatabaseManager).connection());
+
+class ChatController extends AgentController<typeof agent, Body> {
+  runRelay = runRelay;
+}
+```
+
+With it, `watch` and `attach` on any instance see and stream runs started on
+any other (a `startTurn`, a voice bridge's delegated turn), `stop` reaches
+them, and the thread's lock and busy policy hold across instances: a typed
+message on one instance supersedes, queues behind or skips a run going on
+another instead of running beside it. `join` waits for a run in another
+process, like `queue`. On Postgres a `NOTIFY` wakes the other instances at
+once; elsewhere they poll every `pollMs` (250 ms).
+
+Nothing to change in your app: without `runRelay` everything stays per
+process, as before. To turn it on, add the `GemiAgentRun` and
+`GemiAgentRunFrames` models (and `GemiLock`, if you don't have it) from
+[server turns](docs/ai-server-turns.md#more-than-one-instance), or call
+`runRelay.createTable()`.
+
+# 0.249.0
+
+## Agent runs and the shutdown drain (#1417)
+
+Two changes to how an `AgentController` meets a graceful shutdown:
+
+- **The `watch` stream ends when the process starts shutting down.** It used
+  to stay open until the client closed it, so it counted as a request in
+  flight and every rollout with an open chat waited out the whole
+  `GEMI_SHUTDOWN_TIMEOUT`, then exited `1`. `useChat({ watch: true })`
+  reconnects after a dropped stream, now to an instance that stays.
+- **Every run is held by the drain** (`holdShutdown`) until it has ended and
+  its messages and hooks are done. A `startTurn` run (a job, a webhook, a voice
+  bridge's delegated turn) had no request holding it, so the process exited in
+  the middle of it; so did a route's run whose client had gone away.
+
+Nothing to change in your app. An app that wrapped `startTurn(...).result()`
+in `holdShutdown` itself can drop the wrapper. A run longer than
+`GEMI_SHUTDOWN_TIMEOUT` is still abandoned at the timeout; raise it (within
+your platform's grace period) if spoken or server turns run longer.
+
+# 0.248.0
+
+## `turnBody`: a spoken request's own body (#1414)
+
+New in the options `VoiceConfig.start` returns (and on `VoiceBridge.start`):
+`turnBody({ body, text, session })` answers the body of one spoken request's
+turn, from what was said, such as a `tone` hint or the item the request is
+about. Until now a delegated turn always ran with the session's body, so the
+spoken text never reached `authorizeRequest`, `trailingContext` or the tools.
+
+```ts
+start: async ({ body }) => ({
+  session: { instructions: voiceFrontPrompt(body) },
+  turnBody: ({ body, text }) => ({ ...body, tone: /\bformal\b/i.test(text) ? "formal" : "casual" }),
+}),
+```
+
+Its answer is that turn's body only: the session body (and what `PATCH`
+stores) doesn't change, and `authorizeRequest` still checks it. It isn't called
+for `answer_question`'s answers. If it throws, the turn runs on the session
+body and the call's first failure is logged.
+
+Nothing to change in your app: without `turnBody`, delegated turns run on the
+session body as before.
+
+# 0.247.0
+
+## `useVoiceSession().end()` cancels a call that is still connecting (#1412)
+
+`end()` did nothing while `status` was `"connecting"` (the microphone prompt
+open, or the offer still posting), and the call then came up anyway. Now it
+cancels the start: the status is `"ended"` at once, the microphone and the peer
+connection are released, the offer is not posted if it hasn't been, and a call
+the route already created is hung up with the same `DELETE` as a normal
+`end()`, so the server runs `onEnd`. The hook's `onEnd` runs once, and no
+`error` is set. Unmounting during `connecting` now cancels the same way.
+
+Nothing to change in your app. An app that hid its End button while connecting
+to work around this can show it again.
+
+## `DatabaseVoiceSessionStore`, a shared `voiceStore` (#1411)
+
+New in `gemi/ai`: `voiceStore = new DatabaseVoiceSessionStore(connection)`
+keeps voice sessions in a table, so a `PATCH` or `DELETE` on the voice route
+that lands on another instance finds the call. Add the Prisma model from
+[ai-voice.md](./docs/ai-voice.md#more-than-one-instance), or call
+`createTable()`. Single-instance apps need nothing.
+
+## `VoiceBridge.endAll` takes a function
+
+`VoiceBridge.endAll((session) => line)` picks each call's closing line, so it
+can be said in the caller's language. `session` is `{ sessionId, threadId,
+callId, body, user }`. A string works as before.
+
+# 0.246.0
+
+## `regenerate` re-runs the last person's turn, and only removes that turn (#1405)
+
+`useChat().regenerate()`, and `regenerate: true` on a threaded request, took
+the last user message with text as the turn to run again. That could be an
+event message (`startTurn({ event })`): its text was sent again as a plain
+message, so the thread then showed "Job ended." as something the person wrote,
+without `message.event`. The cut also removed every message stored after that
+message, so on a thread with parallel turns (`ifBusy: "parallel"`) other turns'
+messages went too, answered client-tool calls included, and the model could ask
+the same question again.
+
+Now a regenerate picks the last turn a person started (skipping event turns and
+files a tool showed) and removes only that turn's messages, grouped by
+`AgentMessage.turn` as `splitTurns` groups them: its message, its answer and
+anything that joined it. Other turns stay where they are, before or after it,
+and the re-run turn is appended at the end. The regenerated run also leaves
+other turns' open questions open (`keepOtherTurnsOpen`), on the server and in
+`useChat`'s `pending`. A thread whose only user turns are events answers `409`
+`nothing_to_regenerate`, and `useChat` does nothing.
+
+Two smaller changes follow from it:
+
+- `useChat` regenerates the same turn the server does: the last turn a person
+  started, even when it has no answer yet (a run that failed before writing
+  one). Before, it looked for the last assistant message and took the user
+  message before it. A message the server never took (its send failed before
+  the `message-id` swap) is sent again without `regenerate: true`, since the
+  thread does not hold it.
+- A regenerate stopped before its run starts puts the removed turn back at the
+  end of the thread, which is where it was unless other turns were stored after
+  it.
+
+Nothing to change in your app. An app that avoided `regenerate()` on threads
+with server events (starting a new turn instead) can use it again.
+
+# 0.244.0
+
+## The `access_token` cookie is `SameSite=Lax`
+
+gemi wrote the session cookie without a `SameSite` attribute of its own, so it
+got the cookie default, `SameSite=Strict`. A browser leaves a `Strict` cookie
+off a top-level navigation that another site started, so a signed-in user who
+followed a link to the app from a chat message, an email or a document arrived
+signed out: an `auth` route redirected to the sign-in page, and that redirect,
+part of the same navigation, went without the cookie too. Typing the URL worked.
+
+`AuthManager.accessTokenCookieOptions`, which every `access_token` write and
+clear goes through (sign-in, sign-up, magic link, email code, PIN, OAuth, the
+session sliding forward, sign-out), now sets `sameSite: "Lax"`. A cross-site
+`POST`, frame or `fetch` still goes without the cookie. Other cookies keep the
+`Strict` default.
+
+Nothing to change in your app. An existing session's cookie stays `Strict`
+until gemi writes it again (the next sign-in, or the session sliding forward
+past half its window). `SameSiteBounceMiddleware` keeps covering those, and
+stays in front of `/auth/connections/:provider/callback`. If your app exposes a
+`GET` route that changes state for the signed-in user, a link on another site
+can now trigger it with the user's session: make it a `POST`. An app that
+overrides `accessTokenCookieOptions` keeps whatever it returns.
+
+# 0.242.3
+
+## The client stops following redirects that loop (#1390)
+
+A client navigation that is redirected back to a URL it already passed through
+(A → B → A), or more than 5 times, no longer follows the redirects with
+`history.replaceState` until the browser throws (Safari: `SecurityError` past
+100 calls in 10 seconds). gemi logs the chain with `console.error` and loads the
+target in full once (at most once per URL per 30 s, like chunk-load recovery,
+regardless of `chunkLoadRecovery: false`). Nothing to change in your app.
+
+# 0.242.2
+
+## Redirects and refusals answered to `.json` navigations are never cached (#1388)
+
+A `Redirect.to(...)` (or any other request breaker) thrown during a client
+navigation's `.json` request now answers with
+`Cache-Control: private, no-cache, no-store, max-age=0, must-revalidate`, the
+same header the full page load's 307 carries. Before, the 200 redirect
+directive left with no `Cache-Control`, so a CDN caching by path could serve one
+user's redirect to everyone. A breaker that sets its own `Cache-Control` keeps
+it. Nothing to change in your app; if you disabled caching for `.json` view
+data at the edge as a workaround, you can keep or drop it.
+
+# 0.242.1
+
+## sharp 0.35 is allowed (#1323)
+
+The `sharp` peer range is now `^0.34.2 || ^0.35.5`. sharp 0.34 still works, but
+the libvips (0.35.0), libheif (0.35.4) and librsvg (0.35.5) security fixes are
+only on 0.35, so move to it: `bun add sharp@^0.35.5`. The scaffolded templates
+now start on `^0.35.5`.
+
+gemi's own use of sharp (the `Sharp` image driver, `Storage.metadata()` and OG
+images) behaves the same on both versions. Things that changed in sharp 0.35
+and may matter to your own sharp code:
+
+- **Node.js 20.9 or later** when the app runs on Node. Bun is unaffected.
+- **`Storage.metadata()` results:** `paletteBitDepth` is gone, and a new
+  `mediaType` field holds the MIME type.
+- **`limitInputChannels` defaults to 5:** images with more than 5 channels are
+  rejected unless you pass a higher limit.
+- **Removed or renamed:** the `failOnError` constructor option (use `failOn`),
+  the deprecated `sharpen` parameters, and `sharp.format.jp2k` (now
+  `sharp.format.jp2`).
+- **Lossy AVIF output** is tuned differently, so file sizes and quality at the
+  same `quality` value change.
+- **Types:** under ESM, use named type imports (`import type { Metadata } from
+  "sharp"`); `sharp.Metadata` through a default import no longer resolves.
+- **No install script:** prebuilt `@img/sharp-*` binaries are used as before;
+  compiling from source is now opt-in.
+
+libvips error text is the same in 0.34.5 and 0.35.5 (checked for `tiff2vips:`
+read errors and "Warning treated as error due to failOn setting"), so code that
+matches on it keeps working.
+
+# 0.242.0
+
+## Worker jobs reuse booted threads (#1325)
+
+**Behaviour change (minor version).** See [Jobs and queues](docs/jobs-and-queues.md).
+
+A Job with `worker = true` used to start a new thread that booted the whole app for each job (seconds of CPU and hundreds of MB per job). Worker jobs now run on a small pool of threads that boot the app once and stay up for the life of the process.
+
+- **Shared app per thread.** Jobs on the same thread share its booted app, the same way main-thread jobs share the server's. A job's module-level state, unfinished transactions and floating rejections stay on the thread for the jobs after it. A job that relied on a fresh app each run must reset its own state.
+- **New `Job.workerTimeout`**, default 10 minutes (`Infinity` turns it off). Before, there was no limit. Past the limit, the thread is terminated and the attempt fails through the normal retry/dead-letter path.
+- **New queue config keys.** `workerThreads` sets the pool size (default `min(2, max(1, cores - 1))`). `workerBootTimeout` limits a thread's boot (default 2 minutes). Each pool thread keeps a booted app in memory; on small replicas, `workerThreads: 1` caps that.
+- **No scheduler or queue claim loop in a job thread.** You no longer need `GEMI_NO_SCHEDULE` for worker threads.
+- **Crashes.** A crashed thread fails only the job it held and is replaced.
+
+# 0.241.0
+
+## `useNavigate()` returns the same `push` and `replace` on every render (#1383)
+
+`push` and `replace` now keep their identity for the component's lifetime. An
+effect that lists them as dependencies runs once instead of after every render.
+They still navigate from the route on screen (its locale) when called.
+
+A `navigate.replace()` or `push()` sent from a view's effect in the commit that
+mounts it after a client navigation is now followed by the router: before, the
+address bar changed but the page kept the old route state. Apps that deferred
+that call (`queueMicrotask`, `setTimeout`) as a workaround can call it directly.
+
+## The local storage driver refuses symbolic links inside the store (#1324)
+
+**Behaviour change (minor version).** See [File Storage: symbolic links](docs/file-storage.md#symbolic-links).
+
+`FileSystemDriver` now checks every existing entry between its storage folder
+and the object. A link at the object's name or in any parent directory is
+refused, whether its target is inside the store, outside it, or missing.
+
+- `read()`, `fetch()` and `size()` reject with `FileNotFoundError`, so a stream
+  route answers 404. Before, a link such as `covers/latest.jpg` was served even
+  though `objects()` never listed it.
+- `put()`, `putStream()` and `delete()` reject. Nothing is written or removed
+  through the link, and the link itself is left in place.
+- `put()` now writes a temporary file next to the target and renames it into
+  place, as `putStream()` already did. A failed or aborted `put()` leaves the
+  previous version untouched, and replacing an object gives it a new inode.
+- A storage folder that is a link to a missing directory now fails writes with
+  `The storage folder "…" is a symbolic link to a missing directory` instead
+  of `EEXIST`.
+- `objects()` still skips links. A prefix whose directory is or passes through
+  a link now lists nothing, and `deletePrefix()` refuses it. Links found inside a
+  prefix are left in place, with their targets.
+- The storage folder itself may still be a link, for example a `storage` link to
+  a directory shared between releases. Use that layout instead of links inside
+  the store. Replace aliases inside the store with copies.
+- `fetch()` of a missing object now rejects with `FileNotFoundError`. Before, it
+  answered `200` and the body failed once it was read.
+  The file is open once `fetch()` resolves, so consume or cancel the body.
+
+# 0.240.0
+
+## A reply's questions stay open until each one is answered (#1380)
+
+**Behaviour change (minor version).** When one assistant reply asked two questions (two approvals, an approval and a client tool), answering the first refused the second before the user had answered it. Now a request of answers settles only the calls it answers:
+- **Server.**
+  - The other questions of the same turn stay open, with their `pending`, as other turns' questions already did (#1355). The turn carries on with the answers it has, and a stop of that reply doesn't refuse them.
+  - In the model's request, a question still waiting gets a placeholder result that says so ("waiting for the user's answer"), instead of "No result was recorded". That includes other turns' open questions.
+  - When an answer arrives after the model has replied past its question, the first model call's input ends with a line saying the user has now answered it.
+  - A run whose turn still waits on a question ends with an `awaiting-input` frame listing every open question of the turn. When the model ended with `stop`, the run's `finishReason` is `awaiting-input`; the message keeps `stop`. So `AgentTurnResult.pending`, `onAwaitingInput` and a client's cards all show a turn that needs input. Clients older than this release put the second card back from that frame.
+- **`useChat`.**
+  - Answering a card marks and then removes only that card.
+  - A card answered while an earlier answer is going out or its reply streams waits in the chat until that reply ends, then goes out. Before, it was reported as `invalid_tool_result`. It keeps `answering: true` meanwhile, even when the running reply restates it. `stop()` puts it back unsent, and a new message sent meanwhile settles it, so its answer is never sent.
+  - A stateless chat posts the held questions on their messages, so the server can keep them open.
+- **Kotlin and Swift.** Only the answered card leaves `pending`. A card answered while an earlier answer's reply streams waits until that reply ends, then goes out, instead of cutting it.
+- **Unchanged.** Several cards answered in the same tick still go out as one turn. A new message from the person still refuses every open question. Sub-agent questions under one tool call still resolve together. A call answered with a bad signature is still refused.
+
+What to check:
+- A UI that relied on the first answer closing the other cards will now keep showing them. To close them, answer them (`approve(id, false)`) or send a new message.
+- `useChat`'s `status` is `awaiting-input` whenever a card is held. That includes while the first answer's reply streams, and after a failure (the error is in `error`, but `status` isn't `"error"` while a card is held). A UI that shows a stop button or typing indicator on `status === "streaming"` should read `chat.runs` instead.
+- A run that answered one card and ended now has `finishReason: "awaiting-input"` while another card of its turn is open. Code that treats `awaiting-input` as "the model just asked something" should read the frame's `pending`.
+- `onAwaitingInput` now fires at the end of every run that leaves a question of its turn open, including a run that answered one card and ended with text, and it lists every open question of the turn. A hook that notifies someone may be called again for questions they were already told about. Dedupe by `toolCallId` if that matters.
+- A UI that disabled every card while one answer was in flight (`call.answering` on all of them) now sees `answering` only on the cards being answered. The others can be answered.
+# 0.239.0
+
+## SQLite: statements outside a transaction use their own connection (#1375)
+
+**Behaviour change (minor version).** On a SQLite file database, a plain statement outside a transaction (a `Model.create` outside `transaction()`, `DB.sql`, a rate-limiter or lock-store write) ran on the same connection as every transaction, so while another request's transaction was open it ran *inside* it: it saw that transaction's uncommitted rows, and committed or rolled back with it. A rate-limit hit during a sign-up that rolled back was lost with it.
+
+Now a SQLite file connection opens two Bun clients on the file: transactions run on one, plain statements on the other.
+- **WAL mode.** gemi switches the file to WAL, so reads don't wait for writers. The database gets two companion files, `<name>-wal` and `<name>-shm`: copy, back up or delete all three together, and add them to `.gitignore` if the database file is listed there. WAL doesn't work on network filesystems (NFS, SMB); keep the file on a local disk. If the switch is refused, gemi warns once at startup. The mode is stored in the file, so a database opened once by this version stays in WAL mode if the app goes back to an older gemi.
+- **Waiting for the lock.** A plain write while a transaction is open meets SQLite's lock (`SQLITE_BUSY`). It waits its turn in the transaction queue (#1362), without blocking the event loop, and runs after that transaction ends. With its turn, a lock still held by another process is retried with a short backoff for up to 5 seconds, and so is a transaction's `BEGIN`. `busy_timeout` stays 0 on both connections (SQLite's own wait would block the event loop): the database lock store and queue driver no longer set it on these connections, and an app shouldn't either.
+- **`BEGIN IMMEDIATE`.** Transactions take the write lock at `BEGIN`, so a transaction that read first can't fail later because a plain write landed in between.
+- **Multi-statement strings are never run twice.** `sql.unsafe("…; …")` and `sql.file(...)` wait their turn before running, so they don't meet this process's open transaction. If one still meets another process's lock, it fails with `SqliteBusyError` instead of being retried, because the statements before the one that failed may have committed. A `;` inside a string literal, a quoted name or a comment, or a trailing one, doesn't make a string multi-statement. Since such a string waits for the open transaction even when it only reads, one issued through the pool inside a transaction fails after 5 seconds like a write; run it on the transaction's handle.
+- `:memory:` keeps one connection. Postgres and MySQL are unchanged.
+
+What to check:
+- **Writes through the pool inside a transaction now fail on SQLite.** A write that doesn't go through the transaction used to join it on SQLite. Now it waits for the transaction, which waits for it, and after 5 seconds fails with `TransactionQueueDeadlockError`. The error's `stack` (and its `callSite`) points at the call that issued the write, and its message quotes the statement. Postgres runs the same code on another connection, so it works there. This covers:
+  - your own `DB.sql` / `connection.sql` writes;
+  - gemi stores that write through the pool and don't join the transaction around them, by design (a rate-limit hit must not roll back with the sign-up it guarded): `DatabaseLockStore` (locks, and `hit` behind the database rate limiter; measured, `hit` inside `DB.transaction` fails after 5008 ms), `DatabaseConnectionStore` (OAuth connections), `DatabaseRunStore` and `DatabaseAgentJobStore`.
+
+  Call them before the transaction, or from `afterCommit` inside it. For your own SQL, use the ORM, `DB.query` / `DB.execute` or the handle `transaction()` passes, which join the transaction. Reads through the pool still work and see only committed rows, as on Postgres. The queue driver's `push`, the agent store and the change feed join the open transaction and are not affected.
+- A `busyTimeout` passed to `DatabaseQueueDriver` or `DatabaseLockStore` is ignored on a SQLite file connection, with a warning: gemi waits for another process's lock itself, for up to 5 seconds. It still applies to `:memory:` and to a client you built yourself.
+- Deployments that keep the SQLite file on a network filesystem, or copy only the main database file while the app runs.
+- `TransactionQueueDeadlockError`, `queuedOnSqlite` and `slowTransactionThreshold` are still exported from `orm/context`; they now live in `database/`.
+
+# 0.238.0
+
+## `scriptedProvider`: `exhausted` takes a step (#1378)
+
+**Feature (minor version).** `scriptedProvider(script, { exhausted })` now also takes a step, most usefully a function of the call, and answers every call past the script with it. A test simulator shared by a whole file no longer needs a script filled ahead of time (`Array(5000).fill(reply)`). A call from an agent the scripts don't name still fails, and `assertDone()` checks only the scripted steps.
+
+What to check: nothing for existing tests. A fixed text reply there is written `{ text: "..." }`, since a bare string is a mode.
+
+# 0.237.3
+
+## Detached work after a transaction settles runs outside it (#1376)
+
+**Fix (patch version).** Work a transaction starts but doesn't wait for (a `setTimeout`, `void service.record()`, an emitter callback) inherits the transaction's scope. When that work ran after the transaction had finished, its `Model.transaction` / `DB.transaction` still became a savepoint of the finished transaction, and its queries still used the finished transaction's handle. Now, once the transaction's callback has returned or thrown (before `COMMIT` or `ROLLBACK` is sent), that work is outside it:
+- a nested `transaction()` opens a transaction of its own (on SQLite it queues like any other);
+- plain queries run on the pool;
+- `afterCommit(...)` inside that new transaction waits for its commit. Outside any transaction, `afterCommit(...)` and `static afterCommit` dispatches still go by the transaction the work started in: they run once it has committed, and are dropped if it rolled back, since they may announce its writes.
+
+While the transaction is still open, nothing changes: a nested call is a savepoint and queries join it.
+
+What to check:
+- Detached work that used to fail with an error from the finished transaction (a savepoint or a statement on a closed transaction) now succeeds, and its writes are kept even when the transaction that started it rolled back. If that work should only happen when the transaction commits, run it from `afterCommit` inside the transaction, before its callback returns.
+- Detached work that writes after a rollback and announces it with `afterCommit` should open its own `transaction()` around both, or the announcement is dropped.
+
+# 0.237.2
+
+## `costUsd` follow-ups: image tokens need an image price; warnings go to the run's log (#1146)
+
+**Fix (patch version).**
+- A call with image tokens (`imageInputTokens` / `imageOutputTokens`) and no `imageInput` / `imageOutput` price for its model now has `usage.costUsd: null` and warns once, rather than pricing image tokens as text. Meters still price them as text.
+- The "no price" warning for a call inside an agent run goes to that run's log, including a tool's `generate` or image call, not to the console. Outside a run it still goes to the console.
+
+What to check: add `imageInput` / `imageOutput` for your image models if you read `costUsd` for them.
+
+# 0.237.1
+
+## SQLite transactions queue instead of failing at `BEGIN` (#1362)
+
+**Fix (patch version).** On SQLite, a `Model.transaction` or `DB.transaction` that started while another one was open on the same connection (another request in the process) failed with `SQLiteError: cannot start a transaction within a transaction`. Now it waits and starts once the open one commits or rolls back.
+- The next one starts at the commit, before the after-commit callbacks, so a callback can open a transaction of its own.
+- Savepoints (nested transactions) don't queue.
+- gemi's database stores on the same connection take the same turns: the lock store, which also backs the database rate limiter, the agent store and the agent job store.
+- `UserProvider.transaction` and `withLegacySessionLock` used their own queue for this (#1356). They now use the ORM's.
+
+Postgres and MySQL are unchanged.
+
+A transaction started from inside an open one on the same connection, but outside its scope, waits its turn too, in case the open one doesn't wait for it. If it's still waiting on that transaction 5 seconds later, it fails with `TransactionQueueDeadlockError` instead of hanging. That's a store's own `begin`, or an in-process API call or channel message, awaited inside a transaction. Before, it failed at `BEGIN` at once. In development, any transaction that waits in the queue for 5 seconds logs a warning.
+
+What to check:
+- On SQLite, a transaction that awaits work which queued its own top-level transaction elsewhere (a shared promise started outside any transaction) waits for it. Look for the development warning.
+- Plain statements outside a transaction still run inside whichever transaction is open on the connection (#1375).
+
+# 0.237.0
+
+## `usage.costUsd`: each model call priced when it finishes (#1146)
+
+**Feature (minor version).** With a price table in `Usage.configure({ pricing })` (now named `ModelPrices`), every model call's usage gets `costUsd` in USD when it finishes, and the sums carry it. That covers agent steps, `generate`, sub-runs and `ImageModel` images. So `result().usage.costUsd`, `generate`'s `result.usage.costUsd`, `image.usage.costUsd` and `usageLimits.onUsage`'s `report.costUsd` (`delta`, `total`) say what the work cost.
+
+- **No guessed prices.** `costUsd` is `null` in these cases, and so is any total that includes them:
+  - the call's model isn't in the table;
+  - it read the cache and the model has no `cachedInput`;
+  - it wrote the cache with neither `cacheWriteInput` nor a provider rule.
+
+  The first case of each model and reason logs one warning, to the run's log. Under a pricing function `costUsd` is `null` (its unit isn't USD), and with no pricing it's absent.
+- **Cache writes use the provider's published rule.** There's a new optional `AgentProvider.cacheWriteFactor?(model)`: Anthropic answers 1.25 (the 5-minute cache), and a `FallbackProvider` asks the leg that served the call. It's the default for `cacheWriteInput`, in `costUsd` and in meters, so **a meter's `cost` for Anthropic calls that write the cache goes up** unless the table sets `cacheWriteInput`. `Eval` re-prices after the run without the provider, so it stays at `input`.
+- **A fallback chain's closing `finish` splits its usage by model** (`byModel`) when abandoned legs spent something. Each leg is priced at its own model, in `costUsd` and in meters. Before, a meter priced every leg at the answering leg's model.
+- **Server-side only.** An agent run strips `costUsd` from every client frame (`usage`, `message-end`, a tool call's generated-image record) and from what it stores (messages, sub-run transcripts, compaction summaries). `result().usage` (and `AgentTurn.result()`) does carry it.
+
+What to check:
+- Add `cachedInput` for every model whose calls read the prompt cache. Otherwise their `costUsd` is `null`. A meter still prices reads at `input`, which over-counts Anthropic by roughly 10x.
+- If your table covers Anthropic models without `cacheWriteInput`, their metered cost now includes the 1.25x write price. That's the vendor's real bill. Set `cacheWriteInput` if you have a different rate, and in an `Eval`'s pricing to match the run.
+- Don't return `result()` or `turn.result()` whole from a route or MCP tool: pick the fields, because `usage.costUsd` is your cost.
+- If your code matches on a fallback chain's `finish` event exactly, it may now have `byModel`.
+- A provider of your own can declare `cacheWriteFactor(model)`.
+
+# 0.236.2
+
+## A server turn no longer refuses other turns' open questions (#1371)
+
+**Fix (patch version).** A turn started with `startTurn` (text or an `event`) that didn't run parallel refused every open question on the thread, the same as a person moving on with a new message. So a scheduled report or a job's result arriving while the person hadn't answered an approval killed that approval, and the agent asked again on the server turn. Now a server turn leaves other turns' questions open, queued or not, and each one is still answered on its own turn. A person's new message (not parallel) still refuses every open call, as before.
+
+What to check: if you relied on a `startTurn` clearing questions the person never answered, refuse them yourself (answer them with `approve: false`, or `stop` their run).
+
+# 0.236.1
+
+## Two password sign-ups at once no longer answer 500 (#1361)
+
+**Fix (patch version).** Two `POST /auth/sign-up` requests for the same new address (a double submit) both found no user. The second insert broke the unique email, and the request answered 500. Now one creates the account, and the other gets the validation error on `email` ("Email address already exists"), the same answer it would get a moment later. The same applies to an invited sign-up, where the losing request fails earlier, on consuming the invitation the winner already used. Only a failed insert or invitation delete is treated this way, and only when the user exists by then. An `onUserCreated` that throws still fails the request.
+
+The OAuth callback already handled this race (the losing callback signs in once the identity resolves), and a new real-database test now covers it. Magic links only sign in existing users, so they can't race to create one.
+
+What to check: nothing.
+
+# 0.236.0
+
+## useChat lists the replies in progress; native clients keep questions with their turn (#1344)
+
+**New API and a client behaviour change (minor version).**
+
+- `useChat` returns `runs: ChatRun[]`: one entry per reply in progress, a request in flight or a turn waiting on its questions, with a client-side `id` to key it by (a waiting turn keeps it while its answer streams), `status` (`"submitted"`, `"streaming"` or `"awaiting-input"`), `runId` once known and `turn` once known. Match `pending` calls to a reply by `call.turn`. See [Parallel turns](docs/ai-server-turns.md).
+- The `message-start` event carries `turn` (the message's `AgentMessage.turn`) when the run knows it, and the reducer puts it on the streaming message. A streamed reply now has `message.turn` before it finishes.
+- **Kotlin and Swift clients** (`ChatSession`) are turn-aware, like the web hook since 0.232.0:
+  - `PendingToolCall.turn` and `AgentMessage.turn` are new.
+  - An `awaiting-input` for one turn keeps another turn's questions.
+  - An error keeps the questions that name their turn.
+  - Answers alone (`approve`/`answer`) take only the answered turn's cards off `pending`.
+
+What to check:
+
+- **An exhaustive check of `message-start`'s keys** (a test comparing the event with `toEqual`) sees the new `turn`.
+- **A native UI that expected `pending` to empty after answering one card** now keeps another turn's cards. That only happens on servers that run turns side by side. Calls without a `turn` (older servers) behave as before.
+- The conformance fixtures (`client/__fixtures__/reducer.json`) have new cases. A port of the client outside this repo should replay them.
+
+# 0.235.0
+
+## Usage on failed, cut, retried and stopped model calls (#1353)
+
+**New API and behaviour changes (minor version).** See [Calls that don't end normally](docs/ai-usage.md#calls-that-dont-end-normally).
+
+- New `ProviderEvent` `{ type: "usage", usage }`: what a call has used so far, sent while it streams (the Anthropic providers send it on `message_start` and `message_delta`). The `finish` that closes the call replaces it.
+- A run, `generate()` call or compaction summary stopped mid-call now counts what the call had used, **on the Anthropic providers**: `result.usage`, the last message's `usage` and the meter include it, each `FallbackProvider` leg at its own model. Before, a stopped call counted nothing. **OpenAI and Azure OpenAI stream no usage before their last frame, so a stopped call there still counts nothing.**
+- A call cut or broken after some output ends with a `finish` (and an `error`, new `usage` field) carrying what the provider reported so far, instead of zero.
+- `retry` events (`ProviderRetryInfo.usage`, `onProviderRetry`) carry what the dropped attempt used. As before, it is also added to the closing `finish`.
+
+What to check:
+
+- **An exhaustive `switch` on `ProviderEvent`** (a custom provider wrapper, a consumer with a `never` check) needs a `case "usage"`. Passing it on, or ignoring it, are both fine.
+- **Recordings** made from now on contain `usage` events. Recordings made before replay as they did.
+- **Usage totals** go up a little for runs that were stopped or failed halfway: those calls are now counted.
+- **Tests that compare a provider's events with `toEqual`** see the new `usage` events (Anthropic), and `usage` on `error` and `retry`.
+
+# 0.234.0
+
+## The database rate limiter stores keys hashed (#1363)
+
+`DatabaseRateLimiter` now stores each key as its HMAC-SHA256 under the app's `SECRET` (`ratelimit:#<hex>`), not as given. Rate-limit keys usually hold a client address or an email, and the rows stay until their window ends and a prune deletes them. The prefix stays in clear, so `prune()` and `pruneEvery` work as before.
+
+What to check:
+
+- **`SECRET` must be set** wherever the database limiter runs. Without it, a production boot fails, a development boot warns, and every limited call fails ("DatabaseRateLimiter stores its keys hashed with the app's SECRET"). To key with another secret, pass `new DatabaseRateLimiter({ hashKeys: "<secret>" })`. To keep the old behaviour, pass `hashKeys: false`. An empty `hashKeys: ""` is refused.
+- **Test environments without `SECRET`** that exercise the database limiter (integration tests, CI jobs, preview builds) now fail their limited calls. Set a `SECRET` there (any value will do), or build the limiter with `hashKeys: "test"`.
+- **Budgets start again once** on upgrade: the rows are named differently, so the counts already in the table no longer match. A daily quota gives everyone a fresh day. The old rows are pruned as their windows end.
+- **Changing `SECRET`** starts every budget again too.
+- Code that reads `gemi_locks` rows by the limiter's key name finds nothing now. Count through the limiter instead.
+
+The in-memory and Redis drivers are unchanged.
+
+# 0.233.1
+
+## Two email-code verifies at once for a new address no longer answer 500 (#1356)
+
+**Fix (patch version).** Both requests found no user, and the second insert broke the unique email: `UniqueConstraintError` escaped `POST /auth/email-code/verify` as a 500. Now, when creating the user fails and the user exists after all, the request goes on as a sign-in for that user (`isNewUser: false`), and `onUserCreated` runs once. With an issued code the second request is `invalid_code`, as before, since the first one spent it. Only a failed insert is recovered this way: an `onUserCreated` that throws still fails the request.
+
+On SQLite, `UserProvider.transaction` now queues in the process, one transaction after another per connection, as the legacy-session lock already did: the second sign-up's `BEGIN` failed with "cannot start a transaction within a transaction" while the first one's was open. The next one begins at the commit, before the after-commit callbacks, so a listener that signs someone up again doesn't wait on itself. The queue doesn't cover an app's own `Model.transaction` calls in other requests, or several processes on one SQLite file ([#1362](https://github.com/nstfkc/gemi/issues/1362)).
+
+What to check: nothing. An `onUserCreated` that wrote rows outside the user provider's transaction already ran only for the winning request.
+
+# 0.233.0
+
+## Text after the conversation, and a prompt cache that holds across turns (#1345)
+
+**New API and behaviour changes (minor version).** See [Text after the conversation](docs/ai-agent-context.md#text-after-the-conversation) and [Prompt cache key](docs/ai-providers.md#prompt-cache-key).
+
+- New `AgentController.trailingContext(req, { body, context })` (and the `trailingContext` hook, `agent.stream({ trailingContext })`, `PrepareStepResult.trailingContext`): text sent after the last message on every model call of the turn, never stored, outside the cached prefix.
+- The default `promptCacheKey` hashes the agent's own `instructions` and the run's tools, no longer each call's. A turn's `instructions()`, a memory block or a step's `activeTools` no longer change it.
+- On the OpenAI and Azure OpenAI providers with gpt-5 models (and ids gemi doesn't know), a step that narrows its tools (`prepareStep` answering `activeTools`) is sent the full tool list with `tool_choice: allowed_tools`, so the cached prefix holds. Lists with namespaces or tool search, older models and the Anthropic providers still get the narrowed list.
+- New optional `ProviderCapabilities.trailingContext` and `.allowedTools`, and `ProviderStreamParams.trailingContext` and `.allowedTools`.
+- On a provider that can't force a tool (`supportsForcedToolChoice: false`, #1261), the line asking for the tool now goes after the conversation, with the trailing context, instead of at the end of the system prompt.
+- `scriptedProvider` declares `capabilities.trailingContext`, and its calls carry `trailingContext`.
+
+What to check:
+
+- **The first calls after the upgrade** get a new cache key, so the prompt cache starts cold once.
+- **A note you add as a fake message after the conversation** (a system or user message spliced in by `prepareStep`): move it to `trailingContext()`. On Anthropic it took the cache breakpoint, so every call wrote the cache again.
+- **A custom provider** is sent the trailing context as a last user message (carrying the turn's id as `turn`, so it isn't a turn start) unless it declares `capabilities.trailingContext: true` and places `params.trailingContext` itself. It never gets `allowedTools` unless it declares `capabilities.allowedTools: true`.
+- **Tests that compare `capabilities` with `toEqual`**: the built-in providers now include `trailingContext` (and `allowedTools` on OpenAI/Azure), and `FallbackProvider` both fields.
+- **Tests that assert the forced-tool line in `systemPrompt`**: read it from `trailingContext`, or the last message on a provider without the capability.
+- **Recordings of forced steps on Claude Opus 5.5, Sonnet 5.5 or Fable 5.1** made before the upgrade had the line in `systemPrompt`, and now replay as changed. Record them again.
+- **Tests that pin the default `promptCacheKey`** of a call with extra instructions now see the agent-level key.
+
+# 0.232.0
+
+## Answering one turn's question keeps the others open (#1355)
+
+**Behaviour change (minor version).** See [Runs side by side](docs/ai-server-turns.md#runs-side-by-side).
+
+- A request that only answers tool calls (approvals, client tools) now refuses only the unanswered calls of its own turn. Before, it refused every open call in the thread, so answering turn B's question refused the one turn A was waiting on.
+- A stop refuses the stopped run's own open calls, not another turn's.
+- A request of answers alone that matches no open call (the same answer sent twice, a retried submit, an id never asked) now refuses nothing and ends `invalid_tool_result` with no model step. Before, with other calls open, it refused them and the model replied. A sub-agent's answer is matched by its host call (`path[0]`).
+- A new message refuses every open call as before, unless its run is parallel (`ifBusy: "parallel"`, asked by the turn, or started beside a running one): then the other turns' questions stay open. New `AgentStreamParams.keepOtherTurnsOpen` for running the agent yourself.
+
+What to check:
+
+- **A thread can now hold open calls from more than one turn.** The built-in request builders pair a call without a result for the model, as for one still running. A custom provider that rejects a history with an unanswered call has to do the same.
+- **`PendingToolCall.turn`** (new, not signed): the turn that asked the call, on `awaiting-input` frames and `AgentMessage.pending`. Tests comparing pending calls with `toEqual` see the new field.
+- **`useChat`** follows the server: answering a call marks (`answering`) and then drops only the held calls of its turn, an `awaiting-input` frame from one turn keeps another turn's cards, and a new message sent with `ifBusy: "parallel"` keeps the held calls. An answer to another turn's question than the one streaming (sent, attached, re-attached or watched) goes out as `ifBusy: "parallel"` and no longer cuts or stops that stream. A plain new message drops the cards at once, as before; the ones the server left open (the app's `busyPolicy` ran the message beside them) come back when its stream ends. An `error` frame keeps other turns' cards. Calls with no `turn` (an older server, a thread stored before) settle together, as before.
+- `status` is `awaiting-input` whenever a card is held, as documented, so with parallel turns it can say `awaiting-input` while another turn's reply streams. A single-turn chat is unchanged: a new message drops the card and the status is `submitted`. A UI that disabled every card while any `answering` is set still works; it can now disable per card (`call.answering`).
+- **Kotlin and Swift clients** still drop every held call when one is answered: in an open chat, answering one turn's question hides the other turns' until the thread is read again (a reload, or `watch`). They follow in a later release.
+- Threads without parallel turns behave as before: their open calls all belong to one turn.
+
+# 0.231.0
+
+## A scripted provider for agent tests (#1343)
+
+**New API (minor version), no behaviour change.** See [AI Scripted Provider](docs/ai-scripted-provider.md).
+
+- `scriptedProvider(steps | { [agent]: steps }, { exhausted? })` in `gemi/ai/testing`: answers each model call with the next step of its agent's script (text, tool calls, structured output, an error, or a function of the call). `calls`, `callsOf(name)` and `assertDone()`. A call past its script, or from an agent the scripts don't name, fails with a `ScriptedProviderError` naming the agent, the call and its turn. `NO_AGENT` keys the script for calls no agent makes (`generate()`, compaction); `{ error: { code, message, retryable } }` fails with exactly that error.
+- `turnOf(messages)` in `gemi/ai/testing`: the user turn a call answers, grouped as `splitTurns` groups.
+- `ProviderStreamParams.agent`: `{ name, depth }` of the agent making the call. A custom provider can ignore it; it is not sent to the model, and `RecordingProvider` neither records nor matches it, so existing recordings replay as before.
+
+What to check:
+
+- **A custom provider that forwards every field of `ProviderStreamParams` into its request body** would now send `agent` too. Drop it there, as with `signal`.
+
+# 0.230.0
+
+## Every message names its turn (#1339)
+
+**New API and behaviour changes (minor version).** See [Which turn a message belongs to](docs/ai-server-turns.md#which-turn-a-message-belongs-to).
+
+- New `AgentMessage.turn`: the id of the user message that started the turn a message answers, written on every message a run writes. A new message's `turn` is its own id. A turn that only answers tool calls (or a bare continuation) carries on the turn that asked them, even when other turns were stored since.
+- `turnStarts`, `splitTurns`, `contextWindow` and compaction group by `turn` when a message has it. With runs side by side (`ifBusy: "parallel"`), a reply stored after another run's messages now goes with its own question, and a cut never keeps it without that question. Messages stored without `turn` are read as before.
+- New `AgentRun.turn` and `ctx.turn` in the controller's hooks: `{ id, continues?, answers? }`.
+- `busyPolicy`'s `running[]` gains `messageId` (the run's turn id) and `body` (the `Body` the request that started it carried).
+- `maxThreadRuns` may answer `{ max, overflow: "queue" | "reject" }`. With `"queue"`, a parallel turn past `max` waits until one of the runs ends, then starts, instead of answering `429 too_many_runs`. A bare number refuses, as before.
+- `AgentMessage.joined` is deprecated. It is still written on a joined message, with the same value as `turn`. Read `turn`; `joined` goes in a later minor version.
+
+What to check:
+
+- **Messages from a run's `inbox`** (`AgentJobs.message`, #1222) are now part of the run's turn: they are no longer turn starts. A `contextWindow` with `maxTurns` counts fewer turns on a thread that had them, and keeps a little more. Files a tool showed carry the turn that showed them as well.
+- **Code that groups messages itself** by "a user message starts a turn" mis-groups parallel runs. Use `splitTurns`, or group by `message.turn ?? <the legacy rule>`.
+- **Code that reads `message.joined`**: read `message.turn` instead, which every message has, not only joined ones. A joined message has both, with the same value.
+- **A `maxThreadRuns` override that calls `super.maxThreadRuns()`** now gets `ThreadRunLimit` (`number | { max, overflow }`) back, not `number`. The default still answers a number.
+- **Hand-built test objects** stop type-checking: `AgentHookContext` now requires `turn`, and `AgentRunningTurn` (each `running[]` entry `busyPolicy` gets) requires `messageId` and `body`. Add them (`turn: undefined`, `messageId: undefined`, `body: undefined` is enough). `AgentRun.turn` is optional, so a hand-written `AgentRun` still type-checks.
+- **`maxThreadRuns` answers are now checked**: anything but a positive whole number, `Infinity` or `{ max, overflow: "queue" | "reject" }` fails the turn with a `TypeError`. Before, a `NaN` silently turned the limit off.
+- **A store that keeps messages in its own columns** (not the built-in stores, which store the message as JSON) should keep `turn`, or every message it loads falls back to the legacy rule.
+
+# 0.229.0
+
+## A database rate limiter (#1341)
+
+**New API (minor version). Nothing to change in an existing app**, but see the boot warning below. See [The database driver](docs/middleware.md#the-database-driver).
+
+- New `DatabaseRateLimiter` in `gemi/services`: a rate-limiter driver that counts in the app's database (the `gemi_locks` table, which has to exist), so budgets survive deploys and are shared by every instance. It counts a fixed window. Options: `table`, `prefix` (default `ratelimit:`), `store`, `pruneEvery` (default 1000) and `pruneBatch` (default 1000).
+- Ended windows are deleted as it goes: every `pruneEvery` calls, up to `pruneBatch` rows under the limiter's prefix, in the background. `limiter.prune()` does the same on demand, for a cron job.
+- `RateLimiter.consume(key, { limit, window, cost })` already took `cost`. The database driver honours it in whole units, refuses a `cost` above the limit, and always passes a `cost` of `0`.
+- `LockStore.hit(name, limit, windowMs, cost?)` takes an optional `cost` (default `1`) and answers the window's `count`. On Postgres and SQLite it is now one upsert instead of three statements, which the queue's and workflows' throttles also use. New optional `LockStore.pruneWindows(prefix, batch?)`, on both built-in stores. A custom `LockStore` keeps working.
+- In production, gemi logs a warning at boot when the queue driver is the database one (`"database"`, a `DatabaseQueueDriver`, or a function that builds one) and no rate-limiter `driver` is set. Each process that boots the app logs it once.
+- Shared driver contract tests run against the in-memory driver and the database driver on SQLite, Postgres and MySQL, the last two in CI's `queue-databases` job.
+
+What to check:
+
+- **The new boot warning.** An app on the database queue that sets no `ratelimiter` driver now logs one line per process at boot in production. Set `driver: new DatabaseRateLimiter()` (or `RedisRateLimiter`), or `new InMemoryRateLimiter()` to keep in-memory limits on purpose, to silence it.
+
+Also in this release, follow-ups to 0.228.0's test defaults:
+
+- Under vitest, a skipped schedule prints one line on stderr, once per test file that boots an app with cron jobs.
+- Under Bun, the provider guard counts any `fetch` or `WebSocket` that is not Bun's own as stubbed, so an MSW server started in a vitest setup file (before gemi loads) is let through as well. So is a `fetch` an APM or error tracker wrapped in a test setup file, whose calls then go out. Call `server.listen({ onUnhandledRequest: "error" })`: MSW's default sends an unmatched request on to the network.
+- The docs now say that a server a test spawns inherits `VITEST`, and so skips the schedule and refuses real model calls.
+
+# 0.228.0
+
+## Tests do not start the schedule or reach real model providers (#1342)
+
+**Behaviour change (minor version).** See [What a test process does not do](docs/testing.md#what-a-test-process-does-not-do).
+
+- Under vitest (`VITEST` is set), the cron schedule does not start unless `GEMI_SCHEDULE=1`. Jobs are still discovered and listed in `app(Scheduler).jobs`. `GEMI_NO_SCHEDULE=1` still turns the schedule off everywhere, and wins.
+- Under vitest, the built-in providers (OpenAI, Azure OpenAI, Anthropic, Azure Anthropic, images, realtime and its sideband socket) refuse to send a request unless `GEMI_AI_LIVE=1`. The request fails before it is sent, with `LiveModelCallRefusedError`, and is not retried. A provider's own `fetchImpl`, a stubbed global `fetch` or `WebSocket`, and a provider pointed at `localhost`, `127.0.0.1` or `::1` are let through.
+- Nothing changes outside vitest.
+
+What to check:
+
+- **Tests that relied on cron jobs ticking** in the test process now see none. Run the job's `callback` by hand, or set `GEMI_SCHEDULE=1` for those tests (`vi.stubEnv` before the app boots).
+- **Tests that made real model calls** now fail with a `provider_error` that names `GEMI_AI_LIVE`. Give those agents a fake provider. A live suite that should call the real API sets `GEMI_AI_LIVE=1` in its script or its vitest `env`.
+- **Tests that mock the network with a library that patches `fetch` in place** (MSW, say) are let through as stubbed. Make sure the library refuses unhandled requests, or a provider call can still leave the process.
+
+# 0.227.0
+
+## Rate limits count an IPv6 client by its /64 (#1340)
+
+**Behaviour change (minor version).** See [The client's address](docs/middleware.md#the-clients-address).
+
+- New `clientAddress(req, { ipv6Prefix = 64 })` in `gemi/http`: `clientIp(req)` with an IPv6 address cut to its first `ipv6Prefix` bits (`2001:db8:1:2::/64`) and an IPv4-mapped address (`::ffff:203.0.113.7`) given as its IPv4 address. IPv4 addresses and anything that is not an address are answered unchanged.
+- It is now the default key of `RateLimitMiddleware`, of the email-code, magic-link and password per-IP limits (`requestLimit`, `verifyLimit`, `passwordLimits`), and of the MCP endpoint's failed-credential and OAuth registration budgets. `broadcast.maxConnectionsPerIp` counts an IPv6 client by its /64 too. One host is usually given a whole /64, and before this it got a fresh budget each time it changed address inside it.
+- `clientIp(req)` is unchanged: the exact address, for logs.
+
+What to check:
+
+- **Existing counters for IPv6 and IPv4-mapped clients reset once** on deploy, since their keys change. IPv4 keys are the same as before.
+- **Clients that share a /64 now share a budget.** That is usually one household or one host, but some networks put many customers in one /64 (some mobile carriers, a shared office network). If a route's limit (or `broadcast.maxConnectionsPerIp`) is tight enough for that to matter, raise it, or key it on a session, user or API key with `configure({ key })`.
+- **Your own limit keys** built from `clientIp(req)` (a `configure({ key })`, a `RateLimiter.consume` call, a `runLimitKey`) still use the full address. Switch them to `clientAddress(req)` to get the /64 grouping.
+
+# 0.226.0
+
+## Join the running turn, or run turns side by side on one thread
+
+**New API and one behaviour change (minor version).** See [A thread that is busy](docs/ai-server-turns.md#a-thread-that-is-busy).
+
+- `ifBusy` takes two more values, on `startTurn` and now from the chat (`useChat({ ifBusy })` or `sendMessage(text, { ifBusy })`):
+  - `"join"`: the message joins the running turn and the run reads it at its next step. It is stored in arrival order with `message.joined` set to the id of the message that started the turn, and it is not a turn start for `contextWindow` or `splitTurns`. A run that ends before it reads the message (last step, error, supersede, approval) answers it with a turn of its own after, on the same response stream; a stop drops it; a refused second try stores it and reports an `error` frame (and `startTurn`'s `result()` rejects). `AgentTurn.joined` says whether `startTurn` joined.
+  - `"parallel"`: a second run starts beside the first, with its own `runId` and stream. Each run reads the thread as it was when it started, plus its own messages. A thread takes at most `maxThreadRuns` runs at once (default 3, `429 too_many_runs` past it), and each run counts against `maxConcurrentRuns`.
+- New protected controller methods, also accepted as hooks: `busyPolicy(req, { threadId, running, requested, source, turn, body, owner })` decides per message on a busy thread, and `maxThreadRuns(req, { threadId, owner, body })` sets the per-thread limit. The default `busyPolicy` answers the request's `ifBusy`, `"supersede"` when there is none, so nothing changes until a request or the hook asks for more.
+- `AgentRun.join(turn)` (optional on the interface) adds a message to a running run; it answers `null` once the run can no longer take one.
+- `MemoryLiveRuns` gains `running({ threadId })` (every run going on the thread, oldest first) and `threadOf(runId)`. `attach` with a `runId` attaches to that run, `watch` announces each run going on the thread, and `stop` with only a `threadId` stops every run on it the caller may stop.
+- `useChat` follows several runs at once: each reply finishes on its own, `status` stays `"streaming"` until the last ends, and `stop()` stops them all. The reducer gains `applyRunFrame`, `markAllAborted`, `liveRunIds` and `runCursor` for clients that apply frames themselves.
+- New exported types: `AgentClientBusyPolicy`, `AgentRunningTurn`, `AgentRunningTurnMessage`, `BusyPolicyParams`, `AgentJoinTurn`, `AgentRunJoin`, `LiveRunInfo`, `ChatBusyPolicy`.
+
+What to check:
+
+- **`useChat({ watch: true })`:** a run announced while the chat streams its own is now attached at once, beside it, instead of once the chat's run ends. A UI that shows one streaming reply at a time can see two.
+- **A request body field named `ifBusy`** is now read by the controller and is no longer passed through as part of `body`. A value other than `"supersede"`, `"queue"`, `"join"` or `"parallel"` answers `400 invalid_request`. Rename an app field of that name.
+- **`reattach()` with parallel runs** resumes the one run the chat was following, not every run. A chat that uses `"parallel"` and should recover all replies after a dropped connection needs `watch: true`: the watch stream announces every run going each time it connects.
+
+# 0.225.2
+
+## `gemi/email` loads in a happy-dom test (#1336)
+
+**Fix (patch version). Nothing to change in an existing app.**
+
+- `open`, which `EMAIL_DEBUG` uses to show a written mail, is no longer bundled into `gemi/email`, and it is imported only when a mail is opened. Bundled, its `node:url` was written as a bare `url`, and a test under happy-dom (or jsdom) that reached `gemi/email`, through a service or a model that sends mail, resolved that to the npm `url` polyfill and failed at import with `fileURLToPath is not a function`.
+
+# 0.225.1
+
+## A tool call that runs away in white space ends at once (#1334)
+
+**Fix (patch version). Nothing to change in an existing app.** See [Timeouts](docs/ai-providers.md#timeouts).
+
+- New provider option `maxToolArgumentWhitespace` (default 1 000, `0` turns it off) on every provider that streams tool arguments: OpenAI, Azure OpenAI, Anthropic and Azure Anthropic. When a tool call's arguments end in a longer run of white space outside strings, the call ends at once instead of streaming until `streamMaxDurationMs`.
+- Arguments that are already whole JSON: the call is finished as written (trimmed) and the answer ends with finish reason `stop`, with the usage the stream had reported so far (zeros on the OpenAI and Azure OpenAI streams, which report usage only at their end).
+- Arguments that are not: the call is cut like one past `maxToolArgumentChars`. It is retried under `maxRetries`, then fails the run with `toolArgumentsTooLong` or, under `onToolArgumentsTooLong: { toolError: n }`, goes back to the model as that tool's error. `ToolArgumentsTooLong` and `ToolArgumentsTooLongError` gain an optional `whitespace` field (the length of the run), and the error message names `maxToolArgumentWhitespace`.
+- Either way one warning is logged (`Log.warning`, or `console.warn` outside an app).
+- An app that wraps a provider to stop such streams itself can remove the wrapper.
+
+# 0.225.0
+
+## Prefilled queries and invalidation by key (#1329)
+
+**New API (minor version). Nothing to change in an existing app.** See [Data the handler already has](docs/data-fetching.md#data-the-handler-already-has-queryprefill) and [Saying what a mutation changes](docs/data-fetching.md#saying-what-a-mutation-changes-invalidates).
+
+- `Query.prefill(path, options, data)` in a view or layout handler hands the page data the handler already resolved, under the query's key. The client's `useQuery` with the same path, params and search renders it during SSR and hydrates it with no request. The route's handler is not run.
+- `invalidates` on `useMutation`, `usePost`/`usePut`/`usePatch`/`useDelete` and `useUpload` names the queries a successful mutation makes out of date: a path (`"/posts"`, every search variant), one variant (`"/posts?status=open"`) or a prefix (`"/posts/*"`). Mounted readers refetch, the rest are marked stale.
+- `Query.invalidate(...keys)` in an API handler names them from the server, in the `x-gemi-invalidate` response header. The mutation hooks honour it on every answer. A proxy or CORS setup that filters response headers has to let it through (same-origin `/api` requests need nothing).
+- `useInvalidate()` does the same from anywhere on the client.
+- Code that builds a `QueryManagerContext` value by hand needs the new `allResources` member.
+
+# 0.224.0
+
+## API path parameters are decoded once (#1306)
+
+**Behaviour change (minor version).** API handlers, including those invoked through MCP,
+now receive decoded values in `req.params`. For `/notes/:id`, a request ending in
+`a%2Fb` gives the handler `a/b`. Gemi matches the route before decoding. A malformed
+escape in a matched parameter returns 404.
+
+- Remove manual `decodeURIComponent(req.params.x)` calls. For a literal ID of
+  `100%25`, Gemi already turns the wire value `100%2525` back into `100%25`.
+  Another decode changes the ID to `100%`. Calling the decoder on a bare `%`
+  can throw a `URIError`.
+- Check handlers that use a parameter as a filesystem path or an S3 key. Decoded
+  values can contain `/` and `..`. Validate the resulting path or key against
+  the directory or prefix the caller may access. With the local filesystem driver,
+  stream routes return 404 for names containing a NUL byte or resolving outside
+  the storage folder.
+- View loaders and client-side navigation still receive raw captures. A view at
+  `/notes/:id` sees `a%2Fb` for the same ID. [View routing follow-up](https://github.com/nstfkc/gemi/issues/1322).
+
+# 0.223.0
+
+## Concurrency limits read at claim time, across processes, first come first served, and for whole workflows (#1319, #987)
+
+**New API and behaviour changes (minor version).** See [Concurrency limits](docs/jobs-and-queues.md#concurrency-limits--concurrency) and [Workflows: concurrency](docs/workflows.md#concurrency).
+
+- `Job.concurrency(...args)` may be `async` and may return a list of `{ key, limit }`. It is called each time the job is admitted, so the limit can come from config or the database. A list is taken in order, and all of it is needed.
+- `Workflow.concurrency(...args)` (the `run` arguments after `step`): one slot held for the whole workflow, from its first step until it ends or is paused. `onCancel` runs without one.
+- Each key has a line, served first come first served. A job or workflow without a slot is parked: back to waiting, holding nothing, made due as soon as a slot frees. It no longer polls every `pollInterval`.
+- The database driver keeps the lines in a new table, `gemi_job_slots` (`<table>_slots` beside another jobs table, or the `slotTable` option). The memory driver keeps them per process.
+- New exported types: `JobConcurrencyResult`, `SlotLimit`, `SlotRequest`. `QueueDriver` gains optional `acquireSlots` and `releaseSlots`.
+
+What to check:
+
+- **Database driver, if any job or workflow declares `concurrency`:** add the `GemiJobSlot` model from the docs and migrate, or call `driver.createTable()`. Until then such a job fails its attempt with an error that names the table.
+- **Rolling deploys:** old processes count slots as locks in `gemi_locks` and new ones in `gemi_job_slots`, so while both run, a key can run up to twice its limit. Locks left over in `gemi_locks` (`gemi:concurrency:*`) expire on their own.
+- **`limit: 0` now holds every job of the key.** Before, it meant no limit.
+- **A key longer than 191 characters, a limit that isn't a whole number, or a key repeated in one list** now fails the attempt with a message that says so.
+- **A throw from `concurrency` or `throttle`** now fails the attempt like a throw from `run` (with `onFail`, retries and dead letters). It used to escape the queue's loop.
+- **A custom `QueueDriver`** keeps the old lock-based job concurrency until it implements `acquireSlots` and `releaseSlots`. A workflow with `concurrency` fails on such a driver.
+
+# 0.222.1
+
+## `worker = true` jobs run again (#1318)
+
+**Fix (patch version).** See [Worker-thread jobs](docs/jobs-and-queues.md#worker-thread-jobs--worker--true).
+
+A `worker = true` job used to hang: its thread imported `app/bootstrap.ts` (`dist/server/bootstrap.mjs` in production), which no template has and no build emitted, and a thread that failed to load never settled the job. Now:
+
+- The thread boots from `app/kernel/Kernel.ts` when the app has no `app/bootstrap.ts`. An app that has one keeps using it, and `gemi build` now emits `dist/server/bootstrap.mjs` from it.
+- A thread that fails to load or throws outside the job fails the attempt, and the thread is ended after every job.
+- `run` gets its arguments spread (`run(a, b)`), as on the main thread. It used to get them as one array (`run([a, b])`).
+- `QueueManager.dispatchJob(name, args)` throws for a name nothing is registered under, instead of returning `undefined`.
+
+What to check:
+
+- **Breaking for every app with `worker = true` jobs, even though this is a patch release.** `run` now gets its arguments spread, as on the main thread. Before, it got the whole argument list as one array, so a worker job that ran (through an app's own `app/bootstrap.ts`) had to unpack it. Rewrite such a job to take its arguments as declared:
+
+  ```ts
+  // Dispatched as ResizeImage.dispatch(imageId, 800)
+
+  // Before 0.222.1: the thread passed the list as one array.
+  class ResizeImage extends Job {
+    static name = "ResizeImage";
+    worker = true;
+    run(args: [string, number]) {
+      const [imageId, width] = args;
+    }
+  }
+
+  // From 0.222.1: spread, like every other job.
+  class ResizeImage extends Job {
+    static name = "ResizeImage";
+    worker = true;
+    run(imageId: string, width: number) {}
+  }
+  ```
+
+  Jobs without `worker = true` are not affected. Queued listeners with `worker = true` accept both shapes and need nothing.
+
+# 0.222.0
+
+## Pause, resume, and control over `step.each` (#1309)
+
+**New API (minor version).** See [Pausing](docs/workflows.md#pausing) and [`step.each`](docs/workflows.md#stepeachkey-options-fn-long-lists-item-by-item).
+
+- `Workflow.pause(id)` and `Workflow.resume(id)`. A new workflow status, `paused`: no new step starts, a `step.each` lets its items in flight finish, and the workflow holds no queue slot until it is resumed. It can still be cancelled.
+- `step.each` options:
+  - `throttle: { key, limit, window }` (or a list): at most `limit` items start per window, across processes, in the queue's lock store.
+  - `transaction: true`: each item runs in an ORM transaction that also records its end (database driver on Postgres or MySQL; elsewhere it runs without one and warns once).
+  - `chunk: n`: `fn` gets up to `n` inputs at once and a `ChunkContext` (`items`, `skip(position, reason, data?)`, `release`).
+  - `maxFailures: n | { ratio, after? }`: fails the step, with a `StepFailedError` whose new `summary` field holds the summary.
+- `ctx.release(delayMs)` on `ItemContext`: puts the item back without using an attempt, and holds the step for that long.
+- New types: `ChunkContext`, `EachThrottle`. `WorkflowStore` gains an optional `transaction(fn)` and an `UpdateOptions.joinTransaction`, for custom stores.
+
+What to check:
+
+- **Code that switches over `WorkflowRunStatus`** (or `useWorkflow`'s `status`): there is a new value, `paused`. It is not final: `workflowEnded("paused")` is `false`.
+- **`throttle` on the database driver** counts in the `gemi_locks` table, as job throttles do: create it (the `GemiLock` model, or the lock store's `createTable()`) if the app has not yet.
+# 0.221.0
+
+## CORS for api routes and island assets in sandboxed frames (#913, #1311)
+
+**New API (minor version).** See [Routing: CORS for API routes](docs/routing.md#cors-for-api-routes) and [Static views: embedding in a sandboxed frame](docs/static-views-and-islands.md#embedding-in-a-sandboxed-frame).
+
+- `.cors(policy)` on an api route (`this.get/post/...`, `this.file`, `this.stream`, `this.proxy`) and `cors = policy` on an `ApiRouter` (covering its routes and the routers it mounts, `this.agent()` included). `CorsPolicy` is `{ origins: "*" | origin | origin[], methods?, headers?, exposeHeaders?, credentials?, maxAge? }`, exported from `gemi/http`. With one, gemi answers the route's preflight itself (before any middleware) and puts the CORS headers on every response it sends, middleware refusals included. `false` turns an inherited policy off. Opt-in only: nothing changes for a route without a policy.
+- `Origin: null` (a sandboxed frame) is admitted by `"*"` or `"null"` in a list, and never gets `Access-Control-Allow-Credentials`. `credentials: true` with `"*"` or `"null"` is refused when the routes are built. Authenticate such callers with a signed token in a header or the body.
+- `route.view.assetCors` (and a `route.domains` group's `view.assetCors`), default `false`: `true` sends the build's `/assets/*` files (and asset-fallback files) with `Access-Control-Allow-Origin: *` on those hosts, so islands hydrate in a sandboxed frame. `App.staticFiles()` answers `assetCors` too.
+- In `gemi dev`, `/refresh.js` and the dev entry are always sent with `Access-Control-Allow-Origin: *`.
+
+What to check:
+
+- `CorsMiddleware` no longer sends `Access-Control-Allow-Credentials` to `Origin: null`, even under an explicit `"null"` key. If you relied on that, move the caller to a token.
+- A test that compares `app.staticFiles(req)` with `toEqual` now sees an `assetCors` key.
+
+## Expiring agent threads (#1312)
+
+**New API (minor version).** See [AI Thread Store: expiring threads](docs/ai-thread-store.md#expiring-threads).
+
+- `new DatabaseAgentStore(connection, { ttlMs, slidingTtl? })`: threads expire `ttlMs` after creation (or after their last append with `slidingTtl: true`). `createThread({ ttlMs })` sets one thread's (`null` keeps it), and `createThread({ expiresAt })` a fixed time. An expired thread is `null` from `loadThread` and `getThread` (the controller answers 404), left out of `listThreads`, and refused by `appendMessages`.
+- `store.sweepExpired({ now?, limit? })` deletes expired threads with their messages and summaries and answers `{ deleted }`. Run it from a `CronJob` next to `sweepAttachments()`.
+- `MemoryAgentStore` takes the same `createThread({ ttlMs, expiresAt })`, drops an expired thread as soon as it is read, has `sweepExpired()`, and gains `slidingTtl` (default `true`, as before).
+- New exported types `CreateThreadParams` and `ThreadSweepResult`. `AgentStore.createThread` takes `CreateThreadParams`. `AgentThreadRecord.expiresAt` is set on a store with `ttlMs`.
+
+What to check:
+
+- **Only if you set `ttlMs` on a `DatabaseAgentStore`:** add `expiresAt BigInt? @map("expires_at")`, `ttlMs BigInt? @map("ttl_ms")` and `@@index([expiresAt])` to `GemiAgentThread` and migrate, or call `store.addExpiryColumns()` (`createTable()` does). A store without `ttlMs` never reads these columns. Threads created before have no expiry.
+- A custom `AgentStore` still compiles. It can ignore the new `createThread` fields or refuse them.
+- `MemoryAgentStore` now treats a thread as expired at exactly `ttlMs` after its last read or write, instead of one millisecond later.
+
+# 0.220.0
+
+## Item sources: `step.source` and `ItemSource` (#1309)
+
+**New API (minor version).** See [Item sources](docs/workflows.md#item-sources-stepsource-and-itemsource).
+
+- `step.source(key, fn, options?)` writes the list `fn` returns (an array, or any iterable or async iterable) to an item source once, 500 items per insert, and returns `SourceRef<T>` (`{ id, count }`). It is deleted with the workflow when it is pruned.
+- `step.each(key, { source, ... }, fn)` takes a source in place of `count` and `item`, and reads it a window at a time.
+- `ItemSource.write(id, items)`, `read(id, index)`, `readRange(id, from, to)`, `delete(id)` and `prune(olderThan)` in `gemi/services`, for lists written outside a workflow, such as an upload parsed in its request. Each item is JSON, at most 64 KB (`ITEM_SOURCE_ITEM_LIMIT`).
+- New types: `SourceRef`, `ItemSourceInput`, `StepEachInput`. `StepEachOptions` is now `StepEachInput & { … }`: `{ count, item }` or `{ source }`.
+
+What to check:
+
+- **Database queue driver, only if you use item sources:** add the `GemiWorkflowSource` model from [the workflow tables](docs/workflows.md#the-workflow-tables) and migrate (or call `driver.createTable()`). A driver on another jobs table uses `<table>_workflow_sources`, or the new `workflowSourceTable` option. `prune` skips the table while it does not exist.
+
+# 0.219.0
+
+## Following a workflow: `Workflow.stream` and `useWorkflow` (#1309)
+
+**New API (minor version).** See [Following a workflow](docs/workflows.md#following-a-workflow-workflowstream-and-useworkflow).
+
+- Every change to a workflow is published to the change feed channel `gemi:workflow:<id>` (`Workflow.channel(id)`): a `WorkflowUpdate` (the `Workflow.find` status without `args` and `result`), at most one per workflow every 250 ms, the last change always included.
+- `Workflow.stream(req, id, options?)` (SSE), `Workflow.cursor(id)` and `Workflow.subscribe(id, { signal? })` on the server; `useWorkflow(route, { params }, { initial?, cursor?, enabled?, pauseWhenHidden?, onReset? })` in `gemi/client`, returning `{ workflow, status, error }`.
+- New exports: `WorkflowUpdate` (both), `workflowEnded` (`gemi/services`), `UseWorkflowConfig`, `WorkflowStepStatus` and `EachProgress` (`gemi/client`). `WorkflowStatus` is now `WorkflowUpdate & { args, result }`: the same fields as before.
+
+What to check:
+
+- Workflows now write to the application's change feed. On the feed's database driver that is one row per publish (at most four a second per running workflow), pruned like any other change; nothing else changes.
+
+# 0.218.0
+
+## `step.each`: long lists in a workflow, item by item (#1309)
+
+**New API (minor version).** See [Workflows: `step.each`](docs/workflows.md#stepeachkey-options-fn-long-lists-item-by-item).
+
+- `step.each(key, { count, item(index), key?, concurrency?, attempts?, backoff?, timeout?, tickBudget?, progress? }, fn)` works through `count` items: `item(index)` produces each input when its turn comes (the list is never held in memory), and `fn(input, ctx)` handles it. It returns an `EachSummary` (`total`, `done`, `succeeded`, `skipped`, `failed`, the first 100 `problems`, `moreProblems`).
+- The step keeps a cursor plus a row per item that is in flight, waiting for a retry, failed or skipped; an item that succeeded leaves no row. Items retry on their own without holding up the list, an item out of attempts is recorded as `failed` without failing the step, and `ctx.skip(reason, data?)` records a skip. A tick works for at most `tickBudget` (30 s) and the next tick goes on from the cursor; after a crash or deploy only the items that were in flight run again, as their next attempt. `ctx.idempotencyKey` is `<workflow id>:<step key>:<item key>`.
+- `Workflow.find(id)`: a `step.each` step has `status: "iterating"` while it runs, plus `progress` and `items: { total, done, succeeded, skipped, failed }`; the workflow's `progress` is the step's share done (`progress: false` turns that off). `Workflow.items(id, key, { status?, after?, limit? })` pages through the failed and skipped items.
+- New types: `StepEachOptions`, `ItemContext`, `EachSummary`, `EachProgress`, `EachProblem`, `ItemRecord`, `ItemRunStatus`. `StepRunStatus` gains `"iterating"`.
+- On the memory queue driver `step.each` works, and warns once in production that nothing survives a restart.
+
+What to check:
+
+- **Database queue driver, only if you use `step.each`:** add the `GemiWorkflowItem` model from [the workflow tables](docs/workflows.md#the-workflow-tables) and migrate (or call `driver.createTable()`). Until it exists, `step.each` fails with an error that names the table; nothing else needs it, and `prune` skips it. A driver on another jobs table uses `<table>_workflow_items`, or the new `workflowItemTable` option.
+- A custom `WorkflowStore` keeps working; it supports `step.each` once it implements `listItems` and the `items` parts of `update` (the snapshot's `items`, the change's `items`).
+
+# 0.217.0
+
+## Short-lived attachments, and deleting provider files (#1307, #1165)
+
+**New API (minor version).** See [Short-lived attachments](docs/ai-controller-hooks.md#short-lived-attachments) and [AI providers](docs/ai-providers.md#deleting-an-uploaded-file).
+
+- `AgentController.attachmentRetention(req, { route, threadId, body })` (also a hook) answers `"turn"`, `{ ttlMs }` or `null` (the default, which keeps everything as before). `"turn"` deletes a turn's uploads and the files its tools made, from `Storage` and from the provider, once the turn has completed. `{ ttlMs }` stops them resolving after that time.
+- `AgentController.sweepAttachments({ now?, limit? })` deletes expired attachments and short-lived provider-only uploads, for a cron. `turnAttachmentMaxAgeMs` (one hour) is how long a `"turn"` upload waits for its turn.
+- `AgentProvider.deleteFile?(fileId)`, implemented by `OpenAIProvider`, `AzureOpenAIProvider`, `AnthropicProvider` and `FallbackProvider` (first leg). A 404 counts as deleted.
+- Optional store methods: `AttachmentStore.delete` / `expired`, `FileOwners.delete` / `expired`, `AttachmentStorage.delete`. The in-memory defaults implement them. `Attachment` and `FileOwnerRecord` gain `expiresAt` and `deleteAfterTurn`. `ScopedAttachments.withLifetime()` is new, and `ScopedAttachments.get` treats an attachment past `expiresAt` as not found.
+
+What to check:
+
+- Nothing changes unless a controller answers `attachmentRetention`. If yours does and uses custom stores, implement the store methods above, or the deletions are reported as failures through `reportHookFailure`.
+- A class that `implements AgentProvider` (rather than extending it) still compiles: `deleteFile` is optional.
+
+# 0.216.0
+
+## Provider error type and code on the server-side run failure (#1302)
+
+**New API (minor version).** See [AI providers](docs/ai-providers.md).
+
+- New exported type `ProviderErrorDetail` (`status`, `requestId`, `providerType`, `providerCode`, `providerParam`). The last three come from the provider error body's `type`, `code` and `param` (Azure: `innererror.code` wins).
+- These fields now ride on every server-side failure: `AgentRunFailure` (`result().error`), `AgentController.onError`, `onProviderRetry`, `AgentRunError`, `generate()` errors, `ErrorRedactionInfo.failure` and `fallbackOn`'s `failure`, including streamed Anthropic `error` frames and OpenAI/Azure `error` / `response.failed` events.
+- `AgentController.onError` is now typed `AgentRunFailure`; overrides declaring `AgentError` still compile.
+
+What to check:
+
+- Nothing on the client changes: `normalizeProviderError()` and the stream's error frame keep their shape, and the new fields never reach a client.
+
+## Preserve boolean tags and diagnose missing HTTP route outputs (#1297)
+
+- HTTP types keep literal `true` / `false` (also nullable and optional), so a response like `{ ok: true, data } | { ok: false, error }` is modelled as a tagged union on `ok`.
+- A web RPC route missing from the raw-output map is named in a warning and falls back to raw JSON.
+- Apps on an older router that exposes only the web RPC types are extracted again, with a warning when a null response is ambiguous.
+
+# 0.215.0
+
+## Connection providers for publishing: Facebook Pages, LinkedIn, TikTok, YouTube, X (#1299)
+
+**New API (minor version).** See [Social connections](docs/social-connections.md).
+
+- `FacebookConnectionProvider` (with `pages(connection)` and `FacebookPage`), `LinkedInConnectionProvider` (with `organizations(connection)`), `TikTokConnectionProvider`, `YouTubeConnectionProvider` and `XConnectionProvider`, exported from `gemi/services`. Each reads the account at connect time and hands `onConnected` a typed profile (`ConnectedAccountProfile`: `id`, `name`, `username`, `avatarUrl`), also readable later with `provider.profile(connection)`.
+- `OAuthConnectionProvider` options `clientIdParam` (default `"client_id"`) and `revokeTokenHint` (default `"refresh_token"`, the behaviour so far).
+- New `OAuthConnectionErrorCode`: `"request_failed"`.
+
+What to check:
+
+- A token endpoint that answers **HTTP 200 with an OAuth `error`** (and no token) is now reported with `status: 400` instead of `200`, so a refused refresh marks the connection `needs_reconnect` as a 400 would. Code that matched `status === 200` on `exchange_failed` / `refresh_failed` should match the `providerError` instead.
+
+# 0.214.0
+
+## Bun 1.4.4, and a swallowed failure rejects `Model.transaction` on Postgres (#1295)
+
+**Behaviour change (minor version).** gemi is tested on Bun 1.3.14 and 1.4.4.
+
+- On Postgres, a statement that fails inside `Model.transaction` (or `DB.transaction`) aborts the transaction. Code that catches the error and returns normally used to get a resolved transaction on Bun 1.4.2 and earlier, even though its `COMMIT` had been a rollback: nothing was written, and `afterCommit` work still ran. The transaction now rejects ("current transaction is aborted…") on every Bun version. Bun 1.4.3 and later already rejected here, with `ERR_POSTGRES_COMMIT_ROLLED_BACK`.
+- Wrapping the statement that may fail in a nested `Model.transaction` (a savepoint) still recovers, as before.
+
+What to check:
+
+- Postgres code that catches an ORM or `DB` error inside a transaction and keeps going. It was losing its writes before; now it fails. Put the statement that may fail in a nested `Model.transaction`.
+- On Bun 1.4.4, a raw `DB.query` that binds a `Date` to a *text* parameter on Postgres stores ISO 8601 (it was `Date#toString()`), and on SQLite Bun refuses a plain object as a parameter (since 1.4.0). ORM writes are unchanged.
+
+# 0.212.0
+
+## Cut-call retries say they were cut, and `retry.on` (#1291)
+
+**New API (minor version).** Follow-up to #1258 and #1259.
+
+- **`ProviderRetryInfo.toolArgumentsTooLong`**: a `retry` event (`onProviderRetry`) for an attempt cut at `maxToolArgumentChars` carries the cut call, `{ tool, toolCallId, limit, chars }`, the same object the final error has. No need to match the error message to spot a cut.
+- **`onToolArgumentsTooLong: { toolError: n }` no longer retries a cut first.** While the budget lasts, the provider ends the call with the cut at once (no quick retries, no patient ones), and the cut goes straight back to the model. Past the budget, cuts are retried as before. This is passed to providers as the new `ProviderStreamParams.retryToolArgumentsTooLong: false`.
+- **`retry.on`** on the provider's patience policy: `AgentErrorCode[]` or `(error, { status?, timedOut, toolArgumentsTooLong? }) => boolean`, which failures the patient retries apply to. The quick retries are unchanged. Default: every retryable failure, as before. New type: `ProviderRetryFailure`.
+
+```ts
+AzureOpenAIProvider.model("gpt-5.4", { retry: { patienceMs: 60_000, on: ["rate_limited"] } });
+```
+
+What to check:
+
+- Agents with `onToolArgumentsTooLong: { toolError }` see a cut reach the model one model call sooner; the `maxRetries` attempts it used to spend on it are gone.
+- Apps that matched the cut error's message on `retry` events, or kept their own patience loop to wait out only some failures, can use these instead.
+
+# 0.210.0
+
+## Request timeouts for queries and mutations, and `isReconnecting` (#1273)
+
+**New API (minor version).** On a weak network a request could hang with no answer, so `retry` never ran and polls stalled.
+
+- **`timeout`** (ms) on `useQuery` and `useMultipleQuery`, with an app-wide default in `queryConfig.timeout`. Past it the request is aborted and fails with the new `RequestTimeoutError` (`name: "TimeoutError"`, `url`, `timeout`, exported from `gemi/client`). It counts as a network failure: `isRetryableQueryError` is `true`, so `retry` retries it. When several mounted readers of one query and `search` set different timeouts, the smallest applies (also to a request already on the wire, counted from when that reader renders); a reader without a timeout never removes another's.
+- **`timeout`** on `useMutation` / `usePost` / `usePut` / `usePatch` / `useDelete` and `<Form timeout>`, with an app-wide default in `queryConfig.mutationTimeout`. Past it the request is aborted and `onError` / `error` get a `RequestTimeoutError`. Mutations are not retried. (`useUpload` is unchanged.)
+- **`isReconnecting`** on `useQuery`: `true` while the query sits on an error its `retry` policy retries, through the retry's own request, until a retry succeeds or the retries run out. Always `false` under suspense.
+
+```ts
+const { data, isReconnecting } = useQuery("/inbox", {}, { suspense: false, timeout: 8_000, retry: true });
+```
+
+What to check:
+
+- Nothing changes without a timeout: requests wait as long as the browser does, as before.
+- Apps that built a reconnect hint from `error` + `isRetryableQueryError` can use `isReconnecting` instead.
+
+# 0.209.0
+
+## Mixed releases during a rollout no longer leave pages on the error boundary (#1269)
+
+**New option (minor version).** While two releases serve one app (a weighted rollout across revisions), a hard load could show "Something went wrong" until the user reloaded by hand.
+
+- **`GEMI_ASSET_FALLBACK_URL`** (server, read at boot): a store every release uploads its `dist/client/assets` to before it takes traffic. A miss under `/assets/` is fetched from there (3 s to start answering, `GET`/`HEAD` only) and streamed back as an immutable asset; a miss there too is answered as before, and not asked again for 30 s. Unset, nothing changes. See the configuration docs' "Missing chunks after a deploy".
+- A chunk whose dependency came from another release fails to link (`does not provide an export named`, Safari's `Importing binding name ... is not found`). That now counts as a chunk-load error, so it gets the guarded reload instead of going straight to the boundary.
+- While gemi's recovery reload is under way, the view waits on it (up to 15 s) instead of rejecting, and a view chunk answered by the server's reload stub is no longer rendered: no flash of the error boundary before the page goes. The stub now ends in `export {r as __gemiReload}` instead of `export {}`.
+- The default error fallback (a view without an `Error` export) has minimal inline styles and, for a chunk-load error, a "Reload page" button that reloads the page in full ("This page didn't finish loading."). Other errors keep "Something went wrong." / "Try again".
+
+What to check:
+
+- A test that asserted `loadViewModule` rejects right after starting a recovery reload now sees it pending (rejecting after 15 s, `RELOAD_WAIT_MS`).
+- A test that matched the default fallback's text for a chunk-load error now sees "This page didn't finish loading." / "Reload page".
+
+# 0.208.0
+
+## ai: a retry patience budget for providers (#1258)
+
+**New API (minor version).** A provider config takes `retry: { patienceMs, initialWaitMs?, maxWaitMs? }`, next to `maxRetries`:
+
+```ts
+AzureOpenAIProvider.model("gpt-5.4", {
+  retry: { patienceMs: 3 * 60_000, initialWaitMs: 4_000, maxWaitMs: 60_000 },
+});
+```
+
+- After the quick retries, a retryable failure (429, 408, 409, 5xx, timeout, dropped connection) is asked again after longer waits: `Retry-After` when the vendor sent one, otherwise `initialWaitMs` (default 4 s) doubling with jitter, each wait at most `maxWaitMs` (default 60 s), until `patienceMs` has passed since the call started. Only before the first content event, as with the quick retries.
+- Every attempt still sends a `retry` event; `ProviderRetryInfo` and the client's `retry` frame have a new `remainingMs` (the budget left after the wait) when a policy is set, and `attempt` goes past `maxRetries` for the patient retries.
+- `maxRunDurationMs` and `stop()` still end the call, during a wait too.
+
+What to check:
+
+- Nothing changes without `retry`. Apps that wrapped a provider in their own retry loop to wait out a rate-limit window can drop it and set `retry` instead.
+- A run that waits needs a `maxRunDurationMs` long enough for the budget (the default is ten minutes).
+
+## ai: remember a refused approval for the rest of the run (#1260)
+
+**New API (minor version).** `Agent.create({ rememberDenials })` (and the same option on a tool) stops the user from being asked the same approval twice in one run:
+
+```ts
+Agent.create({ name: "editor", provider, tools: [publishPage], rememberDenials: true });
+```
+
+- `true` refuses a later call of a refused tool with the same input; `"name"` refuses any later call of that tool. The call gets a `denied` result with the new `cause: "denied-earlier"` and the earlier `reason`, and no approval is asked. A tool's own setting wins over the agent's.
+- The default is `false`: nothing changes until you turn it on.
+- `run.denials` and the controller hooks' `ctx.denials` list the run's refusals (`{ toolCallId, name, input, approval }`), whatever the setting. An app that kept its own `Map<runId, …>` filled from `onToolResult` can drop it.
+
+What to check:
+
+- Code that switches over a `denied` result's `cause` (`"refused" | "stopped" | "interrupted"`) has one more case, `"denied-earlier"`.
+- A class of your own that `implements AgentRun` needs a `denials` array, and code that builds an `AgentHookContext` by hand (in a test) needs `denials: []`.
+
+## ai: a forced `toolChoice` is emulated on providers that can't force one (#1261)
+
+**Behaviour change and new API (minor version).** `ProviderCapabilities` has `supportsForcedToolChoice`. It is `false` on the Claude models that refuse a forced tool choice (Claude Opus 5.5, Sonnet 5.5, Fable 5.1, and ids gemi doesn't know), whose provider sends `"required"` and `{ name }` as `auto`. On those, a step that `prepareStep` forces is now emulated:
+
+- The call's system prompt ends with a line naming the tool (`In this step, call the tool "publish". …`), or asking for one of the tools for `"required"`.
+- A step that answers with text and no tool call is asked once more, as the next step, with the same choice and line. A hook that answers its own `toolChoice` for that step wins. If that answer has no tool call either, the run ends as before.
+
+What to check:
+
+- Apps that added their own "the turn isn't done without the call" line for these models, and branched on the model name to do it, can drop both.
+- On these models a forced step that answers in text now makes one more model call (it counts toward `maxSteps`, and isn't made on the last step), and the transcript has both answers.
+- `capabilitiesForModel` and `capabilitiesForClaude` now include the field; tests that compare them with `toEqual` see it. A custom provider that doesn't set it is treated as forcing (`true`), as before. `FallbackProvider` forces only when every leg does.
+
+## ai: a typed error for a tool call cut at `maxToolArgumentChars` (#1259)
+
+**New API (minor version).** A run that fails because the provider cut a tool call at `maxToolArgumentChars` now says which call it was:
+
+- `result().error.toolArgumentsTooLong` is `{ tool, toolCallId, limit, chars }` (server-side, like `status`), and the controller's `onError` sees it too.
+- `result({ throwOnError: true })` rejects with a `ToolArgumentsTooLongError`, a subclass of `AgentRunError` with `tool`, `toolCallId`, `limit` and `chars`. Apps that matched the error message with a regex can use `instanceof` instead.
+- A provider's `error` event carries the same object as `toolArgumentsTooLong`.
+- `Agent.create({ onToolArgumentsTooLong: { toolError: n } })` sends the cut call back to the model as an `invalid_tool_input` error ("split the work over smaller calls") up to `n` times in a run, instead of failing it. The cut arguments are replaced by `{}` in the history. The default, `"fail"`, keeps today's behaviour.
+
+What to check:
+
+- Nothing changes for existing code: the error's `code`, `message` and `retryable` are as before.
+- Tests that compared a provider's `error` event for this case with `toEqual` see the new `toolArgumentsTooLong` field.
+
+# 0.207.2
+
+## client: navigating to `/` with a search or a hash keeps the root path (#1257)
+
+**Fix (patch version).** `useNavigate().push("/", { search: { a: "1" } })` (and `replace`) navigated to `/a=1` instead of `/?a=1`: the root route resolves to an empty path, and joining it with the search dropped the `?` with it, so the browser resolved `a=1` against the current URL. A hash alone (`push("/", { hash: "#x" })`) pushed `#x` and stayed on the current page. `<Link href="/">` rendered the same broken `href` (`a=1`, `#x`), and a root link with a search was never `data-active`. The path, search and hash are now joined in one place for both, so the root comes out as `/?a=1`, `/#x` and `/?a=1#x`. Nothing to change in apps; other paths build the same URLs as before.
+
+# 0.207.1
+
+## client: a suspending query suspends again on a new variant (#1255)
+
+**Fix (patch version).** Since 0.207.0 a suspending `useQuery` with `keepPreviousData` (the default) didn't suspend when its `search` or `params` changed to a variant with no state yet: it rendered the previous variant's data with `loading: true`. A variant change in `startTransition` or through `useDeferredValue` then committed at once, with the new state next to the old rows, instead of keeping the old tree until the new variant answered. It suspends again, as in 0.206.0. `useMultipleQuery`'s suspending keys had the same bug since 0.206.0 and are fixed too. `suspense: false` readers keep 0.207.0's behaviour: they start in the render and show their previous data while the new variant loads.
+
+# 0.207.0
+
+## client: `suspense: false` queries start in the render; `loadingByKey` (#1253)
+
+**Behaviour change and new API (minor version).** A `suspense: false` key of `useMultipleQuery`, and a `suspense: false` `useQuery`, used to start its request only in the mount effect. Next to a suspending read the effect waits until every suspending read of the component answered, and on a server render it never runs, so a cold load took two request rounds. Now:
+
+- **In the browser** such a query starts its request during the render when nothing is cached or on the wire for it. The request is marked in flight right away, so the mount effect and every other reader of the same variant join it. Its answer is never waited for: the component doesn't suspend on it.
+- **On a streaming server render** it starts its request in the request's store (like `Query.prefetch`, without waiting for it) and still renders as loading. Its answer streams into the client cache, so the browser doesn't fetch it again. While hydrating, a non-suspending reader leaves out streamed answers so it matches the server's markup, then re-renders with them right after.
+- **`loadingByKey`**: `useMultipleQuery` returns `{ [key]: boolean }` next to `loading`, so a view can show one key's spinner apart from the others without a second hook:
+
+```tsx
+const { data, loading, loadingByKey } = useMultipleQuery({
+  account: ["/settings/account"],
+  invoices: ["/settings/invoices", {}, { suspense: false }],
+});
+loadingByKey.invoices; // true until /settings/invoices answered
+```
+
+What to check:
+
+- Hook order matters when a component has two query hooks: put the `suspense: false` hook **before** the suspending one. A suspending hook throws before the next hook runs, so a `suspense: false` hook after it still starts only once the suspending reads answered. One `useMultipleQuery` with per-key `suspense` avoids the question. The best-practices rule `query-multiple-query-per-component` says this.
+- A `suspense: false` query mounted in a render that React then discards (a transition that never commits) may have started its request already, as suspending reads always did. Nothing else changes for code that only renders committed trees.
+- Tests that counted requests for a `suspense: false` query next to a suspending one now see them all in the first render.
+- On a streaming server render, a `suspense: false` query that fails (a 401 for an anonymous visitor, say) is now reported through `onRequestFail`, as a suspending query's failure already was. `useUser` doesn't start `/auth/me` on the server.
+
+# 0.206.0
+
+## client: `useMultipleQuery`, several queries in one render cycle (#1251)
+
+**New API (minor version).** `useMultipleQuery` reads several queries in one hook:
+
+```tsx
+const { data, loading, error, mutate, refetch } = useMultipleQuery({
+  products: ["/products"],
+  category: ["/categories/:categoryId", { params: { categoryId } }],
+});
+```
+
+Each key is `[path, options?, config?]`, the arguments `useQuery` takes, and `data`, `error`, `mutate` and `refetch` are objects with one entry per key, typed from each route. `loading` is true while any key is loading. It reads the same cache as `useQuery`.
+
+n `useQuery` calls in one component fetch one after the other under suspense and render about 2n + 1 times (n + 1 with `suspense: false`). `useMultipleQuery` sends all requests in the same render and renders 3 times under suspense, 2 with `suspense: false`, whatever n is.
+
+What to check:
+
+- Nothing changes for existing code. `useQuery`'s behaviour is unchanged (its per-query effects moved into shared helpers that both hooks use).
+- Components with several `useQuery` calls can switch: put the independent reads in one `useMultipleQuery`; a query that needs another's answer stays a separate hook. The gemi best-practices skill has a new rule for this (`query-multiple-query-per-component`).
+- `lazy` is not a per-key option.
+
+# 0.205.4
+
+## change-feed: `ChangeFeed.cursor` and `head` read on the open transaction (#1249)
+
+**Fix (patch version).** On Postgres, calling `ChangeFeed.cursor()` or `head()` inside a transaction read the channel head on a second pool connection. With as many such transactions as pool connections, every connection waited for another and the app stopped answering. They now read on the open transaction's connection, like `publish` already did. Outside a transaction, on SQLite, or in a transaction on another connection nothing changes.
+
+Behaviour note: inside a transaction, `head` and `cursor` now include that transaction's own uncommitted publishes. Apps that read `gemi_change_heads` directly to work around this can switch back to `ChangeFeed.cursor`.
+
+# 0.205.3
+
+## ai: reasoning from an unfinished response is no longer replayed (#1246)
+
+**Fix (patch version).** On the OpenAI and Azure OpenAI providers, a step whose stream broke off after its reasoning started (a dropped socket, `streamMaxDurationMs`, a stop) left the reasoning part's `rs_…` id on the stored message. The Responses API never stored that response, so every later turn on the thread was refused with `400 Item with id 'rs_…' not found.` and the thread could not be answered again.
+
+- The request builder no longer sends the reasoning of a message whose `finishReason` is `error`, `aborted` or `interrupted`. That message's text and tool calls are still sent.
+- A 400 that names a reasoning item the request sent is retried once, with all reasoning items removed, instead of failing the turn.
+
+What to check:
+
+- Nothing to change. Threads that are already stuck work again on the next turn. A turn that follows a failed or stopped step loses the prompt-cache hit on that step's reasoning.
+
+# 0.205.2
+
+## auth: opt-in fixed sign-in code in production
+
+**Fix (patch version).** `AUTH_FIXED_CODE` / `auth.emailCode.fixedCode` is still refused when `NODE_ENV=production`, but a local production-build test server (`gemi start` always sets `NODE_ENV=production`) can now opt in with `AUTH_FIXED_CODE_ALLOW_PRODUCTION=1` or `auth.emailCode.allowFixedCodeInProduction: true` (the config wins over the variable). Only the exact value `1` (or `true`) opts in. With it, the fixed code is accepted in production and the boot logs a warning that anyone who knows the code can sign in as any user. Without it nothing changes: the boot still fails and the code is ignored at sign-in. See "A fixed sign-in code" in the configuration docs.
+
+What to check:
+
+- Never set `AUTH_FIXED_CODE_ALLOW_PRODUCTION` on a real deployment.
+- `checkFixedSignInCode` and `matchesFixedSignInCode` (internal) now take the `auth.emailCode` options object instead of the bare code. `isFixedSignInCode` and `fixedSignInCode` from `gemi/services` are unchanged.
+
+# 0.205.1
+
+## ai: `AnthropicProvider` sends `anthropic-workspace-id`
+
+**Fix (patch version).** An Anthropic API key that isn't scoped to a workspace was answered with a 400 on every request ("This API key is not scoped to a workspace, so this request must include the anthropic-workspace-id header"). `AnthropicProvider` takes a `workspaceId` option, read from `ANTHROPIC_WORKSPACE_ID` when the config leaves it out, and sends it as `anthropic-workspace-id` on Messages and Files API requests. Unset, nothing changes. `AzureAnthropicProvider` doesn't send it.
+
+# 0.205.0
+
+## ai: `AzureAnthropicProvider`, Claude on Azure AI Foundry (#1238)
+
+**Addition (minor version).** `AzureAnthropicProvider` (from `gemi/ai`) is `AnthropicProvider` against an Azure AI Foundry resource: `https://<resource>.services.ai.azure.com/anthropic`, with the key in `api-key` or an Entra ID token from `getToken`, and an optional `deployment` name. It reads `ANTHROPIC_FOUNDRY_API_KEY`, `ANTHROPIC_FOUNDRY_RESOURCE` and `ANTHROPIC_FOUNDRY_BASE_URL` for what the config leaves out. See "Claude on Azure AI Foundry" in the AI providers docs.
+
+What to check:
+
+- No file input: the Files API is not available on Azure-hosted deployments, so `upload()` throws. Route uploads to storage with `attachmentDestination`.
+
+## ai: Claude thinking, structured output, prompt caching and files (#1238)
+
+**Addition (minor version).** `AnthropicProvider` now sends `reasoning` as adaptive thinking with an effort and sends thinking blocks back with their signatures (through `ReasoningPart.providerMetadata`, #477), sends strict `output` schemas as `output_config.format`, marks prompt-cache breakpoints on the tools, the system prompt and the last message, and uploads files through the Files API (images, PDFs and plain text are shown to the model). See "Anthropic (Claude)" in the AI providers docs.
+
+What to check:
+
+- Keep reasoning parts as they are in stored threads. Editing the system prompt, the tools or earlier messages between steps invalidates Claude's thinking blocks (preserved thinking). Requests send `thinking.block_binding: drop_block` with the `thinking-binding-controls-2026-08-01` beta header, so the API drops those blocks instead of answering 400; where it still answers 400, the provider strips the thinking blocks and retries once.
+- `reasoning: "none"` turns thinking off only on Claude Sonnet 5.5 (`between_tools`); on Opus 5.5 and the other 5.x models it is effort `low`.
+
+## ai: `AnthropicProvider`, Claude through the Messages API (#1238)
+
+**Addition (minor version).** `AnthropicProvider` (from `gemi/ai`) runs agents on Claude: streamed text, parallel tool calls, retries and timeouts, error mapping (529 overloaded and stream `overloaded_error` retried, 429 with `retry-after`, `prompt is too long` as `context_length_exceeded`, refusals as `content_filtered`) and usage with cache tokens. Set `ANTHROPIC_API_KEY` (and optionally `ANTHROPIC_BASE_URL`) and use `AnthropicProvider.model("claude-opus-5-5")`. See "Anthropic (Claude)" in the AI providers docs.
+
+`Usage` has a new optional breakdown, `cacheWriteInputTokens` (tokens written to the prompt cache, part of `inputTokens`), and `ModelPrice` a matching `cacheWriteInput` price.
+
+What to check:
+
+- Forced `toolChoice` (`"required"`, `{ name }`) is sent as `auto` on Claude Opus 5.5, Sonnet 5.5 and Fable 5.1, which reject it.
+- `temperature` and `promptCacheKey` are not sent to Anthropic.
+- `OutputPart` has an optional `text`, the answer as the model wrote it, set by the server and sent back to Anthropic in place of a re-serialized value. Stores keep it like any other field.
+- Nothing changes for OpenAI and Azure.
+
+## ai: `providerMetadata` on reasoning parts (#477)
+
+**Addition (minor version).** `ReasoningPart` has an optional `providerMetadata` field, and the `reasoning-delta` provider event and stream frame carry it. A provider writes there what it needs to send the part back on the next request (Anthropic: a thinking block's `signature`), under its own key, and other providers ignore it. It comes on the part's last delta and closes the part, so the next reasoning delta starts a new part.
+
+What to check:
+
+- Stores and stateless clients keep the field like any other part field. A stateless client must post it back unchanged.
+- Swift and Kotlin clients: `ai/client/__fixtures__/reducer.json` has new cases for the merge rule.
+- Nothing changes for OpenAI and Azure, which don't send it.
+
+## ai/testing: a sub-run's upload ids no longer depend on how sub-runs interleave (#1236)
+
+**Fix (patch).** `RecordingProvider` answered every upload `upload_<n>` from one counter shared by the run and its sub-runs. Sub-runs that upload in parallel could upload in another order on replay, so a request sent `upload_4` where the recording had `upload_5`, and the run failed. Now each sub-run counts its own uploads and answers `upload_<key>_<n>` (`upload_reviewer:/catalog_1`, say). The run itself still answers `upload_<n>`.
+
+What to check:
+
+- Recordings where only the run itself uploads replay as before.
+- Re-record recordings in which a sub-run (`nested(key)`) uploads a file: their requests show the old `upload_<n>` ids and no longer match. A workaround that maps `upload_\d+` through the `ids` option can go.
+
+# 0.204.2
+
+## ai/testing: a recorded call to a tool with a free-form schema part replays stale (#1234)
+
+**Fix (patch).** When the tools offered differ from the recording's, `RecordingProvider` re-checks the recorded tool calls against today's schemas. A schema that `s.fromJSONSchema` can't model, such as a free-form `props: {}` part, used to throw and fail the call. Now that call's input check is skipped, because the tool still validates its input when it runs, and the tool must still be offered. The replay goes on, counted as stale.
+
+What to check:
+
+- Nothing.
+
+# 0.204.1
+
+## ai/testing: replays ignore the prompt cache key (#1231)
+
+**Fix (patch).** `RecordingProvider` no longer records, matches or fingerprints a request's `promptCacheKey` (#1228). Before this, recordings made before 0.204 mismatched on every call because they had no key. A reworded prompt also mismatched, because its key changed, when it should have replayed as stale. Recordings made with 0.204.0 that still have the key replay as before.
+
+What to check:
+
+- Nothing.
+
+# 0.204.0
+
+## ai: `prompt_cache_key` on every Responses request (#1223)
+
+**Behaviour change (minor version).** See [Prompt cache key](docs/ai-providers.md#prompt-cache-key).
+
+- Agent model calls now send `prompt_cache_key`. By default it's the agent's name plus a hash of the call's instructions and tools, so runs with the same prefix share the provider's prompt cache from their first step.
+- `promptCacheKey` on `Agent.create` and on `agent.stream()`: a string (1–64 characters) to set it, `false` to send none. `defaultPromptCacheKey` and `ProviderStreamParams.promptCacheKey` are exported.
+
+What to check:
+
+- Nothing for most apps: OpenAI and Azure OpenAI accept the parameter. An app whose own `AgentProvider`, proxy or recordings compare the whole request body sees the new field. Pass `promptCacheKey: false` to keep requests as they were.
+
+## orm: Postgres session settings for a block, for row-level security (#1158)
+
+**New API (minor version).** See [Session settings](docs/orm.md#session-settings-row-level-security).
+
+- `DB.withSettings(settings, fn)` (and `DB.connection(name).withSettings`) applies `set_config(name, value, true)` at the start of every transaction opened in `fn`. A single ORM call, `DB.query` or `DB.execute` outside a transaction gets a transaction of its own for it. Inside an open transaction the settings are applied at once and the ones the block added are reset when it returns. `DB.readOnly` applies them after `SET TRANSACTION READ ONLY`. Postgres only.
+- A nested block that gives a setting another value throws `SessionSettingConflictError` (exported from `gemi/orm` with the `SessionSettingValue` type).
+
+What to check:
+
+- Nothing, for an app that doesn't call it. An app that opens `Model.transaction` and runs `select set_config(...)` (or its own function that does) as the first statement can use `DB.withSettings` instead.
+
+## ai: `RecordingProvider` in `gemi/ai/testing` (#1229)
+
+**New API (minor version).** See [AI Recordings](docs/ai-recordings.md).
+
+- New entrypoint `gemi/ai/testing`: `RecordingProvider.record(live, options)` and `RecordingProvider.replay(recording, { match, fingerprints, ids, ordered, position, waitMs })` record model calls and replay them in tests and evals.
+  - Matching is by call index, and ids minted per run are matched by place.
+  - A reworded prompt file replays as stale (`stale`, `staleCalls`) rather than failing (`match: "wording"`, by its git fingerprints). `"shape"` and `"exact"` are the other modes.
+  - Recorded tool calls are re-checked against today's tool schemas.
+  - Also: `nested(key)` sub-runs, `pin()`/`position` for runs side by side, `upload_<n>` upload ids, `replayedInFull()` and `RecordingProvider.changedSince(recording)`.
+- `Fingerprints`: what a recording was made with (prompt blob ids, tool hashes, app `inputs`), and how a request is cut across a reworded prompt.
+- `pinClock(at)` runs `Date` from a recording's `recordedAt`.
+
+What to check:
+
+- Nothing; it is new.
+
+## client: a smaller client runtime (#1162)
+
+**Behaviour change.**
+
+- The client entry no longer bundles `urlpattern-polyfill` (about 6 KB gzip) or the `history` package (about 1 KB gzip). In a browser without `URLPattern`, `init()` loads the polyfill as a separate chunk before it hydrates. Every route's initial JavaScript is about 6 KB gzip smaller.
+- `gemi/client` no longer installs `globalThis.URLPattern` when the module loads. It's installed before hydration, and only where the browser lacks it.
+
+What to check:
+
+- Nothing, unless the app's own client code uses `URLPattern` in a browser without it before `init()` hydrates. Import `urlpattern-polyfill` there yourself.
+
+# 0.203.0
+
+## ai: background jobs that coordinate (#1222)
+
+**New API (minor version), and a behaviour change for `job.signal`.** See [Jobs that coordinate](docs/ai-background-jobs.md#jobs-that-coordinate).
+
+- `AgentJobs.start(Job, args, options)` and `AgentJobs.track(options)` start a job from server code, with no tool call (`toolCallId` and `runId` are `""` on its record).
+- `after: [ids]` on `ctx.jobs.start` and `AgentJobs.start`: the job is `waiting` (a new `AgentJobState`) until those jobs settle `ok`, and is cancelled when one fails or is cancelled. New `AgentErrorCode`s `"cancelled"` and `"dependency_failed"`.
+- `AgentJobs.cancel(id, { reason, silent })` cancels a waiting or running job and the jobs waiting for it.
+- `AgentJobs.message(id, text)` and `job.inbox`; `agent.stream({ inbox })` adds the inbox's messages as user messages before each model call.
+- `job.checkpoint(value)` / `job.checkpointed` for the next attempt.
+- `AgentJobs.onSettledBatch(listener, { delayMs, maxDelayMs, key, hold })` reports settled jobs in batches; `batch` on the start options groups jobs reported together.
+- `AgentJobStore` has new optional methods (`waitingOn`, `waiting`, `listBatch`, `appendInbox`, `takeInbox`), and `AgentJobRecord` new optional fields (`after`, `batch`, `queued`, `inbox`, `checkpoint`).
+
+Behaviour change: `job.signal` used to never abort. It now aborts when the job is cancelled, or when it is settled while it runs (the deadline sweep failing it, say). An `AgentJob` that passes it on stops then; what it returns afterwards was already dropped. `AgentJob.cancelCheckMs` (5 s) is how often a running job reads its record to notice a cancel from another process; `0` turns that off.
+
+What to check:
+
+- `DatabaseAgentJobStore`: to use these features, add the nullable columns `after_jobs`, `batch_key`, `queued`, `inbox` and `job_checkpoint` (see the Prisma model in the docs) and migrate. Without them everything else works as before.
+- Code that switches over `AgentJobState` or `AgentErrorCode` exhaustively gets the new members (`"waiting"`, `"cancelled"`, `"dependency_failed"`).
+- An app's own `AgentJobStore` keeps working; it needs the new methods only for the new features.
+# 0.202.0
+
+## ai: run a step's tool calls one at a time (#1161)
+
+**New API (minor version).** See [Order of a step's tool calls](docs/ai-agent-context.md#order-of-a-steps-tool-calls).
+
+- `toolExecution: "sequential"` on `Agent.create` (or per run on `agent.stream`) runs a step's tool calls one at a time, in the order the model made them. The default, `"parallel"`, is unchanged.
+- The `ToolExecution` type is exported from `gemi/ai`.
+
+What to check:
+
+- Nothing, for an app that doesn't set it. An app that queues its tool bodies itself to get this order can drop the queue and set `toolExecution: "sequential"`.
+
+## client: Back restores the saved position on an entry made by a shallow push
+
+**Fix (patch version).**
+
+- Back/forward to a history entry made by a shallow navigation (a filter set with `searchParams.push()`, a `useNavigate().push(path, { shallow: true })`) now restores where that entry was left. Since 0.200.0 it was skipped, so returning to a filtered list from a detail page opened the list at the top. Back/forward between two shallow entries of the same page restores each one's position too.
+- A shallow push or replace still keeps the current position.
+
+What to check:
+
+- Nothing.
+
+## server: `Service.onShutdown()` and background work in the drain (#1210)
+
+**New API (minor version).** See [Cleaning up in a service](docs/configuration.md#cleaning-up-in-a-service) and [Background work during the drain](docs/configuration.md#background-work-during-the-drain).
+
+- `Service.onShutdown({ timeoutMs })` runs on a production shutdown (and for the application a dev reload replaced), in reverse `services` order, before every provider's `shutdown()`, under the same shared deadline. Its failures and `{ abandoned: true }` are reported as a provider's are.
+- `holdShutdown(promise)` from `gemi/server` makes the drain wait for background work as it does for an in-flight request, under `GEMI_SHUTDOWN_TIMEOUT`. A worker waits for it too. Work still running at the timeout makes the shutdown exit `1`.
+- `shutdownSignal()` from `gemi/server`: an `AbortSignal` aborted when the shutdown begins.
+- A provider's shutdown log lines are unchanged; a service's say `Name.onShutdown()`.
+
+What to check:
+
+- Nothing, for an app that doesn't use them. A service with its own `shutdown()` method isn't called by gemi; the hook is named `onShutdown`. An app with a provider whose only job is `MyService.inject().shutdown()` can move that into `MyService.onShutdown()` and drop the provider.
+
+## ai: render a prompt from another folder (#1163)
+
+**New API (minor version).** See [A second folder](docs/ai-prompts.md#a-second-folder).
+
+- `Prompt.render(name, values, { dir, shared })` and `Prompt.placeholders(name, { dir, shared })` read that one render (and its partials) from another folder, without `Prompt.configure`. The `PromptLocation` type is exported from `gemi/ai`.
+
+What to check:
+
+- Nothing. An app that calls `Prompt.configure({ dir })` around a render and resets it afterwards can pass `{ dir }` to the render instead.
+
+# 0.201.0
+
+## ai: `prepareStep` can answer `activeTools` and `toolChoice` (#1010)
+
+**New API (minor version).** See [Tools per step](docs/ai-context-window.md#tools-per-step).
+
+- `PrepareStepResult.activeTools` narrows the tools one model call is offered (tool, run tool or namespace names; skills and memory tools are kept). A call to a tool left out is answered as an unknown tool. A name the run doesn't offer fails the run.
+- `PrepareStepResult.toolChoice` (`"auto" | "required" | "none" | { name }`) makes the model call a tool, a given tool, or none on that call. It is sent as the Responses API's `tool_choice`.
+- `PrepareStepContext` has `activeTools` and `toolChoice` (what an earlier hook answered).
+- `ProviderStreamParams.toolChoice` and the `ProviderToolChoice` type, for an app's own provider.
+
+What to check:
+
+- Nothing, for an app that doesn't use them. An app's own `AgentProvider` that ignores `toolChoice` keeps working, but doesn't enforce it.
+
+# 0.200.0
+
+## client: scroll is set once per navigation (#1215)
+
+**Behaviour change.**
+
+- A push or replace now starts at the top on every navigation. Before, the scroll was reset only when the view on screen changed, so two pages rendered by the same view (`/posts/:id` to another post, a catch-all route) kept the previous page's position.
+- A push to a URL with a `#hash` scrolls to the element with that `id` (the top when there is none).
+- Back/forward restores the position of the history entry, as often as it is returned to; positions were kept by URL and used once. They are kept in `sessionStorage` (`gemi:scroll`), so a reload restores too.
+- A `shallow` navigation no longer scrolls to the top.
+- `history.scrollRestoration` is set to `"manual"` once the client router mounts.
+- The undocumented `window.scrollHistory` map is gone.
+
+What to check:
+
+- Nothing, unless the app scrolls on navigation itself (a `useEffect` calling `window.scrollTo(0, 0)` on a pathname change): it can be removed.
+
+# 0.199.1
+
+## ai: `/attach` can answer "no run in progress" with a 204 (#1211)
+
+**Behaviour change.**
+
+- `useChat` now sends `emptyMiss: true` with its attach probe, and `AgentController.attach` answers a miss for such a request with `204 No Content` instead of `404 no_live_run`. The browser no longer logs a red error on every page load of a chat with `attach` on. The same 204 is sent for a thread outside a scoped controller's scope, so the two still can't be told apart.
+- `onAttachMiss` fires as before. `reattach()` still resolves `false` on a miss.
+- A request without `emptyMiss` (the Swift and Kotlin clients, an app's own client) still gets the 404 `no_live_run`.
+
+What to check:
+
+- Nothing, unless the app's own code or tests read the attach probe's response: a test that mocks `fetch` and matches the probe's body with `toEqual` needs `emptyMiss: true` added, and code that watches the network for the 404 should treat a 204 as the same miss.
+
+# 0.199.0
+
+## email: Azure Communication Services driver and named drivers
+
+**New API (minor version).** See [Email → Azure Communication Services](docs/email.md#azure-communication-services-acsdriver) and [Named drivers](docs/email.md#named-drivers).
+
+- `AcsDriver` (from `gemi/services`) sends through Azure Communication Services Email. It authenticates with `DefaultAzureCredential` when given an `endpoint` (or `AZURE_COMMUNICATION_ENDPOINT`), and with a `connectionString` (or `AZURE_COMMUNICATION_CONNECTION_STRING`) otherwise. `@azure/communication-email` and `@azure/identity` are new optional peer dependencies; install them only to use it.
+  - `id` is the ACS operation id; the send doesn't wait for delivery.
+  - `supportsIdempotencyKey` is `false`: keys are ignored.
+  - `scheduledAt` throws: ACS has no scheduled send.
+- `drivers` in the mail config registers more drivers by name. An email class's `driver = "acs"` or a send's `driver: "acs"` picks one; the rest keep using `driver`. An unknown name throws. `MailManager.driverFor(name)` resolves one.
+- `replyTo` (`string[]`), on the class or per send, and `contentType` on `EmailAttachment`. Both are forwarded to Resend as well.
+
+What to check:
+
+- Nothing, for an app that doesn't use them. The `EMAIL_DEBUG` `.json` sidecar has two new keys, `replyTo` and `driver`: a test that compares the whole record with `toEqual` needs them added.
+
+# 0.198.0
+
+## views: CSP nonces for gemi's inline scripts (#1195)
+
+**New API (minor version).** See [Content Security Policy](docs/views-and-layouts.md#content-security-policy-nonces).
+
+- Every inline `<script>` and `<style>` gemi renders into a hydrated page now carries a per-request nonce: the page data, the theme script, streamed query and dictionary payloads, React's own streaming and bootstrap scripts, the inlined stylesheets, the `Meta.fonts` style and the `modulepreload` links. A strict `script-src` no longer needs `'unsafe-inline'`.
+- `cspNonce()` from `gemi/http` (and `req.cspNonce()`) answers that nonce, for the app's own CSP header. It is the same in `global` middleware, route middleware and handlers.
+- `useCspNonce()` from `gemi/client` gives it to a component's own inline script (`<script nonce={nonce} suppressHydrationWarning>`).
+- `route.view.csp: true` (or `{ reportOnly, reportUri }`) makes gemi send `script-src 'nonce-…' 'strict-dynamic' 'self' https: 'unsafe-inline'; object-src 'none'; base-uri 'self'` with every document of those views. A static view gets the hashes of gemi's inline scripts instead of a nonce. A `Content-Security-Policy` the app set itself wins.
+- `strictCspPolicy` and the `StrictCspOptions` type are exported from `gemi/services`.
+
+What to check:
+
+- **Responses carrying a nonce are no longer shared-cacheable.** A view response whose request asked for a nonce has `public`/`s-maxage` lowered to `private`, as for cookies. Hydrated pages were already private (they set `session_id`). A **static view** is affected only when something called `cspNonce()` during its request, typically a `global` middleware that builds a CSP header for every response: skip static paths there, or allow their scripts by hash (`csp: true` does this). Development logs a warning per route.
+- **Hydration warnings.** An app script that renders `nonce={useCspNonce()}` needs `suppressHydrationWarning`: browsers hide the attribute's value after load, so React sees a mismatch otherwise.
+- Nothing else changes for an app that sets no policy: the nonce attributes are ignored without one.
+
+# 0.197.0
+
+## http: request bodies are limited to 1 MiB by default (#1196)
+
+**Behaviour change (minor version).** See [Middleware → An app-wide default](docs/middleware.md#an-app-wide-default) and [Upload routes](docs/middleware.md#upload-routes).
+
+- `middleware.bodyLimit` now defaults to `"1mb"` instead of no limit. An api route without a `body-limit` of its own answers a larger body with the usual `413` refusal (`{ error: { kind: "form_error", message: "The request body is too large.", status: 413 } }`), whether it declares a `Content-Length` or is chunked, and never buffers past the limit. Before, only Bun's server-wide `maxRequestBodySize` (10 GB under `gemi start`) applied.
+- New `middleware.uploadBodyLimit`, `"50mb"` unless set, the default for upload routes:
+  - a `multipart/form-data` body read by `req.input()` / `safeInput()` whose rules schema has a `file`, `fileType:…` or `fileSize:…` rule gets `uploadBodyLimit`, or its `fileSize` ceilings added up plus `bodyLimit`, whichever is larger. A file over its `fileSize` rule is still the validation error on its field;
+  - the new `body-limit:upload` DSL value;
+  - an agent's `upload` route (`POST <chat>/files`).
+- An agent's `stream` route takes no default; it keeps bounding its body by the controller's `maxBodyBytes` (4 MiB).
+- A route's own `body-limit` still replaces any default. View routes still take none.
+
+What to check:
+
+- **A route that reads a body over 1 MiB without a file-rules schema**: a raw upload (`req.rawRequest.blob()`, `arrayBuffer()`, a stream handed to `Storage.put`), a `this.proxy(...)` forwarding uploads, a large JSON import, a webhook that can send big payloads. Give it its own limit:
+
+  ```typescript
+  "/videos": this.post(VideoController, "store").middleware("body-limit:upload"), // uploadBodyLimit
+  "/imports": this.post(ImportController, "store").middleware("body-limit:20mb"),
+  "/backups": this.post(BackupController, "store").middleware("body-limit:none"),
+  ```
+
+- **JSON endpoints that can pass 1 MiB.** A JSON body never counts as an upload, so these get the plain 1 MiB default. Typical ones: an editor saving a whole document or page (rich-text or block JSON, a canvas or design file, a spreadsheet), autosave endpoints that send the full state, base64-encoded images or files inside a JSON body (pasted screenshots in a chat message sent to your own route; an agent's `stream` route is bounded by `maxBodyBytes` instead, raised with `protected maxBodyBytes = 16 * 1024 * 1024`, an avatar cropped on the client, a signature pad), bulk endpoints (a CSV import parsed to JSON in the browser, batch create/update, offline sync queues), exports posted back for re-import, and inbound webhooks from services with large payloads. Raise the limit on that route only, and keep the default elsewhere:
+
+  ```typescript
+  "/documents/:id": this.put(DocumentController, "update").middleware("body-limit:10mb"),
+  "/sync": this.post(SyncController, "push").middleware(["auth", "body-limit:25mb"]),
+  // or for every route of a router
+  class EditorRouter extends ApiRouter {
+    middlewares = ["auth", "body-limit:10mb"];
+  }
+  ```
+
+  For files, prefer multipart over base64 in JSON: a multipart body with a file-rules schema gets the upload default by itself, and base64 is a third larger.
+- **Uploads over 50 MiB**: raise `uploadBodyLimit`, or give the route its own `body-limit`. A chat whose `attachmentLimits().maxBytes` is over 50 MiB: `this.agent(ChatController).middleware({ upload: "body-limit:200mb" })`.
+- **Raising or turning off the default for the whole app**:
+
+  ```typescript
+  // app/config/middleware.ts
+  export default defineMiddlewareConfig({
+    bodyLimit: "10mb",        // or null / "none" for the old behaviour (no default)
+    uploadBodyLimit: "500mb",
+  });
+  ```
+
+## i18n: the translations route answers an empty dictionary instead of a 500 (#1199)
+
+**Fix, no API change.**
+
+- `GET /api/__gemi__/services/i18n/translations/:locale/:scope*` threw and answered 500 when the app had no translations, or none for the requested locale. It now answers 200 with an empty dictionary for that locale (`{ "<locale>": {} }`), as it already did for a page no dictionary is prefetched for.
+- Nothing to change in an app.
+
+# 0.196.2
+
+## views: `useId` matches between the server render and hydration (#1200)
+
+**Fix, no API change.**
+
+- On a hydrated page, every `useId()` returned a different id on the server and in the browser's first render whenever the document did not have exactly two elements (preload links, stylesheets, theme script) in front of the page root, which was nearly always. An id rendered as text threw a recoverable hydration error ("server rendered text didn't match the client", minified React #418) and client-rendered the page; ids in attributes (`htmlFor`, `aria-*`, Radix ids) stayed out of sync with the DOM.
+- The server now groups the preload links in one fragment and the stylesheets and theme script in another, and the browser hydrates the same three-child shape, so the root's position no longer depends on how many there are. They still land in `<head>`.
+- Nothing to change in an app. Ids rendered on the server now differ from the ones earlier versions produced, so a test snapshot that pinned a `useId` value may need updating.
+
+# 0.196.1
+
+## ai: a retry no longer turns off a fallback leg's first-response deadline
+
+**Fix, no API change.** See [AI Providers](docs/ai-providers.md).
+
+- Since 0.196.0, a `FallbackProvider` leg's `timeoutMs` stopped applying once the leg sent a `retry` event. A primary that answered `429` and whose retried request then went silent never fell back; the call waited for the caller's own timeout. The deadline now runs from the leg's start until its first content event (text, reasoning, a tool call or structured output), and `retry` events neither end nor restart it. They are still passed on as they happen.
+- The timed-out leg's error message now reads "`<model>` did not start answering within `<n>`ms." instead of "sent nothing within".
+
+# 0.196.0
+
+## ai: provider retries are observable (#1192)
+
+**New API, small behaviour change.** See [AI Providers → Watching retries](docs/ai-providers.md#watching-retries).
+
+- `agent.stream({ onProviderRetry })`, `AgentController.onProviderRetry(info, ctx)` (also in `defineAgentHooks`) and `generate({ onProviderRetry })` are called for each failed attempt of a model call the provider is about to ask again, before the backoff wait: the attempt, `maxRetries`, the normalized `error`, HTTP `status` and `requestId`, `phase`, `timedOut`, `delayMs` and `elapsedMs`, plus `runId`, `agent` and `step` on a run. Handed down to sub-runs. Not awaited; a hook that throws is logged and ignored.
+- New `ProviderEvent` `{ type: "retry", ... }`, sent by the OpenAI and Azure providers before each request and stream retry, and passed through by `FallbackProvider` as it happens.
+- **Behaviour change:** the run's stream now carries a `retry` frame (`{ type: "retry", messageId, attempt, maxRetries, code, delayMs }`) for each retry. The `useChat` reducer and the Swift and Kotlin clients ignore it; a custom client that rejects unknown frame types needs to skip it. `useChat({ onRetry })` is called with it.
+- Code that consumes a provider stream directly (a custom `AgentProvider` wrapper, a test asserting the exact event list) now sees `retry` events before the retried answer.
+- New exported types: `ProviderRetryInfo` and `AgentProviderRetry` from `gemi/ai`, `ChatRetry` from `gemi/ai/client`.
+
+# 0.195.0
+
+## log: request entries carry an allow-list of fields, headers redacted (#1193)
+
+**Behaviour change.** See [Facades → Request metadata](docs/facades.md#request-metadata).
+
+- An entry logged inside a request used to carry the request's full `url`, its `headers` (the `Headers` object, `cookie` and `authorization` included) and its `body` in the entry `onLogCreated` gets. It now carries `method`, `path`, `userAgent` and, with an `x-request-id` header, `requestId`. The log file gets the same fields.
+- `requestFields: ["url", "headers"]` in `app/config/log.ts` opts back into the full URL and the headers, now a plain object with `cookie`, `set-cookie`, `authorization`, `proxy-authorization` and `x-api-key` written as `"[redacted]"`. `redactHeaders` adds header names to that list. The body is no longer logged.
+- An `onLogCreated` hook that read `entry.metadata.url` or `entry.metadata.headers` needs `requestFields`, and one that called `Headers` methods on `metadata.headers` must read it as a plain object.
+- New exported type: `LogRequestField` from `gemi/services`.
+
+# 0.194.0
+
+## auth: a fixed email-code sign-in code for development and tests (#1190)
+
+**New API, no behaviour change.** See [Configuration → A fixed sign-in code](docs/configuration.md#a-fixed-sign-in-code-auth_fixed_code).
+
+- `AUTH_FIXED_CODE` (or `auth.emailCode.fixedCode`, which wins over it) is a code `POST /auth/email-code/verify` accepts for any address, next to the issued one. It is never used up and spends no attempt; wrong codes are still refused and counted, the rate limits and `createUser` still apply, and requesting a code still sends it (the debug email is still written). `fixedCode: ""` turns the variable off.
+- Refused in production: with `NODE_ENV=production` the boot fails while either is set, and a request never matches it. Make sure neither is set in a production environment before upgrading.
+- `isFixedSignInCode(code)` and `fixedSignInCode()` from `gemi/services` let an app's own code flow honour the same setting.
+- `EMAIL_DEBUG_OPEN=false` writes debug emails without opening them in the browser, independently of `CI`.
+
+# 0.193.1
+
+## client: the chunk-reload marker leaves `window.name` once it expires (#1188)
+
+**Behaviour change (small).** See [Configuration → Reload once when a chunk will not load](docs/configuration.md).
+
+- Since 0.193.0, with `sessionStorage` blocked, the reload guard is kept in `window.name`, and it stayed there for the rest of the tab's life. gemi now sets the name back to `""` once its marker holds no live entry: on client init when nothing in it is within the cooldown (or it is from the future, another origin's, or does not parse), and otherwise when the newest entry's cooldown ends.
+- Only a name holding gemi's marker (`gemi:chunk-reload:…`) is cleared. A name the app set, before or after, is never touched. An app that uses `window.name` while it is empty can drop any workaround that treated gemi's marker as free to take over.
+
+# 0.193.0
+
+## client: chunk-load recovery when `sessionStorage` is blocked (#1186)
+
+**Behaviour change (small).** See [Configuration → Reload once when a chunk will not load](docs/configuration.md).
+
+- When `sessionStorage` throws or will not take the write, the reload guard is kept in `window.name` instead, so the one guarded reload for a chunk that will not load, a build mismatch, or the server's missing-chunk stub now happens in that case too. Before, recovery stopped and the page waited for a manual refresh.
+- `window.name` is used only while it is empty or already holds gemi's marker (`gemi:chunk-reload:…`); a name set by the app or by `window.open` is left alone and recovery stays off, as before. The marker holds short hashes of the origin and path, not URLs, and is bound to the origin. With `sessionStorage` working, `window.name` is never touched.
+- A reload starts only after the marker was written and read back. `blocked: "storage"` now means neither place can hold the marker.
+- In the fallback, the cooldown is per path: two URLs that differ only in their query share one.
+
+# 0.192.0
+
+## ai: tenant scopes for agent threads (#1177)
+
+**New API, no behaviour change.** See [AI Thread Store → Scopes](docs/ai-thread-store.md#scopes-one-store-many-tenants).
+
+- `DatabaseAgentStore.forScope(scope)` and `MemoryAgentStore.forScope(scope)` return the store bound to one scope (a tenant key): every thread and message it writes carries the scope, and every read and write is filtered by it. A thread of another scope is one it does not have. `AgentStore.forScope` is a new optional method.
+- `AgentController.storeScope(req, { body })` is a new hook: when it answers a scope, `stream` and `upload` use `store.forScope(scope)`, and `attach` and `watch` answer 404 for a thread outside it (`body` is `{}` there). A controller instance reused for a request in another scope throws. `startTurn({ scope })` and `readThread(threadId, { scope })` take one explicitly. The default answers `null`, which is today's behaviour.
+- `DatabaseAgentStore` options: `requireScope` (the unscoped store throws) and `beginScope(tx, scope)` (called first in every transaction a scoped view opens, e.g. `set_config('app.current_id', scope, true)` for row-level security; scoped calls then always run in such a transaction).
+- **Schema, only to use scopes:** a nullable `scope` column on `gemi_agent_threads` and `gemi_agent_messages`, and an index on threads `(scope, user_id, updated_at)`. With Prisma, add `scope String?` to both models and `@@index([scope, userId, updatedAt])` to `GemiAgentThread`, then migrate. Without Prisma, `addScopeColumns()` (also run by `createTable()`) adds them. The unscoped store does not name the column, so an app that never scopes needs no migration.
+- A store that is not scoped reads every row, scoped or not, as before.
+
+## ai: `useChat({ watch })` and event turns (#1180, #1181)
+
+**New API, small behaviour change.** See [AI Server Turns → Event turns](docs/ai-server-turns.md#event-turns) and [Showing a server turn in an open chat](docs/ai-server-turns.md#showing-a-server-turn-in-an-open-chat).
+
+- `this.agent()` mounts a fifth route, `POST /<path>/watch`: an SSE stream announcing `{ type: "run-start", runId }` for each run that starts on a thread. It takes `attach`'s middleware and calls `authorizeRequest` with `route: "attach"`. `useChat({ watch: true })` opens it and attaches to each announced run.
+- `startTurn({ event: { name, text?, data? } })` starts a turn whose user message is an event: stored with `message.event` (new `AgentMessage.event`, type `TurnEvent`), read by the model as `<event name="…">`, never accepted from a client. `DatabaseAgentStore` skips event messages when it picks a thread's title.
+- **Behaviour change:** a turn started with `startTurn` now puts its user message on the run's stream as a `message` frame, so a client attached to it shows the message. Before, an attached client saw only the answer until it re-read the thread. A custom client that ignores `message` frames is unaffected.
+- New exported types: `AgentTurnEvent` from `gemi/ai`, and `TurnEvent` from `gemi/ai` and `gemi/ai/client`.
+
+## ai: `startTurn({ ifBusy })` and `AgentJobs.onSettled` (#1178, #1179)
+
+**New API, no behaviour change.** See [AI Server Turns → A thread that is busy](docs/ai-server-turns.md#a-thread-that-is-busy) and [AI Background Jobs → Continuing the thread when a job settles](docs/ai-background-jobs.md#continuing-the-thread-when-a-job-settles).
+
+- `AgentController.startTurn` takes `ifBusy: "supersede" | "queue" | "skip"`. The default, `"supersede"`, stops a running run on the thread as before. `"queue"` starts once the running run has ended and its transcript is stored; `"skip"` starts nothing and answers `{ skipped: true, threadId }`.
+- With `ifBusy: "skip"` (or a policy typed `AgentTurnBusyPolicy`), `startTurn` is typed `Promise<AgentTurn | AgentTurnSkipped>`; otherwise it is `Promise<AgentTurn>`, as before.
+- `AgentJobs.onSettled(listener)` calls `listener(record)` once per job, in the process that settled it, and answers an unsubscribe. Use it with `startTurn({ ifBusy: "queue" })` to continue a thread when its background work is done.
+- New exported types: `AgentTurnBusyPolicy`, `AgentTurnSkipped`, `AgentJobSettledListener` from `gemi/ai`.
+
+# 0.191.0
+
+## ai: a sub-run uses the parent run's per-run provider (#1171)
+
+**Behaviour change (minor).** See [AI Providers → A provider per run](docs/ai-providers.md#a-provider-per-run).
+
+- A sub-run started with `ctx.runAgent` now uses the provider its parent run was given with `stream({ provider })`. Before, it always used the sub-agent's own provider from `Agent.create`, so a recorded or rerouted run still sent its sub-agents' calls to the live model.
+- Runs started without a `provider` are unchanged: each sub-agent keeps its own.
+- `RunAgentParams.provider` is new: the provider for that one sub-run, which wins over the inherited one. To keep the old behaviour for a sub-agent, pass `provider: subAgent.provider`.
+
+## client: `<Head viewport themeColor>` (#1172)
+
+**New API, no behaviour change.** See [Views and layouts → Viewport and theme colour](docs/views-and-layouts.md#viewport-and-theme-colour).
+
+- `<Head viewport={{ fit, interactiveWidget }}>` adds `viewport-fit` and `interactive-widget` to the viewport meta. Without the prop it is `width=device-width, initial-scale=1`, as before.
+- `<Head themeColor>` renders `<meta name="theme-color">`: one colour, or a list of `{ color, media? }` (e.g. one per `prefers-color-scheme`).
+- New exported types: `HeadViewport`, `HeadThemeColor` from `gemi/client`.
+
+# Upgrading from 0.189.0 to 0.190.0
+
+## ai: a stream that keeps trickling is cut at `streamMaxDurationMs`, and a runaway tool call is asked again (#1169)
+
+**Behaviour change (minor).** See [AI Providers → Timeouts](docs/ai-providers.md#timeouts) and [Retries](docs/ai-providers.md#retries).
+
+- `OpenAIProvider` and `AzureOpenAIProvider` take `streamMaxDurationMs` (default 300 000): a wall clock for each attempt's stream, from the response headers on, that no chunk resets. Before, a stream that never went silent (one tool call whose arguments kept streaming for minutes) was bounded only by the run's `maxRunDurationMs`. Past the limit the attempt is aborted with a retryable `provider_error`. `0` turns it off.
+- They also take `maxToolArgumentChars` (default `0`, off): the most argument text one tool call may stream without finishing. Past it the attempt is cut the same way.
+- An attempt that breaks (by these limits, `streamIdleTimeoutMs`, a dropped socket or a retryable `response.failed`) while it has sent only the arguments of unfinished tool calls is now retried under `maxRetries`, instead of ending the step with an error. Before the retry the provider stream yields a new `ProviderEvent`, `{ type: "tool-call-discard", toolCallIds }`. The agent forgets those calls (they no longer end up as calls with an `invalid_tool_input` result) and emits a new `AgentStreamEvent`, `{ type: "tool-call-discard", messageId, toolCallIds }`, which the client reducer applies by removing those partial tool-call parts. Text, reasoning, output or a completed tool call still commits the attempt, as before.
+- **Custom clients** that reduce the stream themselves should handle `tool-call-discard` by removing the named `partial` tool-call parts. One that ignores it shows the stale partial until the thread is reloaded (the stored message does not have it). **Code that wraps or reads a provider stream** may now see `tool-call-discard`; a custom `AgentProvider` need not send it.
+- To keep the old behaviour, set `streamMaxDurationMs: 0`. The retry after tool-call deltas has no switch of its own; `maxRetries: 0` turns off every stream retry.
+
+# Upgrading from 0.188.0 to 0.189.0
+
+## ai: a streamed answer that goes silent is cut at `streamIdleTimeoutMs` (#1167)
+
+**Behaviour change (minor).** See [AI Providers → Timeouts](docs/ai-providers.md#timeouts).
+
+- `OpenAIProvider` and `AzureOpenAIProvider` take `streamIdleTimeoutMs` (default 120 000): the longest a stream may send nothing, keepalives included, after its response started. Before, `timeoutMs` stopped at the response headers and nothing bounded the stream, so a stalled step waited for the run's `maxRunDurationMs`.
+- Past the limit, the attempt's request is aborted and the stream fails with a retryable `provider_error`. Before the first content event it is retried under `maxRetries`; after it, the call ends with that error and nothing is repeated. In a `FallbackProvider` chain, a leg that stalls before output falls back as a timeout does.
+- The caller's signal still wins: an abort ends the call as `aborted`, not as a timeout.
+- To keep the old behaviour, set `streamIdleTimeoutMs: 0` on the provider config. An app on a low reasoning effort can set it lower to notice a stall sooner.
+
+# Upgrading from 0.187.0 to 0.188.0
+
+## storage: `Storage.fetch()` without a signal has default limits (#1164)
+
+**Behaviour change (minor).** See [File Storage → Default limits without a signal](docs/file-storage.md#default-limits-without-a-signal).
+
+- A `Storage.fetch()` call without a `signal` used to wait forever when the backend stalled. It now has two limits, set on the `filesystem` config: `fetchTimeoutMs` (time until the response arrives, default 30 000) and `fetchIdleTimeoutMs` (longest gap between body chunks while the body is read, default 30 000; it resets on every chunk, so a large file on a slow but steady link is not cut).
+- Past either limit, the call rejects (or the body errors) with `StorageFetchTimeoutError`, exported from `gemi/services`, and the request is aborted. It applies on every driver, custom ones included.
+- A call that passes its own `signal` behaves as before: the defaults are off for it.
+- To keep the old unbounded behaviour, pass a `signal`, or set `fetchTimeoutMs: 0` and `fetchIdleTimeoutMs: 0` in `app/config/filesystem.ts`. A code path that streams objects whose backend may legitimately pause for more than 30s should raise `fetchIdleTimeoutMs` or pass a signal.
+- A `FilesystemManager` an app rebinds itself without these fields gets the 30s defaults.
+
+# Upgrading from 0.186.1 to 0.187.0
+
+## static views: islands read the queries the handler prefetched (#1155)
+
+**New behaviour (minor). Nothing to change in apps.** See [Static views and islands → Data the handler prefetched](docs/static-views-and-islands.md#data-the-handler-prefetched).
+
+- On a static page, an island's `useQuery` reads the queries the view handler started with `Query.prefetch` or `Query.instant`: it renders their data on the server, the document carries the ones islands read in `<script type="application/json" id="gemi-island-queries">`, and the island hydrates with that data without fetching it. Before, an island rendered such a query without data and fetched it after hydration.
+- Only prefetched queries an island read are shipped. A page whose islands read none, and a page without islands, is byte for byte the same as before. A query the handler did not prefetch is still not fetched on the server.
+- In the browser, the islands of a page share one query cache. Before, an island's `useQuery` had no cache of its own, so a query that suspended in an island could fetch again on every render.
+- The data is in the page source. A page whose islands read a query that differs per visitor must not be cached publicly (`cacheControl`).
+- The island runtime's source changed. It is a module of its own, not inline, so the CSP hashes (`ISLAND_LOADER_CSP_HASH`, `STATIC_NAVIGATION_CSP_HASH`) are unchanged.
+
+# Upgrading from 0.186.0 to 0.186.1
+
+## static views: a `<style>` injected at runtime no longer turns client navigation off (#1153)
+
+**Fix (patch). Nothing to change in apps.** See [Static views and islands](docs/static-views-and-islands.md).
+
+- With `.static({ navigation })`, the next page's stylesheets are compared with the ones the server sent for the current page, not with the live `<head>`. A `<style>` that client code adds after load (vaul, sonner, emotion) no longer makes every link a full page load; it stays where the library put it. A real stylesheet difference between two pages is still a full load.
+- The runtime's source changed, so `STATIC_NAVIGATION_CSP_HASH` has a new value. Apps that use the constant get it automatically; a hash copied into a CSP by hand must be updated.
+
+# Upgrading from 0.185.0 to 0.186.0
+
+## ai: `useChat` keeps the HTTP status of a refused request (#1151)
+
+**New API (minor). Nothing to change in apps.** See [Mobile Clients → Behaviour worth knowing](docs/mobile-clients.md#behaviour-worth-knowing).
+
+- `useChat`'s `error` and `onError` are typed `ChatError` (exported from `gemi/ai/client`): an `AgentError` plus, for a request the server refused before its stream started, `status` (the HTTP status), `serverCode` (the `error.code` of the server's JSON answer, as sent, including codes the `AgentErrorCode` union does not name) and `body` (the parsed JSON, or the text when it was not JSON; absent when empty). This covers sends, tool answers and `stop`.
+- `code`, `message` and `retryable` are unchanged. A test that compares such an error with `toEqual` now sees the new fields; use `toMatchObject` or add them.
+- The run's own `error` event (after a 2xx) and a request with no answer have none of the three.
+
+# Upgrading from 0.184.0 to 0.185.0
+
+## ai: `generate({ onPartial })` and `parsePartialJson` (#1149)
+
+**New API (minor). Nothing to change in apps.** See [AI Generate → Streaming the answer](docs/ai-generate.md#streaming-the-answer).
+
+- `GenerateParams.onPartial(partial, info)`, on `generate` and `ctx.generate` (and `job.generate`): called while the answer streams, with the JSON so far parsed leniently (open strings, objects and arrays closed; a key with no value yet, an unfinished number and a half-written literal left out), only when the parsed value changed or a container closed. `info.attempt` goes up when a retry starts over; `info.closed` lists the JSON paths (`$`, `$.items[0]`, `$["a key"]`) of the arrays and objects the piece closed. It does not change the result, retries, usage or logging; a throw is logged with `Log.warning` and ignored.
+- `parsePartialJson(text)` exported from `gemi/ai`, with the types `DeepPartial` and `GeneratePartialInfo`.
+
+# Upgrading from 0.183.1 to 0.184.0
+
+## auth: `GitHubOAuthProvider` (#1141)
+
+**New API (minor). Nothing to change in apps.** See [Authentication → OAuth](docs/authentication.md#oauth).
+
+- `new GitHubOAuthProvider({ clientId?, clientSecret?, redirectPath?, scope?, authorizationParams?, resolve? })`, exported from `gemi/services` (with the type `GitHubOAuthProviderConfig`). Defaults: `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`, `/auth/oauth/github/callback`, scope `read:user user:email`.
+- State and PKCE (S256) on the authorization URL; the exchange posts the secret in the body with `Accept: application/json`.
+- `providerId` is the numeric GitHub user id as a string. The email is the primary verified address from `GET /user/emails` (`emailVerified: true`); otherwise the public profile email, unverified.
+- Takes the per-request `resolve` of #1140.
+
+## auth: OAuth providers resolve their client and callback origin per request (#1140)
+
+**New API (minor). No default behaviour change.** See [Authentication → One provider, many hosts](docs/authentication.md#one-provider-many-hosts).
+
+- `GoogleOAuthProvider`, `XOAuthProvider` and `InstagramOAuthProvider` take `resolve: ({ req, origin }) => ({ clientId?, clientSecret?, origin? }) | null`, asked once per request. The `redirect_uri` becomes the resolved `origin` + `redirectPath` for both the authorization URL and the token exchange; `origin` in the context is the request's public origin (`route.domains`' host, trusted proxy included, with `X-Forwarded-Proto`'s scheme). Fields left out fall back to the static options and `HOST_NAME`. `null` turns the provider off for the request (404 on its routes, left out of `Auth.oauthProviders()`), as `enabled` does; outside a request such a provider is off.
+- The round trip's signed state cookie now also records the `redirect_uri` the authorization URL carried. A callback for which the provider answers a different one is refused with the new failure code `redirect_mismatch`, before the code is exchanged. A cookie minted before the upgrade has none and is not checked.
+- `OAuthProvider` gains `protected clientFor(req)` (default: no per-request client), `isAvailable(req)` and `redirectUriFor(req)`. A custom provider needs no change; one that defines its own methods with these names should rename them.
+- Type-level: the built-in providers' `getRedirectUrl` is typed `string | Promise<string>` (it was `string`). It is still synchronous without `resolve`; code calling it directly can `await` it.
+- New type exports from `gemi/services`: `OAuthClient`, `OAuthClientContext`, `OAuthClientResolver`, `ResolvedOAuthClient`.
+
+# Upgrading from 0.183.0 to 0.183.1
+
+## client: `useRoute()` is the route template and `useLocation()` the URL, on every render (#1134) — behaviour change (fix)
+
+On a route with params, the first render of a page loaded directly reported the route template (`/users/:userId/ai`) from both `useLocation().pathname` and `useRoute().pathname`, and after a client navigation both reported the resolved URL (`/users/7/ai`). Now, on the server render, after hydration and after any navigation:
+
+- `useRoute().pathname` (and `startsWith`) is the matched route's template, as its `ViewPaths` type says. On the `404` view, which matched no route, it is still the requested path (#952).
+- `useLocation().pathname` is the resolved URL, without its locale segment.
+- A `Link` to the current page is `data-active` on a direct load too; before, only after a navigation.
+
+What to check in apps: code that compared `useRoute().pathname` with a resolved URL (it only matched after a navigation) should compare `useLocation().pathname`; code that read the template from `useLocation().pathname` (it only had it on the first render) should use `useRoute()`. `useBreadcrumbs()` and `useNavigate`/`Link`'s shallow detection read the right value on the first render now.
+
+`gemi/testing`'s `<Page>` reports the same pair: `useRoute().pathname` is its `pathname` prop as given (the template), `useLocation().pathname` the resolved URL. It used to report the resolved URL from both. A `<Page>` test asserting `useRoute().pathname` equals the resolved URL needs the template instead.
+
+# Upgrading from 0.182.0 to 0.183.0
+
+## auth: rate limits on the password routes (#1136) — behaviour change
+
+The email + password routes are now rate limited, through the limiter and keys the email-code routes use. See [Authentication → Password rate limits](docs/authentication.md#password-rate-limits).
+
+- Defaults (`[count, windowSeconds]`): sign-in (`/auth/sign-in`, `/auth/sign-in-v2`, and `/auth/change-password` per signed-in address) `{ perEmail: [10, 900], perIp: [50, 900] }`; sign-up `{ perIp: [10, 3600] }`; forgot password `{ perEmail: [5, 900], perIp: [20, 900] }`; reset password `{ perIp: [20, 900] }`. Over a limit: 429 `{ error: { kind: "rate_limit" } }`.
+- New config `auth.passwordLimits: { signIn?, signUp?, forgot?, reset? }`, each a `CodeRateLimits` (`false` turns one off).
+- `auth.rateLimitKey` is also asked with the scopes `"sign-in"`, `"sign-up"`, `"forgot"` and `"reset"`, so a partition per tenant covers these limits too. A `rateLimitKey` that switches on `scope` exhaustively needs the new cases (type-level: `AuthRateLimitKeyArgs["scope"]` is now `AuthRateLimitScope`).
+- **What to check:** end-to-end tests that sign in or sign up many times from one client now hit the limits; turn them off in the test config (`passwordLimits: { signIn: { perEmail: false, perIp: false }, signUp: { perIp: false } }`). An app that already limits these routes itself can turn gemi's off the same way.
+- New type exports from `gemi/services`: `PasswordRateLimits`, `AuthRateLimitScope`. `enforceCodeRateLimits` (internal) takes the new scopes and an optional `onRefused` callback.
+
+## auth: per-request flow switches (#1135)
+
+**New API (minor). No default behaviour change for boolean switches.** See [Authentication → Per-request switches](docs/authentication.md#per-request-switches).
+
+- `auth.password`, `auth.magicLink`, `auth.verifyEmail` and `auth.emailCode.enabled` each also take a function of the request, `({ req }) => boolean | Promise<boolean>`, asked on every request they guard. Off for a request, a flow answers the same 404 as when it is `false`.
+- An `oauthProviders` entry takes `enabled` (a boolean or such a function) beside `feature`. Off, the provider is treated like one whose feature is off: 404 on its routes, left out of `Auth.oauthProviders()`. Outside a request a function-gated provider is off.
+- A function counts as "may be on" for the views the auth routes need: an app that sets `emailCode.enabled` to a function needs `auth/MagicLinkSignIn`, and that page answers 404 on a request where both `magicLink` and `emailCode.enabled` are off.
+- Behaviour change at boot: `verifyEmail` and `emailCode.enabled` are now checked like `password` and `magicLink`. A value that is neither a boolean nor a function (say `"false"`, or `null`) fails the boot instead of being read as truthy or falsy. The boot error now reads "must be true, false or a function of the request".
+- `generateEmailVerificationToken`'s default returns `""` only for a static `verifyEmail: false`; for a function, `signUp` stores `""` when it answers false for the request.
+- New type exports from `gemi/services`: `AuthSwitch`, `AuthSwitchContext`. `enabledOAuthProvider` / `enabledOAuthProviderNames` (internal) take an optional request.
+
+# Upgrading from 0.181.0 to 0.182.0
+
+## client: jittered reconnect backoff for `useSubscription` (#1132) — behaviour change
+
+`useSubscription`'s reconnect wait is now jittered the way `useQuery`'s default retries are since 0.180.0 ("equal jitter"): each wait is a random point between half and all of the backoff step, so 0.5–1s, 1–2s, 2–4s, … still capped at 30s, and 0.5–1s after a stream that had connected. A server restart ends every open tab's stream in the same instant; they no longer all reconnect in the same instant too.
+
+- A server's `Retry-After` (on a `429`/`503`) is still waited out exactly.
+- Nothing to change in apps. Tests that drove the reconnect by advancing fake timers exactly 1s still pass (the jittered wait is never longer than the step); a test asserting a reconnect could not happen before 1s can pin `Math.random` (`vi.spyOn(Math, "random").mockReturnValue(1)` gives the old 1s, 2s, 4s).
+- `follow` (internal, `client/subscriptionStream`) takes an optional `random` source; `equalJitter(step, random?)` is a new internal helper in `client/retryPolicy`, also used by `retryDelayFor`.
+
+# Upgrading from 0.180.0 to 0.181.0
+
+## ai: usage limits for agent runs (#1124)
+
+**New APIs (minor). No default behaviour change; nothing to change in apps.** See [AI Usage and Cost → Usage limits](docs/ai-usage.md#usage-limits).
+
+- `Agent.stream({ usageLimits })` and `AgentController.usageLimits(req, { body, context })` (and the `usageLimits` hook): budgets on `tokens`, `steps` (model calls) and `toolCalls`, for the run (`run`) and for keys shared across runs (`scopes`, kept in a `UsageLimitStore`; `MemoryUsageLimitStore` by default), plus `onUsage` to hear what was spent.
+- A run over a limit ends with `finishReason: "error"` and the new `AgentErrorCode` `"usage_limit"`; `result().error.usageLimit` (`AgentRunFailure`, server-side) says which limit.
+- Type-level: `AgentErrorCode` has a new member, `"usage_limit"`. An exhaustive `switch` over it needs a case.
+- New exports from `gemi/ai`: `MemoryUsageLimitStore`, `defaultUsageLimitStore` and the types `AgentUsageLimits`, `UsageLimit`, `UsageCounts`, `UsageLimitHit`, `UsageLimitStore`, `UsageReport`.
+
+## ai: an agent's tools per turn (#1123)
+
+**New APIs (minor). No default behaviour change; nothing to change in apps.** See [AI Agent Context → Tools per turn](docs/ai-agent-context.md#tools-per-turn).
+
+- `Agent.stream({ tools })`: tools (or namespaces) for that run only, beside the agent's. A name the agent already uses throws from `stream`.
+- `Agent.stream({ activeTools })`: the tool and namespace names the model is offered in that run; others aren't sent, and a call to one is answered as an unknown tool. Calls pending from an earlier turn still resolve. Skills and memory tools aren't filtered. An unknown name throws.
+- `AgentController.runTools(req, { body, context })` (and the `runTools` hook) answers `{ tools?, activeTools? }` once per turn, after `context()`.
+- New type export from `gemi/ai`: `AgentRunTools`.
+
+## auth: partition the auth rate-limit keys, e.g. per tenant (#1125)
+
+**New API (minor). No default behaviour change; nothing to change in apps.** See [Authentication → Email codes](docs/authentication.md#email-codes-sign-up-or-sign-in).
+
+- `auth.rateLimitKey({ req, scope, limit })` answers a partition (a tenant id) that is added to the key of the email-code and magic-link rate limits (`emailCode.requestLimit`, `emailCode.verifyLimit`; `scope` is `"request"`, `"verify"` or `"link"`, `limit` is `"perEmail"` or `"perIp"`). The same address in two tenants then has two budgets. Answering nothing keeps the key exactly as before.
+- New type exports from `gemi/services`: `AuthRateLimitKey`, `AuthRateLimitKeyArgs`.
+- `enforceCodeRateLimits` (internal) takes the hook as an optional fifth argument.
+
+## auth: lifecycle hooks are handed the request (#1126)
+
+**New API (minor). Nothing to change in apps.** See [Authentication → hooks](docs/authentication.md).
+
+- `onSignIn(session, search, { req })`, `onSignUp(user, token, search, { req })`, `onSignOut(user, { req })`, `onForgotPassword(user, token, { req })` and `onResetPassword(user, { req })` get a trailing `{ req }`; `onMagicLinkCreated` and `onUserCreated` get `req` in their object argument. Existing hooks that declare fewer parameters keep working.
+- New type export from `gemi/services`: `AuthHookContext`.
+- Type-level: the protected `AuthController.linkOAuthAccount` and `createOAuthUserWithoutEmail` take a required `req` in their argument object. A subclass that forwards its `args` to `super` is unaffected; one that builds the object itself has to pass the request.
+
+# Upgrading from 0.179.0 to 0.180.0
+
+## auth: a failed session lookup is a 500, not "signed out" (#1120) — behaviour change
+
+`UserProvider.findSession` caught every error from the session query and returned `null`, so a database blip (a dropped connection, a pool timeout) or a schema mismatch in the session `select` read as "no session": `auth` API routes answered 401 `authentication`, page loads and navigations were redirected to sign-in, and `Auth.userOrNull()` returned `null`. It now lets the error through:
+
+- **API routes** behind `auth`, or calling `Auth.user()` / `Auth.userOrNull()`, answer **500** `server_error` during such a failure. `useQuery` retries 5xx; mutations get `kind: "server_error"`.
+- **Page loads and navigations** get the error page, not the sign-in redirect.
+- **`Auth.userOrNull()`** throws, as its documentation already said.
+- **A missing, unknown or expired session** is unchanged: 401 and the sign-in redirect.
+- **Sign-in** is unaffected: reading the new session back after it was written falls back to the row just created if the read fails, as it already did when the read came back empty.
+- **Sign-out** during a database failure now answers 500 instead of clearing the cookie while the session row stays live.
+
+**What to check:**
+- A `findSession` override that calls `super.findSession` and relied on it never throwing: it now can. Return `null` only for a missing session and let lookup errors throw (see [Lookup errors](docs/authentication.md#lookup-errors)).
+- A session `select` (`sessionSelect()`) naming a column your schema does not have used to sign everyone out silently; it now fails every signed-in request with a 500, with the Prisma error in your logs.
+- Error tracking (`onException`, `onRequestFail`) now sees these failures as 500s.
+
+## client: jittered default retry backoff for `useQuery` — behaviour change
+
+The default background-retry wait of a `suspense: false` query is now jittered ("equal jitter"): each wait is a random point between half and all of the exponential step, so 0.5–1s, 1–2s, 2–4s, … still capped at 30s. A failure every open tab sees at once (a database blip, now a retried 500 per the entry above) no longer brings all of them back in the same instant on every retry.
+
+- An explicit `retryDelay` (a number or a function, per call or in `queryConfig`) and a server's `Retry-After` are still used exactly.
+- `retryDelayFor` (internal) takes an optional `random` source; tests that assert exact default delays can pin `Math.random` (`vi.spyOn(Math, "random").mockReturnValue(1)` gives the old 1s, 2s, 4s).
+
+## client: `onAuthenticationError` on `init()` for a session that ends on an open page (#1119)
+
+**New API (minor). No default behaviour change; nothing to change in apps.** See [Authentication → A session that ends while the page is open](docs/authentication.md#a-session-that-ends-while-the-page-is-open).
+
+- `init(RootLayout, { onAuthenticationError: "redirect" })` sends the tab to the sign-in page, with the current page as `?redirect=`, when an `/api` query or mutation is refused with a 401 `authentication`. A function `({ source, path, error, signInUrl, redirect }) => void` is called instead, for a prompt or anything else.
+- Before acting, gemi asks `/auth/me` once, uncached, a second after the refusal; only a second `authentication` refusal triggers the hook. A session that is still there, or no clear answer, refetches the failed queries instead. One check and one call per incident (per page); at most two checks per page.
+- Never for `authorization` / `permission` refusals, and never for `/auth/me` itself.
+- Mutation callers still get their error unchanged.
+- **Server:** an `authentication` 401 to an `/api` request now carries an `x-gemi-sign-in` header with the sign-in path (`auth.signInPath`, or the route's `"auth:/x"`). Against an older server without it, the client falls back to `/auth/sign-in`.
+- New type exports from `gemi/client`: `OnAuthenticationError`, `AuthenticationErrorContext`.
+
+# Upgrading from 0.178.0 to 0.179.0
+
+## services: Instagram publishing helper (#1117)
+
+**New APIs (minor). Nothing to change in apps.** See [Instagram → Publishing](docs/instagram.md#publishing).
+
+- `Instagram.for(connection, options?)` (from `gemi/services`) publishes to a connected Instagram account: `publishImage`, `publishCarousel`, `publishReel`, `publishStory` (each resolves `{ mediaId, permalink? }` and takes `{ signal?, timeoutMs? }`), `publishingLimit()` and `containerStatus(id)`.
+- Containers holding video are polled until `FINISHED` (2 s backoff up to 10 s, 5 minute timeout, configurable per publisher with `pollIntervalMs`, `maxPollIntervalMs`, `timeoutMs`). The Graph API version is the provider's `graphApiVersion` unless `graphApiVersion` is passed.
+- Inputs are checked before any call (caption length, hashtags, @mentions, carousel size, public https media URLs, user tags). Failures throw `InstagramPublishError` with a `code` (`invalid_input`, `permission_denied`, `rate_limited`, `quota_exceeded`, `invalid_media`, `expired`, `reconnect_required`, `transient`, `unconfirmed`, `timeout`, `graph_error`). A dead token still marks the connection and throws `OAuthReconnectRequiredError`.
+- Apps that publish through `connection.fetch` by hand keep working; switching is optional.
+- New exports from `gemi/services`: `Instagram`, `InstagramPublisher`, `InstagramPublishError`, `INSTAGRAM_LIMITS` and the `Instagram*Post`, `InstagramPublished`, `InstagramPublishingLimit`, `InstagramContainerStatus`, `InstagramPublisherOptions`, `InstagramPublishOptions`, `InstagramPublishErrorCode` types.
+
+# Upgrading from 0.177.0 to 0.178.0
+
+## views: more `Meta` tags (#1115)
+
+**New APIs (minor). Nothing to change in apps; existing output is unchanged.** See [Views and Layouts → Page metadata](docs/views-and-layouts.md#page-metadata-head-and-the-meta-facade).
+
+- `Meta.openGraph` takes `siteName` (`og:site_name`), `twitterTitle` (`twitter:title`) and `twitterDescription` (`twitter:description`). Each is rendered only when set; the Twitter ones do not default to `title`/`description`.
+- `twitterImageAlt`, `twitterImageWidth` and `twitterImageHeight` accept `null`, which leaves the tag out instead of following `imageAlt`/`imageWidth`/`imageHeight`.
+- `Meta.tags([{ name | property, content }])` adds `<meta>` tags (e.g. site-verification tokens) that `<Head />` renders and a client-side navigation replaces, like the robots tag. Calls add up.
+- `Meta.alternates` also takes `{ type, href }`: a `<link rel="alternate" type>` without `hreflang`, e.g. the page as `text/markdown`.
+- New types exported from `gemi/http`: `MetaTag`, `MetaAlternate`, `TypedAlternateLink`. `AlternateLink` (and the sitemap's use of it) is unchanged.
+- Type-level: `OpenGraphParams.twitterImageAlt|Width|Height` now include `null`; code that reads them back from the type needs to handle it.
+
+# Upgrading from 0.176.0 to 0.177.0
+
+## ai: client-side tool data is typed as its JSON form (#1107)
+
+**Type change (minor), plus one runtime change: `MemoryAgentStore` stores messages as JSON.** See [AI Tool Approvals → Tool data in the browser is JSON](docs/ai-tool-approvals.md#tool-data-in-the-browser-is-json).
+
+- A tool's `output`, `progress` and `preview` reach the browser as JSON, and are now typed that way there: `Jsonify<T>` of the server type. A `Date` is a `string`, anything with `toJSON()` is what it returns, `undefined`/function/symbol members are dropped (optional when they may be `undefined` or are `void`; `null` inside arrays), `Map`/`Set` are `{}`, `bigint` is `never`. At the top level `undefined` stays (`Foo | undefined` is `Jsonify<Foo> | undefined`, a `void` tool is `undefined`). A type that is JSON already is unchanged, so tools returning plain data see no difference.
+- `MemoryAgentStore` now stores a JSON copy of each message (as the database store always did), so `loadThread`/`readThread` hand back strings for `Date`s and drop `undefined` members in dev and tests too. Server code or tests that read a `Date` instance back from a memory-store thread now get its ISO string.
+- Where: `AgentRouteRPC`'s `tools` is now `JsonToolShapes<AgentToolShapes<agent>>`, so everything `useChat` types from the route takes the JSON form (`messages`, `pending`, `onToolResult`, `onToolProgress`, `initialMessages`, `initialPending`, `setMessages`). `AgentController.readThread` / `ThreadMessage<A>` answers `AgentMessage<JsonToolShapes<AgentToolShapes<A>>>`, so it still goes into the route's `useChat` with no cast.
+- Unchanged: `input` (typed by its schema, JSON already), and every server-side type: `ToolShapesOf`, `AgentToolShapes`, controller hooks, `startTurn`, `AgentRun` results.
+- New exports from `gemi/ai` and `gemi/ai/client`: `Jsonify<T>` and `JsonToolShapes<T>`.
+
+What can stop compiling (only for tools whose output, progress or preview is not plain JSON, such as one holding a `Date`, a class instance, a `Map`, a function or an `undefined` member):
+
+- **Client code that used those values as their server types**, such as `part.output.createdAt.getTime()` or `call.preview.expiresAt.toLocaleString()`. At run time these were already strings; parse them (`new Date(part.output.createdAt)`).
+- **Components whose props take a preview or an output typed with the server type**, such as `function WriteCard(props: { preview: WritePreview })` where `WritePreview` holds a `Date`. Type the prop as the client form, `preview: Jsonify<WritePreview>` (from `gemi/ai/client`), or derive it from `useChat`'s `pending`. Test fixtures that cast ISO strings `as unknown as Date` can use plain strings.
+- **`readThread` results or `useChat` messages annotated with the server-side shapes**, such as `AgentMessage<AgentToolShapes<typeof agent>>[]` (which the 0.176.0 notes suggested), or a helper taking that type. Use `ThreadMessage<typeof agent>[]` or `AgentMessage<JsonToolShapes<AgentToolShapes<typeof agent>>>[]`.
+- **Server-typed messages passed to `useChat`'s `initialMessages`** (for example a list built from `AgentMessage<AgentToolShapes<…>>`). Type them in the JSON form, or let `readThread` type them.
+- **Callbacks annotated with server-side part types**, such as `onToolResult: (part: ToolResultPart<AgentToolShapes<typeof agent>>) => …`. Annotate with `ToolResultPart<JsonToolShapes<AgentToolShapes<typeof agent>>>`, or let it be inferred.
+- **Exact type assertions** on `AgentRouteRPC<…>["tools"]`, such as `toEqualTypeOf<AgentToolShapes<typeof agent>>()`, need `JsonToolShapes<AgentToolShapes<typeof agent>>` (for any agent, since the type is a new mapped type even when every tool is JSON already).
+
+## ai: `useChat` keeps a pending call until its answer is taken (#1106)
+
+**New behaviour (minor). Workarounds can be removed; nothing has to change.** See [AI Tool Approvals → While the answer is sent](docs/ai-tool-approvals.md#while-the-answer-is-sent).
+
+- `approve`/`answer` no longer take the calls out of `pending` as the turn goes out. They stay, marked `answering: true`, until the server answers the request. On a 2xx they leave `pending` as before; on a network error or non-2xx they are plain pending again, with the failure in `error`/`onError`, and answering again retries. Apps that re-read the thread and remounted the chat after a failed approval can drop that.
+- While an answer is in flight, `status` stays `awaiting-input` (it used to be `submitted` at once). Answering the same call the same way again sends nothing and resolves with the request in flight; answering another held call (or the same one differently) is not sent and is reported as `invalid_tool_result` in `error`/`onError`, since the turn in flight settles every held call. The same call answered twice in one tick is sent once.
+- `stop()` during an answer puts the calls back to plain pending. `initialPending` drops a persisted `answering` mark.
+- `UseChatResult.pending` is typed `ChatPendingToolCall<T>[]` (new, exported from `gemi/ai/client`): `PendingToolCall<T>` plus `answering?: boolean`. It is still assignable to `PendingToolCall<T>[]`.
+
+What to check:
+
+- **UIs that show a spinner on `status === "submitted"` right after a click on Approve** now see `awaiting-input` until the server answers; use `call.answering` for that window.
+- **UIs that show a retry message on `status === "error"` after a failed approval.** The calls are back, so `status` is `awaiting-input` with `error` set (it used to be `"error"`, with no calls left to answer). Read `chat.error` for the message. A failure after the server took the answer (the stream drops after a 2xx) still ends `"error"` with `pending` empty.
+- **Exact type assertions** such as `expectTypeOf(chat.pending).toEqualTypeOf<PendingToolCall<…>[]>()` need `ChatPendingToolCall<…>[]`.
+
+## http: route handlers passed by reference receive the request (#1110)
+
+**Fix (patch). Nothing to change in apps.** See [Routing → HTTP method handlers](docs/routing.md#http-method-handlers).
+
+- A function passed by name to `this.get`/`post`/`put`/`patch`/`delete`/`stream`/`file` (`this.get(showUser)`) is now called with the request, as an inline handler is. Before, it got nothing, and the first `req.` threw a 500. A `function` declaration passed this way was also mistaken for a controller class and failed the same way; it now runs as a callback.
+- The same holds for any handler the build does not rewrite: an inline `(req) => ...` with no type annotation, or a controller method declared outside `http/controllers/` or with an untyped parameter.
+- Only handlers that declare a parameter with no default are handed one. Inline handlers, rewritten to `(req = new HttpRequest())` or `(req = new MyRequest())`, keep building their own, so a custom request class on an inline handler or controller method still applies. A function passed by name gets a plain `HttpRequest`; build a custom request class inside it (`new MyRequest()`) to validate against its `schema`.
+- View routes already passed the request; they are unchanged.
+
+## Views: `cache:public` is lowered to `private` when the response sets a cookie (#1098)
+
+**Behaviour change (fix). Most apps change nothing; read on if a hydrated view is meant to be cached by a CDN.** See [`cache`](docs/middleware.md#cache--cachemiddleware) and [Static views → Cookies and caching](docs/static-views-and-islands.md#cookies-and-caching).
+
+- A regular (non-static) view response, the document or its `.json` navigation, that sets any cookie and whose `Cache-Control` has `public` or `s-maxage` is now sent `private`: `public` becomes `private`, `s-maxage` and `proxy-revalidate` are dropped, and `max-age`, `stale-while-revalidate` and the other directives are kept. The cookies are still sent. Development logs a warning once per route.
+- In practice this covers every hydrated view under `cache:public` (or a middleware/handler setting `public`/`s-maxage`): gemi sets `csrf_token` on every hydrated document, `session_id` on a first visit, and `i18n-locale` on documents and `.json` navigations. When sessions are created is unchanged.
+- What can change for apps: a CDN or proxy in front of such pages stops caching them (or, if it ignored `Set-Cookie`, stops replaying one visitor's cookies to others). Browsers still cache for `max-age`. A page that should be served from a shared cache is a static view: `this.view(...).static({ cacheControl: "public, ..." })`, which sets no cookie of gemi's own.
+- Static views, file routes and api routes are unchanged. A `cache:public` in the `global` middleware list is lowered the same way on pages (api responses keep it).
+
+# Upgrading from 0.175.1 to 0.176.0
+
+## ai: typed `PendingToolCall.preview` and `readThread` messages (#1100)
+
+**New types (minor). Casts for either can be removed; see below for the few places that can stop compiling.** See [AI Tool Approvals → Showing a preview](docs/ai-tool-approvals.md#showing-a-preview).
+
+- A pending call's `preview` is typed by what the tool's `approvalPreview` returns (awaited). Narrowing a `PendingToolCall` (or `useChat`'s `pending`) on `name` types `preview` with no cast. A tool without `approvalPreview` has `preview?: never`; `PendingToolCall` without type arguments, or over a hand-written `ToolShapes` with no `preview` member, keeps `preview?: unknown`.
+- `AgentTool` takes a sixth type parameter, `Preview`. `AgentTool.create` and `withContext<Ctx>().tool` infer it (default `never`); the class's own default is `unknown`, so `AgentTool<string, any, any, any, any>` and other five-argument spellings still hold any tool. `AgentTool.ask` returns `Preview` `never`. `ToolShapesOf` emits `preview` for every tool, and `ToolShape` has an optional `preview` member. `ToolApprovalPreview<Input, Ctx, Preview = unknown>` returns `Preview | Promise<Preview>`.
+- `AgentController.readThread` answers `ThreadMessage<A>[] | null`: `AgentMessage<AgentToolShapes<A>>` for a controller with a concrete agent, so it goes into the route's `useChat({ initialMessages })` with no cast, and `AgentMessage<any>` for a controller whose agent is not known (`AgentController`, `AgentController<any, any>`, or an agent whose tools have no literal names). A controller that picks its agent per request is typed by the agent it is declared with (`A`).
+
+What can stop compiling:
+
+- **A concrete controller's `readThread` result put where an untyped `AgentMessage[]` is declared**, such as `const messages: AgentMessage[] | null = await new ChatController().readThread(id)` or a helper taking `AgentMessage[]`. `AgentMessage` is invariant in its tool shapes (it already was, which is why `useChat`'s typed messages never fit `AgentMessage[]` either). Drop the annotation, type it `AgentMessage<AgentToolShapes<typeof agent>>[]` (or `ThreadMessage<typeof agent>[]`), or make the helper generic over `T extends ToolShapes`.
+- **A `readThread` result handed to a route whose agent has fewer or different tools** is now refused, since its parts can name tools that route does not handle. That is the intended check; a cast there was hiding it.
+- **`AgentTool.create<Name, Input, Output, Progress, Ctx>(…)` or `withContext().tool<Name, Input, Output, Progress>(…)` with an `approvalPreview`** still compiles, but its `preview` is typed `never` on the client, since nothing infers it. Add the preview type as the last type argument.
+- **`toEqualTypeOf<AgentTool<…>>()`-style exact type assertions** on tools now need the sixth argument (`never` for a tool without a preview).
+
+# Upgrading from 0.175.0 to 0.175.1
+
+## gemi/testing: `renderStaticDocument` works under happy-dom (#1102)
+
+**Fix (patch). Nothing to change in apps.**
+
+- `renderStaticDocument` swapped the test document's root with `replaceChild`, which happy-dom rejects ("Only one element on document allowed"). It now removes the old root and appends the new one, which jsdom and happy-dom both accept, so the helper works in tests that run under happy-dom (`// @vitest-environment happy-dom`, or `@happy-dom/global-registrator` preloaded in bun tests). What it renders is unchanged.
+
+# Upgrading from 0.174.0 to 0.175.0
+
+## i18n: `onNotFound` picks the not-found page's locale (#1099)
+
+**New behaviour (minor). Nothing to change in apps.** See [A different rule for the not-found page](docs/i18n.md#a-different-rule-for-the-not-found-page).
+
+- On views with `localeRouting: "off"`, `Lang.setLocale(locale, { cookie: false })` inside `onNotFound` now sets the locale of the not-found page: its `useDictionary` strings, `<html lang>`, the default `meta` and a `.json` navigation's `i18n.currentLocale`. Before, the `i18n` payload was already computed and the call only changed `Lang.locale()`.
+- It covers a path no route matches and a matched route that ends on the not-found page (`RecordNotFoundError`, `NotFoundError`, a refusal). Matched pages keep the locale `detectLocale` or middleware picked.
+- More generally, such a not-found page now renders in the locale current when the request ended: that includes a `Lang.setLocale` a matched route's handler made before it threw `RecordNotFoundError` or `NotFoundError`. Before, the page kept the locale from `detectLocale` or middleware while `Lang.locale()` (and so `Meta.title`) already answered with the handler's.
+- An app whose `onNotFound` or handlers already call `Lang.setLocale` on such views now gets its not-found page in that locale. Locale-routed views are unchanged: the URL decides.
+- A static `notFound` page whose locale comes from `Accept-Language` should not be cached by a shared cache under its URL alone: send `Vary: Accept-Language`, make its `cacheControl` `private`, or leave out any shared-cache directive.
+
+# Upgrading from 0.173.0 to 0.174.0
+
+## i18n: `useDictionary` inside islands on static pages (#1095)
+
+**New behaviour (minor). Nothing to change in apps.** See [Context](docs/static-views-and-islands.md#context).
+
+- On a `.static()` page, an island's own root now gets the page's locale and time zone: `useDictionary` and `useFormatter` inside an island render in the page's resolved locale (the URL's, or on a `localeRouting: "off"` group the one `view.detectLocale` or middleware's `Lang.setLocale(locale, { cookie: false })` picked) instead of the dictionary's source language and `en-US`/UTC.
+- The dictionaries islands read go in the document as `<script type="application/json" id="gemi-island-i18n">` (`{ currentLocale, defaultLocale, timeZone, dictionaries: [[id, locale, strings]] }`), and the island runtime hydrates from it with no fetch. Only dictionaries an island read during the server render are in it (with all their keys, in the page's locale only). In an app with a locale configured, every static page with islands carries the locale and zone, read or not, so an island that first calls `useDictionary` after a click still renders in the page's locale; in an app without one, a page whose islands read no zone or dictionary gets no such script.
+- An island that passed translated strings or templates as props keeps working; it can now call `useDictionary` itself, including for strings whose params only exist in the browser.
+- A test that hydrates an island with `ISLAND_HYDRATE_SOURCE` (or `renderStaticDocument` from `gemi/testing`) gets the same behaviour.
+
+# Upgrading from 0.172.0 to 0.173.0
+
+## i18n: `view.detectLocale` for views out of locale routing (#1092)
+
+**New API (minor). Nothing to change in apps.** See [Picking the locale of a group out of locale routing](docs/i18n.md#picking-the-locale-of-a-group-out-of-locale-routing).
+
+- `view.detectLocale(req, { supportedLocales, defaultLocale })` on a `view` with `localeRouting: "off"` (a `route.domains` group's, which inherits the root's unless set) returns the request's locale, e.g. from `?locale=` or `Accept-Language`. It runs for every document and `.json` request of those views before their middleware, matched or not, so a group's not-found page (`notFound`, `onNotFound`), `meta`, handlers and `useDictionary` render in it.
+- The result is matched with `resolveLocale` against `translation.supportedLocales`; `null` or an unsupported locale leaves `defaultLocale`. No `i18n-locale` cookie is set. Middleware's `Lang.setLocale` still wins.
+- Declaring it on locale-routed views fails the boot. A group that keeps locale routing under a root `view` that has one sets `detectLocale: undefined`.
+- Without it nothing changes: out of locale routing a request still renders in `defaultLocale` unless middleware picks one.
+- An app that picks the locale of such a group in a router-level middleware can move that into `detectLocale` to reach its not-found page too.
+
+## View file routes: context headers, cookies and file names (#1094)
+
+**Behaviour change (fix). Most apps change nothing; read the cookie bullet if a file route sets a cookie.** See [Files](docs/routing.md#files).
+
+- A `this.file(...)` view route whose handler returns a `Response` now gets the headers and cookies the request context collected (`cache:public`'s `Cache-Control`, a `Vary` set with `req.ctx().setHeaders`), as the other return forms and api routes already did. The `Response`'s own headers win.
+- gemi no longer sets `session_id`, `csrf_token` or `i18n-locale` on a file route, as for a static view. Cookies your middleware or handler set are still sent.
+- No `Set-Cookie` at all is sent on a file route's response whose `Cache-Control` is `public` or has `s-maxage`; development logs a warning when that drops a cookie the app set. A file route that needs to set a cookie makes its caching `private`.
+- `Content-Disposition` uses only the last segment of the file name, so a `Bun.file(path)` returned without `name` (from a file or a stream route) is no longer named by its full server path.
+
+# Upgrading from 0.171.0 to 0.172.0
+
+## `route.domains`: a group may own `/robots.txt` and `/assets/*` (#1015)
+
+**New API (minor). Nothing to change in apps.** See [Static files on a group's hosts](docs/domains.md#static-files-on-a-groups-hosts).
+
+- `view.publicFiles: false` (on a `route.domains` group's `view`, or the root's): the files copied out of `public/` are not served on those hosts; their paths (`/robots.txt`, `/favicon.ico`, ...) reach the group's routes. `/.well-known/*` is served everywhere either way. Applies to `gemi dev` too.
+- `view.assetRoutes: true`: those views' routers may declare routes under `/assets` (the boot check is skipped for them), and a path under `/assets` the build has no file for reaches them instead of a 404. Build files are still served first on every host; a missing `/assets/*.js` / `.mjs` keeps the chunk reload stub.
+- A group inherits the root `view`'s values unless it sets its own. Without either, nothing changes, and no host is resolved for a static file request.
+- New: `App.staticFiles(req)`, which the servers call. `DomainRouter.route` reuses a host the same request already resolved.
+
+## Views: a group or a page may allow translation (#1087)
+
+**New API (minor). Nothing to change in apps.** See [Translation](docs/views-and-layouts.md#translation).
+
+- `<Head />` still renders `<meta name="google" content="notranslate">` by default.
+- `translate: true` on a `view` config (the root's, or a `route.domains` group's, which inherits the root's unless set) leaves it out of those views' pages, static views and not-found pages included, so Chrome and Google Search offer to translate them.
+- `Meta.translate(allow = true)` sets it per response, from a view or layout handler, and wins over the config. `Meta.translate(false)` keeps the tag on a page of a group that allows translation.
+- On a client-side navigation the tag follows the new page. A `translate="no"` on `<html>` in the layout still blocks translation; leave it off the layout of pages that allow it.
+
+# Upgrading from 0.170.0 to 0.171.0
+
+## `route.domains.devHosts`: the dev server no longer answers every host with `custom` set (#1088)
+
+**Behaviour change (minor). Apps that open custom domains under `gemi dev` add them to `devHosts`.** See [Subdomains & Custom Domains → Development](docs/domains.md#development).
+
+- Before, declaring `route.domains.custom` made `gemi dev` answer any `Host` (Vite's `server.allowedHosts: true`). It now answers `root` and its subdomains, plus what Vite always admits (`localhost`, `*.localhost`, IP addresses), plus the new `route.domains.devHosts`. Any other host gets Vite's `403`, as it already did for apps without `custom`.
+- New `route.domains.devHosts?: string[] | true`, read by `gemi dev` only (`gemi start` ignores it). Vite's syntax: `"app.acme.test"` admits that host, `".acme.test"` the domain and every subdomain. An entry that is not a bare hostname (scheme, port, path, `*`) fails the boot.
+- **What to add:** if you open a custom domain locally (an `/etc/hosts` entry such as `127.0.0.1 app.acme.test`), or a tunnel hostname that is not under `root`, list it:
+
+  ```ts
+  domains: {
+    root: "localhost",
+    groups: [/* … */],
+    custom: { group: ":tenant", resolve /* … */ },
+    devHosts: ["app.acme.test"], // or ".acme.test" for the domain and its subdomains
+  },
+  ```
+
+  Restart `gemi dev` afterwards. Without it, those hosts get `403 Blocked request` in dev.
+- `devHosts: true` restores the old any-host behaviour, with a warning at boot. Prefer listing the hosts.
+- Nothing changes for production, for hosts under `root`, for `localhost`/IP access, or for apps without `custom`.
+- Internal: `App.devAllowedHosts()` returns `true` only for `devHosts: true`; `DomainResolver.devHosts` holds the normalized list.
+
+# Upgrading from 0.169.0 to 0.170.0
+
+## `route.view.notFound`: a group's own static not-found page (#828)
+
+**New API (minor). Nothing to change in apps.** See [A static not-found page of its own](docs/routing.md#a-static-not-found-page-of-its-own).
+
+- `view.notFound: { view, static }` (on a `route.domains` group's `view`, or the root's) renders that view as a static document, with `static.layout` as its document layout, wherever the app's hydrated `404` view would render on a document request: an unmatched path, a `NotFoundError` / `FileNotFoundError` / `RecordNotFoundError` from a handler or middleware, a refusal (`403`) or a feature gate. The status is unchanged (`404` or `403`); no client entry, `__GEMI_DATA__` or theme script is sent.
+- `onNotFound` may now return an object: with `notFound` set, it is the not-found view's props (e.g. the tenant's name and logo from `req.domain.params`). Without `notFound` the return value is ignored, as before.
+- `static.cacheControl` applies to an unmatched path only; a refusal or missing record keeps `Cache-Control: no-store`, and a gated route gets none. Cookies follow the static page's policy (`session` / `csrf` opt-ins).
+- `.json` client navigations are unchanged: they still answer `is404`, and the client renders the app's `404` view.
+- Without `notFound`, nothing changes.
+
+# Upgrading from 0.168.0 to 0.169.0
+
+## `route.domains.trustProxy` takes a list of proxies (#1013)
+
+**New API (minor). Nothing to change in apps.** See [Several proxies](docs/domains.md#several-proxies).
+
+- `trustProxy` now also accepts an array of `{ hostHeader?, clientIpHeader?, secret }`, one per proxy. On each request the first entry whose secret header is present and matches decides the host and the client's address; the others are not consulted. Put the proxy furthest from the app first.
+- Every entry keeps the existing rules: the secret is compared in constant time, every entry's secret header is withheld from `proxy()` upstreams, and a bad entry fails the boot (now also: an empty list, an entry without `secret`, an entry with neither `hostHeader` nor `clientIpHeader`, two entries with the same secret value). Errors name the entry, e.g. `route.domains.trustProxy[1].secret.value`.
+- An entry without `hostHeader` only proves the client's address and never moves the host. The single-object form keeps its `X-Forwarded-Host` default and behaves exactly as before; `true` too.
+- `GEMI_CLIENT_IP_HEADER` / `GEMI_PROXY_SECRET_HEADER` / `GEMI_PROXY_SECRET` (#958) are unchanged. They already applied to apps with `route.domains` as the fallback after `trustProxy` (the docs said otherwise and are corrected); they still do. With a list, prefer listing every proxy in `trustProxy`.
+- Internal: `DomainResolver.proxySecretHeader` (string or `null`) is now `proxySecretHeaders` (a list).
+
 # Upgrading from 0.167.0 to 0.168.0
 
 ## AI: `onToolResult` gets the call's input (#1079)
@@ -29,7 +2183,7 @@
 
 # Upgrading from 0.166.0 to 0.166.1
 
-## Client: a cancelled build-mismatch reload no longer stalls later navigations (folio#2750)
+## Client: a cancelled build-mismatch reload no longer stalls later navigations
 
 **Fix (patch). Nothing to change in apps.**
 
@@ -237,7 +2391,7 @@
 
 - New option `onRedisError: "memory" | "open" | "closed"`, **default `"memory"`**: a call that Redis fails, times out on, or that finds the client disconnected is counted by an in-process limiter (new option `fallback`, default a new `InMemoryRateLimiter`). During an outage each instance enforces the limit on its own (N instances, N budgets) instead of the limit being turned off. Before, the default was to admit every request (`failOpen: true`).
   - To keep the old behaviour, pass `onRedisError: "open"`. `failOpen` still works and is deprecated: `true` is `"open"`, `false` is `"closed"`; `onRedisError` wins when both are set.
-  - An app that wrapped `RedisRateLimiter` to fall back to `InMemoryRateLimiter` from `onError` (folio's `SharedRateLimiter`) can drop the wrapper and use the driver as is.
+  - An app that wrapped `RedisRateLimiter` to fall back to `InMemoryRateLimiter` from `onError` can drop the wrapper and use the driver as is.
 - **Behaviour change:** after a failure the limiter stops sending its script until Redis answers a `PING` (at most one a second, in the background), and answers every call in between as `onRedisError` says, at once. Before, every call went to Redis and waited out `timeout`; and Bun's offline queue (after a disconnect) or a stalled connection (a paused Redis) ran every increment of the outage once Redis was back, putting its callers over budget for up to two windows. Now at most the calls sent before the first failure was seen (`timeout` worth) can land late. Limits are shared again about a second after Redis recovers.
 - **Behaviour change:** a client that was seen connected and now says `connected === false` is not sent to; the call is answered as `onRedisError` says and `onError` gets a `RedisRateLimiterDisconnectedError` (new export of `gemi/services`). `RateLimiterRedisClient` gains an optional `connected`.
 - **Behaviour change:** the default `onError` writes one `console.error` line at most once a minute (with how many failures and calls without Redis it left out) and a `console.info` line when Redis answers again, instead of one line per failure. A custom `onError` still gets every failure: each failed call, then each failed `PING` while Redis stays down.
@@ -303,7 +2457,7 @@
 - `{{> name}}` includes another prompt (a partial), which shares the values.
 - Files are cached when `NODE_ENV` is `production` and re-read otherwise. `Prompt.configure({ dir, shared, cache })` changes the folders or the caching.
 - `Prompt.placeholders(name)` lists the placeholders a prompt uses.
-- An app with its own loader (fager's `renderPrompt`) can switch with no change to its files: the name rules and the `{{word}}` syntax are the same.
+- An app with its own loader can switch with no change to its files: the name rules and the `{{word}}` syntax are the same.
 
 ## `HttpResponse.redirect`, `.noContent`, `.text`; `HttpResponse` from stream and file routes (#990, #714)
 
@@ -1221,7 +3375,7 @@ New, and opt-in: nothing changes unless `contextWindow.compact` is set. See [AI 
 - **`AgentStreamParams.summaryStore`**: where a run keeps its thread's summaries, unless `compact.store` names one.
 - New exports from `gemi/ai`: `MemorySummaryStore`, `defaultSummaryStore`, `keepSummary`, `COMPACT_SUMMARY_HEADER`, `DEFAULT_COMPACT_INSTRUCTIONS`, `DEFAULT_COMPACT_TRIGGER_TOKENS`, `DEFAULT_MAX_SUMMARY_TOKENS`, `settleSummaries`, and the types `ContextCompactOptions`, `SummaryStore` and `ThreadSummary`.
 
-kyte, which windows inside `AgentStore.loadThread` today, can move to `contextWindow` with `compact` and add `loadSummaries`/`saveSummary` to its store (one table, see the docs).
+An app that windows inside `AgentStore.loadThread` today can move to `contextWindow` with `compact` and add `loadSummaries`/`saveSummary` to its store (one table, see the docs).
 
 ## Change feeds: `ChangeFeed`, `useSubscription` (#761)
 
@@ -1321,7 +3475,7 @@ New, and opt-in: `gemi build` without `--stats` is unchanged. See [Bundle Stats]
 - To report per route without booting the app in the build, the route table is read in a child process (`gemi/stats/route-table`, a new export) that imports the Kernel and runs only its synchronous `boot()`: providers register, nothing boots. If it fails, the stats are reported per view instead, with a message.
 - New: `DomainRouter.viewGroups()`, and the `StatsConfig`/`StatsBudgets` types from `gemi/config`.
 
-An app with its own bundle-stats script (kyte's `scripts/bundle-stats.ts`) can move its budgets into `gemi.config.ts` and run `gemi build --stats --json … --base … --markdown …` instead.
+An app with its own bundle-stats script can move its budgets into `gemi.config.ts` and run `gemi build --stats --json … --base … --markdown …` instead.
 
 ## Static views set no cookies of their own, and take `cacheControl`
 
@@ -1347,7 +3501,7 @@ Behaviour change: a `CorsMiddleware` (or a subclass from `CorsMiddleware.configu
 
 New, nothing to change. `afterCommit(fn)` runs `fn` after the surrounding transaction commits, or immediately when no transaction is open, and never on rollback (including when the savepoint it was registered in rolls back). It is the commit hook `static afterCommit` events already use, so an app no longer needs to push onto `ormContext.getStore()?.afterCommit` itself. See [Running something after the commit](docs/orm.md#running-something-after-the-commit).
 
-An app doing that today (kyte's `SiteChangeSignals.signalAfterCommit`) can replace the `ormContext` branch with `afterCommit(() => this.signal(siteId))`.
+An app doing that today can replace the `ormContext` branch with `afterCommit(() => this.signal(siteId))`.
 
 ## `gemi dev` honours `SERVER_IDLE_TIMEOUT` (#787)
 
@@ -1359,7 +3513,7 @@ Behaviour changes to know:
 - **A blank `SERVER_IDLE_TIMEOUT=` means the default (10)** in both servers. `gemi start` used to read it as `0`, which disables the timeout; write `0` for that.
 - **A value that isn't a whole number from 0 to 255 fails the boot** with a message naming the variable. Before, Bun refused non-integers and values above 255 with its own message, and accepted negatives.
 
-An app that worked around the dev limit (kyte's site change feed falls back to a 10-second wait in development) can use the same wait in both.
+An app that worked around the dev limit (falling back to a 10-second wait in development, say) can use the same wait in both.
 
 # Upgrading from 0.108.0 to 0.109.0
 
@@ -1380,7 +3534,7 @@ Behaviour changes to know:
 - **The document payload carries `staticRoutes`** when an app has static routes, and the client router turns a navigation to one into a full page load (`location.replace`), since nothing on the client can render it. `Link` prefetching skips them.
 - **`getStyles(views, { layout })`**, the render callback the servers pass to the view router, takes an optional second argument. This only matters to code that calls the dispatcher's render function itself (tests that stub `getStyles` keep working).
 
-An app that serves public, mostly-static pages (kyte's published sites and previews) can declare those routes `.static({ layout })` with a site-only stylesheet, and turn its few interactive components into islands.
+An app that serves public, mostly-static pages (published sites and previews, say) can declare those routes `.static({ layout })` with a site-only stylesheet, and turn its few interactive components into islands.
 
 # Upgrading from 0.107.0 to 0.108.0
 
@@ -1390,7 +3544,7 @@ Bug fix, nothing to change. When two routes used the same view (a legacy path an
 
 ## `gemi build` precompresses the client bundle; `/assets/*` is served compressed and `immutable` (#789)
 
-`gemi start` compressed SSR HTML but sent `/assets/*.js` and `*.css` at their raw size, so a page's JavaScript went over the wire about three times larger than it needed to (a kyte page: 917 kB instead of ~231 kB brotli).
+`gemi start` compressed SSR HTML but sent `/assets/*.js` and `*.css` at their raw size, so a page's JavaScript went over the wire about three times larger than it needed to (one app's page: 917 kB instead of ~231 kB brotli).
 
 What changes:
 
@@ -1430,7 +3584,7 @@ Behaviour changes to know:
 - **The `message-id` stream event carries the stored user message** as an optional `message` field. A client that sent the turn renames its copy as before and ignores the field. A client that never held the copy (one attached from elsewhere) appends it, unless a message with that id is already there, so the question shows above the answer without re-reading the thread. The reducers in `useChat`, the Swift `ChatSession` and the Kotlin `ChatSession` all do this; a custom client can ignore the field.
 - **`run-start` empties a stored in-progress copy of its run.** A thread read while a run is going holds the answer so far (`AgentMessage.runId` set, no `finishReason`). A client that showed that read and then attached got the run replayed from its first frame on top of it, and the text was printed twice. The reducers now clear the content of those messages (and their `runId`) when that run's `run-start` arrives, so the replay rebuilds them in place. This also covers the mount-time attach onto a server-rendered mid-run thread.
 
-An app that re-reads its thread on a change feed (kyte's `useSharedThread`) can drop its "running elsewhere" heuristic and its own `/stop` call: call `reattach()` where it refetched, and use the chat's own `status`, `messages` and `stop()`.
+An app that re-reads its thread on a change feed can drop its "running elsewhere" heuristic and its own `/stop` call: call `reattach()` where it refetched, and use the chat's own `status`, `messages` and `stop()`.
 
 ## `gemi/ai`: `contextWindow`, `prepareStep` and turn helpers (#473)
 
@@ -1440,7 +3594,7 @@ New, and nothing changes unless an app opts in: without `contextWindow` or `prep
 - **`prepareStep`** on `Agent.create`, `Agent.stream` and `AgentController` (a method, also given the hook context) is called before every model call and may answer `{ messages, instructions }` for that call alone.
 - **Exported helpers**: `turnStarts`, `splitTurns`, `windowMessages`, `messageSize` and `injectedMessageIds` (previously internal), with the types `ContextWindowOptions`, `ContextWindowResult`, `PrepareStep`, `PrepareStepContext` and `PrepareStepResult`.
 
-An app that windows its thread in `AgentStore.loadThread` (kyte) can move that to `contextWindow` and let `loadThread` answer the whole thread. Its own turn splitter can use `turnStarts`, which steps over the messages a tool injected to show a file.
+An app that windows its thread in `AgentStore.loadThread` can move that to `contextWindow` and let `loadThread` answer the whole thread. Its own turn splitter can use `turnStarts`, which steps over the messages a tool injected to show a file.
 
 ## `gemi/http`: per-route request body limits, `body-limit:SIZE` (#752)
 
@@ -1477,7 +3631,7 @@ Nothing changes for an app that does not opt in. See [Testing routes](https://ns
 
 It applies to every object of that schema at any depth (inside arrays, `anyOf` members, and when the schema is nested in an `s.object` or an `s.recursive` body), whether or not the object says `additionalProperties: false`. The emitted JSON Schema is unchanged. A key whose value is `undefined` counts as absent. `SchemaIssueCode` gains `"additionalProperties"`; code that switches over it exhaustively needs the new case.
 
-**Action:** none. An app that checks a body's keys itself before `validate` (kyte's form submissions) can pass `unknownKeys: "error"` instead.
+**Action:** none. An app that checks a body's keys itself before `validate` can pass `unknownKeys: "error"` instead.
 
 # Upgrading from 0.105.0 to 0.106.0
 
@@ -1825,7 +3979,7 @@ No change is needed to upgrade: everything is opt-in, and nothing touches `gemi_
 `Json` columns take `has_key`, `has_some_keys` and `has_every_key`, on the column and at a `path`, on Postgres and SQLite:
 
 ```ts
-await AsyncJob.findMany({ where: { payload: { has_some_keys: ["folioAiWorkspace", "folioAiReadiness"] } } });
+await AsyncJob.findMany({ where: { payload: { has_some_keys: ["aiWorkspace", "aiReadiness"] } } });
 ```
 
 No change is needed to upgrade: both are opt-in, and existing updates and filters behave as before.
@@ -2822,10 +4976,9 @@ What to delete in your app:
 - `app/broadcasting/` (your `BroadcastingChannel` subclasses)
 - any `Broadcast.channel(...).publish(...)` call, and any `useSubscription` /
   `useBroadcast` in components
-- test stubs of `BroadcastManager`. folio's
-  `apps/web/app/auth/legacySessionMigration.postgres.bun-check.ts` imports
-  `BroadcastManager` from `gemi/services` only to stub the broadcasting branch
-  of `Auth.user()`; delete that import and the stub. `Auth.user()` no longer
+- test stubs of `BroadcastManager`. A test that imports `BroadcastManager`
+  from `gemi/services` only to stub the broadcasting branch of `Auth.user()`
+  can delete that import and the stub. `Auth.user()` no longer
   resolves `BroadcastManager`, so nothing replaces it.
 
 The typechecker finds each of these: every removed name is now a missing
@@ -3381,8 +5534,8 @@ your proxy-secret header.
 
 ```ts
 trustProxy: {
-  hostHeader: "x-kyte-host",                       // default "x-forwarded-host"
-  secret: { header: "x-kyte-proxy-secret", value: process.env.PROXY_SECRET! },
+  hostHeader: "x-app-host",                       // default "x-forwarded-host"
+  secret: { header: "x-app-proxy-secret", value: process.env.PROXY_SECRET! },
 }
 ```
 

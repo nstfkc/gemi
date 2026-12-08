@@ -163,3 +163,44 @@ describe("a partial response computed against a stale base", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("a page that became the 404 view (#1427)", () => {
+  test("is rendered from its NDJSON envelope although it answers 404", async () => {
+    const envelope = { data: { "/missing": {} }, is404: true };
+    fetchMock = vi.fn(
+      async () =>
+        new Response(`${JSON.stringify(envelope)}\n`, {
+          status: 404,
+          headers: { "Content-Type": "application/x-ndjson; charset=utf-8" },
+        }),
+    );
+    (globalThis as any).fetch = fetchMock;
+
+    const payload = await loadRoutePayload({
+      url: "/missing.json",
+      from: RENDERED,
+      renderedRoute: () => RENDERED,
+    });
+
+    expect(payload).toEqual(envelope);
+  });
+
+  test("but an error that is not a page payload still renders nothing", async () => {
+    fetchMock = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ error: "nope" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+    (globalThis as any).fetch = fetchMock;
+
+    const payload = await loadRoutePayload({
+      url: "/missing.json",
+      from: RENDERED,
+      renderedRoute: () => RENDERED,
+    });
+
+    expect(payload).toBeNull();
+  });
+});

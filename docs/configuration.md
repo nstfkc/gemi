@@ -188,9 +188,17 @@ RUN --mount=type=bind,from=previous,source=/,target=/previous \
 
 with `--build-arg PREVIOUS_IMAGE=<registry>/<app>:<previous tag>` on the deploy's `docker build`. Things to check in the deploy: the path inside the previous image matches where your `dist/client` lands (the runtime image must include `dist/client/.vite/`, where the record of carried releases lives; without it, carried files look like the outgoing release's own and are never dropped), and nothing purges or prunes `/assets/*` on deploy. A CDN purge of `/assets/*` is harmless once the origin keeps the old files, but it is also unnecessary, since every file there is immutable.
 
+**Look in a shared store for another release's files** (opt-in). `previousAssets` lets the new release answer the old one's files, but while both serve at once (a weighted rollout across revisions, two origins with no affinity) the old release is asked for the new one's files too, and a reload only lands on the mix again. Set `GEMI_ASSET_FALLBACK_URL` on the server to a store every release uploads its `dist/client/assets` to before it takes traffic, typically a public-read bucket or blob container, and keep the files there for a few weeks:
+
+```bash
+GEMI_ASSET_FALLBACK_URL=https://store.example.com/web/ gemi start
+```
+
+A request under `/assets/` that this build has no file for is then fetched from `<base>assets/...` and streamed back with the type for its extension and `Cache-Control: public, max-age=31536000, immutable` (and `x-gemi-asset-fallback: 1`, for debugging a deploy). Only `GET` and `HEAD`. The store has 3 seconds to start answering. A file it does not have, a non-200, a timeout or a network error is answered as if there were no fallback (the stand-in below for a chunk, a 404 for anything else), and that path is not asked for again for 30 seconds. The variable is read when the server starts, unlike the asset base. An empty or missing store, or no variable, changes nothing, so the first deploy that sets it needs no ordering.
+
 **Reload once when a chunk will not load.** When a view chunk fails to load during a client-side navigation or hydration, the router does one full load of the URL it was going to, which gets that page from the current release. The same happens for a failed lazy `import()` in your own code that goes through Vite's preload helper (`vite:preloadError`). Only load failures count (`Failed to fetch dynamically imported module`, Safari's `Importing a module script failed`, and the like); a view that loads and throws goes to its error boundary as before. A failed prefetch does not reload anything.
 
-The reload is guarded so it cannot loop. A `sessionStorage` marker (`gemi:chunk-reload`) records when each URL was reloaded onto, and a second failure for the same URL within 30 seconds is left to the route's error boundary. A failure on another page within those 30 seconds still reloads that page. Nothing reloads when the browser is offline or when `sessionStorage` cannot be used, since the guard could not survive the reload. To report the failure, veto the reload (for example when a form has unsaved input) or change the cooldown, pass `chunkLoadRecovery` to `init`:
+The reload is guarded so it cannot loop. A `sessionStorage` marker (`gemi:chunk-reload`) records when each URL was reloaded onto, and a second failure for the same URL within 30 seconds is left to the route's error boundary. A failure on another page within those 30 seconds still reloads that page. When `sessionStorage` cannot be used (it throws, or will not take the write), the marker is kept in `window.name` instead, which also survives a load in the same tab. gemi uses `window.name` only while it is empty or already holds its own marker, so a name your app or a `window.open` call set is never changed, and the marker holds short hashes of the origin and path, never a URL or query. Once nothing in it is within the cooldown, gemi sets the name back to `""`: when the page starts, or when the last cooldown runs out on an open page. It only clears a name that holds its own marker, so a page can use `window.name` the same way, while it is empty. Nothing reloads when the browser is offline, or when neither place can hold the marker, since the guard could not survive the reload. To report the failure, veto the reload (for example when a form has unsaved input) or change the cooldown, pass `chunkLoadRecovery` to `init`:
 
 ```typescript
 // app/client.tsx
@@ -207,13 +215,17 @@ init(RootLayout, {
 });
 ```
 
-`blocked` is `"cooldown"`, `"offline"`, `"storage"` or `null` (about to reload). `chunkLoadRecovery: false` turns the recovery off, including the build check below. An error boundary of your own can call `recoverFromChunkLoadError(error)` from `gemi/client`; it reloads under the same guard and returns `false` for anything that is not a chunk failure. `isChunkLoadError(error)` tests without reloading.
+While the reload is under way, the view waits on it rather than failing, so the route's error boundary does not flash first; it fails after 15 seconds if the page is still there (a cancelled load). Module link errors count as load failures too (`does not provide an export named`, Safari's `Importing binding name ... is not found`): they are what a chunk whose dependency came from another release fails with. A view without an `Error` export of its own gets gemi's default, which offers a full reload of the page for a load failure, since rendering the view again would only repeat the failed import, and "Try again" for anything else.
 
-**A stand-in for a missing chunk.** A request for a JavaScript chunk under `/assets/` that is not in `dist/client` is answered with a tiny module rather than a 404. It reloads the page under the same guard. Within the cooldown, it throws a chunk-load error instead, so the page's recovery and error boundary see the failure rather than a reload loop. The stub is sent with `Cache-Control: no-store`, so no browser or edge keeps it once the real chunk is back. Any other miss under `/assets/`, such as a source map, a stylesheet, an image or a font, is a plain 404, and a `.js` path outside `/assets/` goes to your routes like any other request.
+`blocked` is `"cooldown"`, `"offline"`, `"storage"` (no marker can be kept) or `null` (about to reload; the reload still happens only once the marker was written and read back). `chunkLoadRecovery: false` turns the recovery off, including the build check below. An error boundary of your own can call `recoverFromChunkLoadError(error)` from `gemi/client`; it reloads under the same guard and returns `false` for anything that is not a chunk failure. `isChunkLoadError(error)` tests without reloading.
 
-Every path under `/assets/` is answered from `dist/client`, whatever its extension, and never reaches your routes (global middleware still runs in front of it): the router refuses to mount a route there, so there is nothing of yours to answer it. Outside `/assets/`, a root-level public file (`/favicon.ico`, `/robots.txt`, `/fonts/brand.woff2`, …) is served when its extension is one of `png`, `jpg`, `jpeg`, `gif`, `svg`, `avif`, `webp`, `ico`, `css`, `js`, `mjs`, `map`, `txt`, `xml`, `webmanifest`, `woff`, `woff2`, `ttf`, `otf`, `webm`, `mp4`, `mp3` or `pdf`, and goes to your routes when no such file exists. `.json` is not on that list, because `/<path>.json` is how the client router fetches a view's data. The one exception is `/manifest.json`: it is served when your build has one (a PWA manifest in `public/`), and goes to your routes when it does not.
+**A stand-in for a missing chunk.** A request for a JavaScript chunk under `/assets/` that is not in `dist/client` is answered with a tiny module rather than a 404. It reloads the page under the same guard, `window.name` fallback included, so it and the router take one reload between them. Within the cooldown, or with no marker that would survive the reload, it throws a chunk-load error instead, so the page's recovery and error boundary see the failure rather than a reload loop. The stub is sent with `Cache-Control: no-store`, so no browser or edge keeps it once the real chunk is back. Any other miss under `/assets/`, such as a source map, a stylesheet, an image or a font, is a plain 404, and a `.js` path outside `/assets/` goes to your routes like any other request.
+
+Every path under `/assets/` is answered from `dist/client`, whatever its extension, and never reaches your routes (global middleware still runs in front of it): the router refuses to mount a route there, so there is nothing of yours to answer it. A [`route.domains`](./domains.md#static-files-on-a-groups-hosts) group's views can set `assetRoutes: true` to answer what the build has no file for there, and `publicFiles: false` to answer the paths of `public/` files with their own routes. Outside `/assets/`, a root-level public file (`/favicon.ico`, `/robots.txt`, `/fonts/brand.woff2`, …) is served when its extension is one of `png`, `jpg`, `jpeg`, `gif`, `svg`, `avif`, `webp`, `ico`, `css`, `js`, `mjs`, `map`, `txt`, `xml`, `webmanifest`, `woff`, `woff2`, `ttf`, `otf`, `webm`, `mp4`, `mp3` or `pdf`, and goes to your routes when no such file exists. `.json` is not on that list, because `/<path>.json` is how the client router fetches a view's data. The one exception is `/manifest.json`: it is served when your build has one (a PWA manifest in `public/`), and goes to your routes when it does not.
 
 **The stand-in and `previousAssets` do not apply once you set an asset base.** With a base, every chunk URL in the document points at the CDN, so a missing chunk is a request the origin never sees and the CDN answers with its own 404 — the lazy `import()` rejects and the page stays broken where it stood. Keep the last few releases' `assets/` on the CDN rather than pruning on deploy, which is what the immutable, content-hashed filenames are for. The router's reload still applies.
+
+**A session that ends while a page is open** is left to the page by default. `onAuthenticationError` on `init` sends the tab to sign-in (`"redirect"`) or calls a function of yours, after confirming with `/auth/me` that the session really ended. See [Authentication → A session that ends while the page is open](./authentication.md#a-session-that-ends-while-the-page-is-open).
 
 ### Deploys and mixed builds
 
@@ -266,6 +278,47 @@ EMAIL_DEBUG=true
 # AWS_SECRET_ACCESS_KEY=
 # BUCKET_NAME=
 ```
+
+### Debug emails without browser tabs: `EMAIL_DEBUG_OPEN`
+
+With `EMAIL_DEBUG=true`, each email is written to `.debug/emails` and opened in the browser, unless `CI=true`. `EMAIL_DEBUG_OPEN=false` keeps writing the files but stops opening them, without changing anything else `CI=true` changes. Useful when automated tests or several local servers send mail.
+
+```bash
+EMAIL_DEBUG=true
+EMAIL_DEBUG_OPEN=false
+```
+
+### A fixed sign-in code: `AUTH_FIXED_CODE`
+
+For development, e2e scripts and test servers, `AUTH_FIXED_CODE` (or `auth.emailCode.fixedCode` in `app/config/auth.ts`, which wins over it) sets a code that `POST /auth/email-code/verify` accepts for **any** address, in addition to the code it issued:
+
+```bash
+AUTH_FIXED_CODE=000000
+```
+
+- The issued code keeps working, and requesting a code still calls `emailCode.send` (so the debug email is still written). The fixed code needs no request first, is never used up, and does not spend `maxAttempts`; a wrong code is still refused and counted.
+- Everything else is as with an issued code: with `createUser` off an unknown address is refused, and the rate limits apply.
+- `auth.emailCode.fixedCode: ""` turns it off even when the variable is set.
+- **Refused in production.** With `NODE_ENV=production` the boot fails while either is set (`AUTH_FIXED_CODE is set, but a fixed sign-in code is for development and tests only ...`), and a request never matches it there.
+- **Opting in for a local production-build test server.** `gemi start` always sets `NODE_ENV=production`, so a test server running the production build needs an explicit opt-in: `AUTH_FIXED_CODE_ALLOW_PRODUCTION=1` (or `auth.emailCode.allowFixedCodeInProduction: true`, which wins over it). Only the exact value `1` opts in. With it the code is accepted in production and the boot logs a warning: anyone who knows the code can sign in as any user. The whitespace and length checks still apply. Never set it on a real deployment.
+
+```bash
+NODE_ENV=production
+AUTH_FIXED_CODE=000000
+AUTH_FIXED_CODE_ALLOW_PRODUCTION=1 # local test server only
+```
+
+An app with a code flow of its own can honour the same setting:
+
+```typescript
+import { isFixedSignInCode } from "gemi/services";
+
+if (isFixedSignInCode(code) || (await verifyMyCode(email, code))) {
+  // signed in
+}
+```
+
+`isFixedSignInCode(code)` compares in constant time and is `false` when nothing is set, and in production without the opt-in; `fixedSignInCode()` answers the code in effect, or `null`.
 
 ### The app's public origin
 
@@ -357,7 +410,7 @@ Any other value (or none) leaves compression on.
 
 ## Behind a proxy: `GEMI_TRUST_PROXY`
 
-`X-Forwarded-For` is written by whoever sends the request, so `gemi start` does not believe it unless told to. Before your code (and `clientIp`, the default [rate-limit](./middleware.md#rate-limiting) key) sees the request, the server leaves exactly one address in `X-Forwarded-For` and drops `X-Real-IP`:
+`X-Forwarded-For` is written by whoever sends the request, so `gemi start` does not believe it unless told to. Before your code (and `clientIp`, which the default [rate-limit](./middleware.md#rate-limiting) key `clientAddress` groups by /64 for IPv6) sees the request, the server leaves exactly one address in `X-Forwarded-For` and drops `X-Real-IP`:
 
 | `GEMI_TRUST_PROXY` | Client address |
 | --- | --- |
@@ -380,7 +433,7 @@ Some proxies make a new request to the app, such as a Cloudflare Worker calling 
 
 ### A trusted client-IP header: `GEMI_CLIENT_IP_HEADER`
 
-An app without `route.domains` can trust a proxy's client-IP header through the environment instead. Some proxies set such a header from the TCP connection and also send a value that proves the request came through them. Azure Front Door, for example, sets `X-Azure-ClientIP` and sends the profile's ID in `X-Azure-FDID`. When the proxy provides both, this is more reliable than counting hops:
+An app can also trust a proxy's client-IP header through the environment. Some proxies set such a header from the TCP connection and also send a value that proves the request came through them. Azure Front Door, for example, sets `X-Azure-ClientIP` and sends the profile's ID in `X-Azure-FDID`. When the proxy provides both, this is more reliable than counting hops:
 
 ```bash
 GEMI_CLIENT_IP_HEADER=x-azure-clientip
@@ -399,7 +452,7 @@ On a request whose secret header matches, the address becomes the only entry of 
 - A request without the secret, or with a wrong one, is never trusted. It keeps the address `GEMI_TRUST_PROXY` settled on. The same applies when the header is missing or is not an IPv4 or IPv6 address. Keep `GEMI_TRUST_PROXY` set as you would without this, as the fallback for such requests (health probes, requests that reach the app directly).
 - Set all three or none. A partial set, an invalid header name, the same header named twice, or a secret under 16 characters fails the boot.
 - The secret header is withheld from what a [`proxy()`](./routing.md) route forwards upstream.
-- With `route.domains.trustProxy.clientIpHeader` also configured, whichever proxy proves itself names the client. The domains setting is checked first.
+- It works with or without `route.domains`. With `route.domains.trustProxy` also configured, its entries are checked first, and this applies to a request none of them names the client for: no entry's secret matched, or the entry that matched has no `clientIpHeader` or sent no address. To trust several proxies, prefer listing them all in [`trustProxy`](./domains.md#several-proxies), where the order is explicit.
 
 ## Idle connections: `SERVER_IDLE_TIMEOUT`
 
@@ -429,8 +482,8 @@ In **production only** (`gemi start`), a `SIGTERM` or `SIGINT` no longer kills t
 
 1. **Marks itself as shutting down.** `isShuttingDown()` from `gemi/server` turns true, and every response from here on carries `Connection: close`, so a client that honours it opens its next request on a new connection instead of reusing this one. A queue whose driver outlives the process (such as `database`) stops claiming new jobs and leaves them to other replicas; the memory queue keeps claiming until step 4, since no other process can run its jobs. Jobs already running carry on.
 2. **Waits `GEMI_SHUTDOWN_DELAY`**, still serving new requests, so a health probe can see the instance go unhealthy and the load balancer stop routing to it.
-3. **Stops accepting connections** and waits for every request in flight to finish — a streamed response to its last chunk.
-4. **Runs every provider's `shutdown()`**, in reverse registration order. The queue's waits for its running jobs — see [Stopping the queue](./jobs-and-queues.md#stopping-the-queue). The scheduler's stops the cron schedule and waits for the ticks already running — see [Stopping the schedule](./cron.md#stopping-the-schedule). The scheduler is registered after the queue, so it runs first, and whatever time its ticks take comes out of what the queue has left. The database provider's closes every connection pool, and the Redis provider's closes its client if one was opened. The database is registered before both, so its pool closes after their jobs have finished with it. Closing the listener does not close a kept-alive connection that was idle at the time, so a client that ignored `Connection: close` can still send a request down it; from this step on, such a request is answered `503` with `Connection: close` and reaches neither your routes nor your instrumentation.
+3. **Stops accepting connections** and waits for every request in flight to finish — a streamed response to its last chunk — and for the background work the app [held with `holdShutdown`](#background-work-during-the-drain).
+4. **Runs every app service's `onShutdown()`** (reverse `services` order), **then every provider's `shutdown()`**, in reverse registration order. The queue's waits for its running jobs — see [Stopping the queue](./jobs-and-queues.md#stopping-the-queue). The scheduler's stops the cron schedule and waits for the ticks already running — see [Stopping the schedule](./cron.md#stopping-the-schedule). The scheduler is registered after the queue, so it runs first, and whatever time its ticks take comes out of what the queue has left. The database provider's closes every connection pool, and the Redis provider's closes its client if one was opened. The database is registered before both, so its pool closes after their jobs have finished with it. Closing the listener does not close a kept-alive connection that was idle at the time, so a client that ignored `Connection: close` can still send a request down it; from this step on, such a request is answered `503` with `Connection: close` and reaches neither your routes nor your instrumentation.
 5. **Exits** — `0` if every step finished in time, `1` if the drain was cut short, a provider threw or overran, or the queue or the scheduler left a job or tick running at the deadline. `gemi start` exits with the same code.
 
 A [`gemi queue:work`](./jobs-and-queues.md#worker-processes--gemi-queuework) worker drains the same way, with its running jobs in place of requests in step 3 and no delay in step 2.
@@ -489,6 +542,41 @@ export default class AppServiceProvider extends ServiceProvider {
 Providers shut down in reverse registration order, so yours — registered after the framework's — runs while the framework's services are still up. A hook that throws is logged and the next one still runs; one that is still running when `GEMI_SHUTDOWN_PROVIDER_TIMEOUT` is up is abandoned, and any provider not reached by then is skipped.
 
 The hook also runs in development. Each `bun --hot` reload of `gemi dev` boots a new application, and once the new one is serving, the one it replaced is shut down: its requests get up to 10 seconds to finish, then its providers' `shutdown()` hooks run with 5 seconds between them. That closes the replaced application's database pool, Redis client, cron schedule and queue, so they don't pile up across saves. A reload whose boot throws shuts its own half-booted application down and leaves the old one serving. The shutdown runs in the background and doesn't delay the reload, and a failure in it is logged and doesn't reach the browser's error overlay. If a hook closes something you keep on `globalThis` so it survives reloads, it would close it for the new application too, so leave that to the new one.
+
+### Cleaning up in a service
+
+A [`Service`](./services.md) has an `onShutdown()` hook beside `boot()`. It runs in step 4, before every provider's, in reverse `services` order, so a service can still use the database and the facades:
+
+```typescript
+import { Service } from "gemi/support";
+
+export class Exports extends Service {
+  static token = "exports";
+
+  async onShutdown({ timeoutMs }: { timeoutMs: number }) {
+    await this.saveProgress({ within: timeoutMs - 500 });
+  }
+}
+```
+
+It shares the providers' deadline (`GEMI_SHUTDOWN_PROVIDER_TIMEOUT`), and `timeoutMs` is what is left of it. A hook that throws is logged and the rest still run. Resolve `{ abandoned: true }` when it gave up on work at the deadline, as a provider would; the shutdown then exits `1`. It's called `onShutdown` and not `shutdown`, so a service that already has a `shutdown()` method of its own isn't called twice.
+
+### Background work during the drain
+
+Work a request starts but doesn't wait for, like an agent run that keeps calling the model after the response, gets none of step 3's grace period by default: the drain ends once the requests have finished. `holdShutdown(promise)` from `gemi/server` makes the drain wait for it as it waits for a request, under the same `GEMI_SHUTDOWN_TIMEOUT`. `shutdownSignal()` is an `AbortSignal` that aborts in step 1, so the work can wind down at once and save a checkpoint:
+
+```typescript
+import { holdShutdown, shutdownSignal } from "gemi/server";
+
+holdShutdown(runAgent(thread, { signal: shutdownSignal() }));
+```
+
+- It returns the promise it's given. A rejection counts as settled.
+- Work held while the drain is waiting is waited for too.
+- Work still running at the timeout is abandoned like a request, and the shutdown exits `1`. Save what's left in a service's `onShutdown()`.
+- A [`gemi queue:work`](./jobs-and-queues.md#worker-processes--gemi-queuework) worker waits for it too, after its running jobs, within the same timeout.
+- Outside a production shutdown (dev, a CLI command) it does nothing but return the promise.
+- An `AgentController` holds its own runs: a turn from a route, `startTurn` or voice is waited for until it has ended and its messages are stored, so nothing to wrap there (see [server turns](./ai-server-turns.md#showing-a-server-turn-in-an-open-chat)).
 
 ### Handling the signals yourself
 

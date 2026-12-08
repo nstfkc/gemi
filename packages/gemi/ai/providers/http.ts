@@ -1,4 +1,12 @@
-import { normalizeProviderError, ProviderHttpError, ProviderTimeoutError } from "./errors";
+import type { ProviderRetryInfo } from "../AgentProvider";
+import type { AgentError, AgentErrorCode, ToolArgumentsTooLong } from "../types";
+import {
+  httpErrorDetail,
+  normalizeProviderError,
+  ProviderHttpError,
+  ProviderTimeoutError,
+} from "./errors";
+import { assertLiveFetch } from "./live";
 
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
@@ -45,7 +53,127 @@ export type RequestOptions = {
    * run, which is the opposite of what a timeout says here.
    */
   retryTimeouts?: boolean;
+  /**
+   * Called once per failed attempt that is about to be retried, before the
+   * backoff wait (#1192). `elapsedMs` is measured from `startedAt` when given
+   * (the call's first attempt, for a caller that retries around this too), or
+   * from this function's first attempt. A hook that throws is ignored: it
+   * must not turn a retry into a failure.
+   */
+  onRetry?: (info: Omit<ProviderRetryInfo, "phase">) => void;
+  startedAt?: number;
+  /** See `ProviderRetryPolicy`. Absent: `maxRetries` quick retries only. */
+  retry?: ProviderRetryPolicy;
 };
+
+/**
+ * A retry patience budget (#1258), on a provider's config as `retry`.
+ *
+ * The quick retries (`maxRetries`, backoff, `Retry-After` up to 20 s) are over
+ * within seconds, and a rate limit counted over a one-minute window (Azure
+ * OpenAI's tokens per minute) outlasts them. With a policy, a retryable
+ * failure (a 429, a 5xx, a timeout, a dropped connection) that is still
+ * failing once the quick retries are spent is asked again after a longer
+ * wait: the provider's `Retry-After` when it sent one, otherwise
+ * `initialWaitMs`, doubling, with jitter. Each wait is at most `maxWaitMs`,
+ * and they stop once `patienceMs` has passed since the call started (the
+ * last wait is cut to what is left of it). Only before the first content
+ * event: nothing the model said is ever asked for twice.
+ *
+ * `on` (#1291) narrows which failures are waited out: a list of
+ * `AgentErrorCode`s, or a function of the normalized error and
+ * `ProviderRetryFailure`. Only retryable failures are ever asked, and the
+ * quick retries are not affected. Default: every retryable failure.
+ */
+export type ProviderRetryPolicy = {
+  /** The total time, from the call's start, retryable failures are waited out for. */
+  patienceMs: number;
+  /** The first wait when the provider gives no `Retry-After`. Default 4 000. */
+  initialWaitMs?: number;
+  /** The longest single wait, `Retry-After` included. Default 60 000. */
+  maxWaitMs?: number;
+  /** Which failures the patient retries apply to. Default: every retryable one. */
+  on?: readonly AgentErrorCode[] | ((error: AgentError, failure: ProviderRetryFailure) => boolean);
+};
+
+/**
+ * What `ProviderRetryPolicy.on` is told besides the normalized error.
+ *
+ * - `status`: the HTTP status of the failed response, when there was one.
+ * - `timedOut`: the attempt was cut by `timeoutMs`, `streamIdleTimeoutMs` or
+ *   `streamMaxDurationMs`.
+ * - `toolArgumentsTooLong`: the attempt was cut at `maxToolArgumentChars`.
+ */
+export type ProviderRetryFailure = {
+  status?: number;
+  timedOut: boolean;
+  toolArgumentsTooLong?: ToolArgumentsTooLong;
+};
+
+/**
+ * Whether the policy's patient retries apply to this failure (#1291). A
+ * function that throws counts as no: the call fails with its error rather
+ * than waiting on a rule that could not answer.
+ */
+export function patienceApplies(
+  policy: ProviderRetryPolicy,
+  error: AgentError,
+  failure: ProviderRetryFailure,
+): boolean {
+  const on = policy.on;
+  if (on === undefined) return true;
+  if (typeof on !== "function") return on.includes(error.code);
+  try {
+    return on(error, failure) === true;
+  } catch {
+    return false;
+  }
+}
+
+export const DEFAULT_PATIENT_INITIAL_WAIT_MS = 4_000;
+export const DEFAULT_PATIENT_MAX_WAIT_MS = 60_000;
+
+/** Throws on a policy that cannot be followed. */
+export function assertRetryPolicy(policy: ProviderRetryPolicy | undefined): void {
+  if (policy === undefined) return;
+  const ok = (value: unknown, min: number) =>
+    typeof value === "number" && Number.isFinite(value) && value >= min;
+  if (
+    !policy ||
+    !ok(policy.patienceMs, 0) ||
+    (policy.initialWaitMs !== undefined && !ok(policy.initialWaitMs, 1)) ||
+    (policy.maxWaitMs !== undefined && !ok(policy.maxWaitMs, 1)) ||
+    (policy.on !== undefined &&
+      typeof policy.on !== "function" &&
+      !(Array.isArray(policy.on) && policy.on.every((code) => typeof code === "string")))
+  ) {
+    throw new Error(
+      `The provider's retry policy ${JSON.stringify(policy)} is not usable: patienceMs has to be a number of milliseconds (0 or more), initialWaitMs and maxWaitMs above 0, and on a list of error codes or a function.`,
+    );
+  }
+}
+
+/**
+ * The next patient wait (#1258), or `undefined` when the budget is spent.
+ * `patient` counts the patient waits already made for this failure, from 0.
+ */
+export function patientDelayMs(
+  policy: ProviderRetryPolicy,
+  patient: number,
+  retryAfter: number | undefined,
+  elapsedMs: number,
+  random: () => number,
+): number | undefined {
+  const remaining = policy.patienceMs - elapsedMs;
+  if (remaining <= 0) return undefined;
+  const max = policy.maxWaitMs ?? DEFAULT_PATIENT_MAX_WAIT_MS;
+  const initial = policy.initialWaitMs ?? DEFAULT_PATIENT_INITIAL_WAIT_MS;
+  const wait =
+    retryAfter !== undefined
+      ? Math.min(retryAfter, max)
+      : Math.round(Math.min(max, initial * 2 ** patient) * (0.5 + random() * 0.5));
+  return Math.min(wait, remaining);
+}
 
 /** The floor of the backoff. Doubling from here gives 0.5s, 1s, 2s, 4s — long
  *  enough to outlast a rate-limit window, short enough that a user watching a
@@ -165,24 +293,55 @@ export async function waitUnlessAborted(
  * legitimately takes minutes, and a timeout that kept running would cut off
  * long completions at exactly the point where they were most expensive to
  * abandon — so the timer is cleared once the headers land, and only the
- * caller's own signal can end the body.
+ * caller's own signal or the stream limits (`boundedBody`: idle #1167,
+ * duration #1169) can end the body.
  */
 export async function requestWithRetry(
   url: string,
   init: RequestInit,
   options: RequestOptions,
 ): Promise<Response> {
+  // Before the first attempt, so a refusal is never retried.
+  if (!options.fetchImpl) assertLiveFetch(url);
   const doFetch = options.fetchImpl ?? ((u: string, i: RequestInit) => fetch(u, i));
   const sleep = options.sleep ?? defaultSleep;
   const random = options.random ?? Math.random;
   const now = options.now ?? Date.now;
   const maxRetries = Math.max(0, options.maxRetries);
 
-  const wait = (ms: number) => waitUnlessAborted(ms, options.signal, sleep);
+  const startedAt = options.startedAt ?? now();
+  const policy = options.retry;
+  const wait = (ms: number, attempt: number, error: unknown, timedOut: boolean) => {
+    const elapsedMs = now() - startedAt;
+    try {
+      options.onRetry?.({
+        attempt: attempt + 1,
+        maxRetries,
+        error: normalizeProviderError(error),
+        ...httpErrorDetail(error),
+        timedOut,
+        delayMs: ms,
+        elapsedMs,
+        ...(policy ? { remainingMs: Math.max(0, policy.patienceMs - elapsedMs - ms) } : {}),
+      });
+    } catch {
+      // See `onRetry`.
+    }
+    return waitUnlessAborted(ms, options.signal, sleep);
+  };
 
-  let lastError: unknown;
+  // Past `maxRetries`, only a patience budget asks again (#1258): the delay
+  // for the attempt after `attempt`, or `undefined` to give up.
+  const patient = (attempt: number, retryAfter: number | undefined, error: unknown, timedOut: boolean) => {
+    if (!policy) return undefined;
+    const { status } = httpErrorDetail(error);
+    if (!patienceApplies(policy, normalizeProviderError(error), { ...(status ? { status } : {}), timedOut })) {
+      return undefined;
+    }
+    return patientDelayMs(policy, attempt - maxRetries, retryAfter, now() - startedAt, random);
+  };
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     options.signal?.throwIfAborted();
 
     const controller = new AbortController();
@@ -207,13 +366,16 @@ export async function requestWithRetry(
       // The caller's abort wins outright — `stop()` means stop, not "stop and
       // try three more times".
       if (options.signal?.aborted) throw error;
-      lastError = timedOut ? new ProviderTimeoutError(options.timeoutMs) : error;
+      const lastError = timedOut ? new ProviderTimeoutError(options.timeoutMs) : error;
       // Checked before the attempt count, because this is not "no attempts
       // left" — it is "another attempt is the wrong thing to do". See
       // `RequestOptions.retryTimeouts`.
       if (timedOut && options.retryTimeouts === false) throw lastError;
-      if (attempt === maxRetries) throw lastError;
-      await wait(backoffDelayMs(attempt, random));
+      const delay = attempt < maxRetries
+          ? backoffDelayMs(attempt, random)
+          : patient(attempt, undefined, lastError, timedOut);
+      if (delay === undefined) throw lastError;
+      await wait(delay, attempt, lastError, timedOut);
       continue;
     }
 
@@ -230,11 +392,12 @@ export async function requestWithRetry(
     const error = new ProviderHttpError(
       response.status,
       body,
-      response.headers.get("x-request-id") ?? undefined,
+      // `request-id` is Anthropic's spelling.
+      response.headers.get("x-request-id") ?? response.headers.get("request-id") ?? undefined,
       parseRetryAfter(response.headers.get("retry-after"), now()),
     );
 
-    if (attempt === maxRetries || !shouldRetry(response.status, error)) throw error;
+    if (!shouldRetry(response.status, error)) throw error;
 
     // Bounded, because `Retry-After` is a number the server chooses and a daily
     // quota answers it in hours. Sleeping through that holds the run open for
@@ -245,17 +408,15 @@ export async function requestWithRetry(
     const retryAfter =
       error.retryAfter ??
       (response.status === 429 ? normalizeProviderError(error).retryAfter : undefined);
-    await wait(
-      retryAfter === undefined
-        ? backoffDelayMs(attempt, random)
-        : Math.min(retryAfter, MAX_DELAY_MS),
-    );
-    lastError = error;
+    const delay =
+      attempt >= maxRetries
+        ? patient(attempt, retryAfter, error, false)
+        : retryAfter === undefined
+          ? backoffDelayMs(attempt, random)
+          : Math.min(retryAfter, MAX_DELAY_MS);
+    if (delay === undefined) throw error;
+    await wait(delay, attempt, error, false);
   }
-
-  // Unreachable: the loop either returns or throws. Kept honest rather than
-  // asserted away.
-  throw lastError ?? new Error("Provider request failed with no response.");
 }
 
 async function readErrorBody(response: Response): Promise<unknown> {
@@ -270,4 +431,79 @@ async function readErrorBody(response: Response): Promise<unknown> {
   } catch {
     return text;
   }
+}
+
+/**
+ * `body`, errored when a read waits longer than `idleMs` (`onIdle()`'s error,
+ * #1167) or when it is still being read `maxMs` after this was called
+ * (`onMax()`'s error, #1169). A limit `<= 0` is off; with both off, or no
+ * body, `body` is returned as it is.
+ *
+ * `requestWithRetry`'s timer stops at the headers, so these are what bound the
+ * stream after it started.
+ *
+ * IDLE. Every chunk resets the clock, so a slow but steady stream is never cut,
+ * and a keepalive comment counts as a sign of life. The clock runs only while
+ * the consumer is waiting on the source (the stream pulls on demand), so a
+ * consumer that is busy between two events is not mistaken for a silent
+ * provider.
+ *
+ * MAX. A wall clock from the moment the response started, which no chunk
+ * resets: the one bound a stream that keeps trickling cannot get around. A
+ * chunk that is already buffered when the deadline passes is still delivered
+ * (the read wins the race against a zero-delay timer), so a stream that
+ * finished just in time is not cut.
+ *
+ * Each callback is expected to abort the request, which releases the socket;
+ * the source is cancelled here too, for a fetch that ignores its signal. The
+ * same shape as `Storage.fetch()`'s `fetchIdleTimeoutMs`.
+ */
+export function boundedBody(
+  body: ReadableStream<Uint8Array> | null,
+  limits: { idleMs: number; maxMs: number },
+  on: { idle: () => Error; max: () => Error },
+): ReadableStream<Uint8Array> | null {
+  const idleMs = limits.idleMs > 0 ? limits.idleMs : 0;
+  const maxMs = limits.maxMs > 0 ? limits.maxMs : 0;
+  if (!body || (!idleMs && !maxMs)) return body;
+  const deadline = maxMs ? performance.now() + maxMs : Infinity;
+  const reader = body.getReader();
+  // Bun can report a rejection of `closed` as unhandled, and nothing here reads
+  // it (see `decodeChunks`, #1407).
+  reader.closed.catch(() => {});
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut: Error | undefined;
+        const remaining = Math.max(0, deadline - performance.now());
+        // Whichever comes first; on a tie the deadline, the limit really hit.
+        const byDeadline = !idleMs || remaining <= idleMs;
+        const wait = byDeadline ? remaining : idleMs;
+        const limit = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = byDeadline ? on.max() : on.idle();
+            reject(timedOut);
+          }, wait);
+        });
+        try {
+          const chunk = await Promise.race([reader.read(), limit]);
+          if (chunk.done) controller.close();
+          else controller.enqueue(chunk.value);
+        } catch (error) {
+          // The abort in the callback can error the source first, with
+          // whatever fetch throws on abort; the limit is the real cause.
+          const reason = timedOut ?? error;
+          controller.error(reason);
+          reader.cancel(reason).catch(() => {});
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      cancel(reason) {
+        return reader.cancel(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
 }

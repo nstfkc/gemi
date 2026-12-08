@@ -7,40 +7,51 @@ import type { User } from "../auth/types";
 import { actFor } from "../services/mcp/actingFor";
 import { mediaType } from "../http/mediaType";
 import { refusalKindForStatus } from "../http/refusal";
+import { holdShutdown, shutdownSignal } from "../server/shutdown";
 import type { MiddlewareInput } from "../http/middlewareList";
 import type { AgentResource } from "../http/ResourcePolicy";
 import type {
   AgentContext,
+  AgentProviderRetry,
   AgentRun,
+  AgentRunFailure,
   AgentRunResult,
   AgentToolShapes,
   AnyAgent,
   ContextOf,
   PrepareStepContext,
+  AgentJoinTurn,
+  AgentRunJoin,
+  AgentRunTurn,
   PrepareStepResult,
   ReasoningEffort,
   SkillDefinition,
+  ToolEntry,
   ToolShapesOf,
 } from "./Agent";
-import type { ContextWindowOptions } from "./contextWindow";
+import { type ContextWindowOptions, splitTurns } from "./contextWindow";
 import { modelOutputOf } from "./toolModelOutput";
 import { isSummaryStore, type ThreadSummary } from "./contextCompaction";
-import { injectedMessageIds, toolCallInputOf } from "./Agent";
+import { injectedMessageIds, toolCallInputOf, userTurnMessage } from "./Agent";
 import {
   type Attachment,
   ATTACHMENT_ID_PREFIX,
   type AttachmentDestination,
+  attachmentLifetime,
   attachmentObjectName,
+  type AttachmentRetention,
   type AttachmentScope,
   type AttachmentStorage,
   type AttachmentStore,
   defaultAttachmentStore,
+  deleteAttachment,
   newAttachmentId,
   ScopedAttachments,
 } from "./store/Attachments";
 import {
   FrameCursorEvictedError,
   liveRuns as defaultLiveRuns,
+  type LiveRunInfo,
   LiveRunNotFoundError,
   MemoryLiveRuns,
 } from "./store/LiveRuns";
@@ -73,27 +84,33 @@ import { defaultAgentStore, MemoryAgentStore } from "./store/MemoryAgentStore";
 import { normalizeProviderError, ProviderHttpError } from "./providers/errors";
 import { redactError, unredactedError } from "./redact";
 import type { ErrorRedactionInfo } from "./redact";
-import { sseResponse } from "./store/sse";
+import { encodeFrame, sseHeaders, sseKeepalive, sseResponse } from "./store/sse";
+import type { RelayedRun, RunRelay, ThreadLease } from "./store/RunRelay";
+import { decodeSSE } from "./client/sse";
 import { settleInterrupted, TurnJournal } from "./store/TurnJournal";
 import { AgentJobs } from "./jobs/AgentJob";
 import { markOrphans, overlayJobs } from "./jobs/overlay";
 import { DEFAULT_JOBS_CONTEXT_MAX, renderJobsBlock } from "./jobs/contextBlock";
 import type { AgentJobRecord } from "./jobs/AgentJobStore";
 import type { AgentMemoryScopes } from "./memory/runMemory";
+import type { AgentUsageLimits } from "./usageLimits";
 import type { Schema } from "./Schema";
 import { RealtimeRequestError, type RealtimeSession } from "./providers/realtime";
 import type { VoiceConfig } from "./voiceConfig";
 import { defaultVoiceStore, type VoiceSessionRecord, type VoiceSessionStore } from "./voiceStore";
 import { emptyUsage } from "./runtime";
 import { mcpVoiceTools } from "./voiceMcp";
-import { DEFAULT_DELEGATE_NAME, VoiceBridge, voiceTools } from "./VoiceBridge";
+import { DEFAULT_DELEGATE_NAME, VoiceBridge, type VoiceLiveRuns, voiceTools } from "./VoiceBridge";
 import type { VoiceStartResponse } from "./voice/wire";
 import type {
   AgentError,
   AgentMessage,
   AgentStreamEvent,
+  AgentStreamFrame,
   ClientTurn,
+  JsonToolShapes,
   PendingToolCall,
+  ToolDenial,
   ToolResultPart,
   ToolShapes,
 } from "./types";
@@ -109,6 +126,28 @@ import type {
  * survives the browser — and, with `/attach`, one whose interrupted turn is
  * still there after a refresh.
  */
+/**
+ * What `AgentStore.createThread` takes. `ttlMs` and `expiresAt` (#1312) are
+ * honoured by `MemoryAgentStore` and by a `DatabaseAgentStore` with `ttlMs`;
+ * a store of the app's own may ignore them, or refuse them.
+ */
+export type CreateThreadParams = {
+  userId?: string | number;
+  /**
+   * This thread's lifetime in place of the store's `ttlMs` (#1312); `null`
+   * keeps it until it is deleted. Slides with the store's `slidingTtl`.
+   */
+  ttlMs?: number | null;
+  /** A fixed expiry, epoch milliseconds or a `Date`, in place of any `ttlMs`. It never slides. */
+  expiresAt?: number | Date;
+};
+
+/** What `sweepExpired` answers. */
+export type ThreadSweepResult = {
+  /** Expired threads deleted, with their messages and summaries. */
+  deleted: number;
+};
+
 export interface AgentStore {
   /**
    * Where a `threadId` comes from. `ApiRouter.agent()` mounts no route for
@@ -119,7 +158,7 @@ export interface AgentStore {
    * the store's ids are the client's by design (`MemoryAgentStore`'s
    * `clientOwnedIds`).
    */
-  createThread(params: { userId?: string | number }): Promise<{ threadId: string }>;
+  createThread(params: CreateThreadParams): Promise<{ threadId: string }>;
   /**
    * The history, or `null` for a thread the store does not have.
    *
@@ -159,8 +198,9 @@ export interface AgentStore {
    * What a threaded `regenerate` needs (#451): the server owns the history,
    * so the answer being replaced has to leave the store, or the model reads
    * `user: X, assistant: A, user: X` and writes a follow-up instead of a new
-   * answer. The controller calls it under the thread's lock with the last user
-   * turn and everything after it, then runs that turn again.
+   * answer. The controller calls it under the thread's lock with the messages
+   * of the last turn a person started (its message and its answer; other
+   * turns' messages stay, #1405), then runs that turn again.
    *
    * Optional so a store written before it still compiles; without it a turn
    * with `regenerate: true` on a thread is a 501 `regenerate_unsupported`.
@@ -180,6 +220,12 @@ export interface AgentStore {
     cutMessageId: string,
     ttlMs: number,
   ): Promise<(() => Promise<void>) | null>;
+  /**
+   * Optional (#1177): the same store bound to one scope (a tenant key). Every
+   * read and write of the returned store is inside that scope, and a thread of
+   * another scope is one it does not have. What `storeScope()` needs.
+   */
+  forScope?(scope: string): AgentStore;
 }
 
 /** The default: conversations last as long as the process. */
@@ -190,6 +236,7 @@ export {
   type Attachment,
   type AttachmentDestination,
   AttachmentNotFoundError,
+  type AttachmentRetention,
   type AttachmentScope,
   type AttachmentStorage,
   type AttachmentStore,
@@ -275,6 +322,20 @@ export type AgentHookContext = {
   req: HttpRequest<any, any>;
   runId: string;
   threadId?: string;
+  /**
+   * The approvals the user refused in this turn's run so far (#1260): read
+   * live from the run, so `onToolResult` for a refusal already sees it. See
+   * `CreateAgentParams.rememberDenials`.
+   */
+  readonly denials: readonly ToolDenial[];
+  /**
+   * The turn the run answers (#1339): `id` is `AgentMessage.turn` on every
+   * message it writes; `continues` is set when the request added no message
+   * of its own (answers to tool calls, or a bare continuation) and carries on
+   * that earlier turn; `answers` lists the tool calls it answered. Read live
+   * from the run: `undefined` before the run has taken its turn in.
+   */
+  readonly turn: AgentRunTurn | undefined;
 };
 
 /**
@@ -310,6 +371,135 @@ export type AgentTurnParams<Body extends object = Record<string, unknown>> = {
   user?: unknown;
   /** What `useChat`'s `body` option would send: `instructions()`, `context()` and `ctx.body` read it. */
   body?: Body;
+  /**
+   * The store scope (tenant key) the turn's thread is in (#1177), for a
+   * controller whose store is scoped. Wins over `storeScope()`, which still
+   * answers when this is absent: it gets the request built for the turn, with
+   * `user` and `body`.
+   */
+  scope?: string;
+  /**
+   * What to do when the thread already has a run going (#1178). See
+   * `AgentTurnBusyPolicy`. Defaults to `"supersede"`, what a resend from the
+   * chat does. The controller's `busyPolicy` hook is asked with it as
+   * `requested`, and its answer is what happens; the default answers it.
+   */
+  ifBusy?: AgentTurnBusyPolicy;
+  /**
+   * Something that happened, in place of a person's message (#1181): a job
+   * finished, a record changed. Stored as a user message with
+   * `message.event` set (`{ name, data }`) and `text` as its text; the model
+   * reads it as `<event name="…">`, and a UI can render it apart from what
+   * the person wrote. Not with `text` or `turn`.
+   */
+  event?: AgentTurnEvent;
+};
+
+/** What `startTurn({ event })` takes (#1181). */
+export type AgentTurnEvent = {
+  /** Letters, digits and `.`, `_`, `:`, `-`, at most 64: `"job-settled"`. */
+  name: string;
+  /** What the model is told happened. */
+  text?: string;
+  /** Plain JSON data, stored with the message and shown to the model after `text`. */
+  data?: unknown;
+};
+
+/** What `AgentTurnEvent.name` may be. */
+const EVENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+/**
+ * What a turn does on a thread that is busy: a run still going, or a turn
+ * setting up on it (#1178). A client sends it as `ifBusy` (`useChat`'s
+ * `ifBusy` option), server code passes it to `startTurn`, and the
+ * controller's `busyPolicy` hook has the last word.
+ *
+ * - `"supersede"` (the default) stops the running run and starts once its
+ *   transcript is stored, as a resend from the chat does.
+ * - `"queue"` lets the running run finish, then starts, so the turn sees that
+ *   run's messages. Queued turns start in the order they were queued, each
+ *   after the one before has ended. A queued turn holds nothing while it
+ *   waits: a person who sends meanwhile still supersedes the running run, and
+ *   the queued turn then waits for theirs too. Per process, like the thread's
+ *   lock.
+ * - `"join"` adds the message to the running turn: the run reads it at its
+ *   next model call, and stores it after the message it was writing, marked
+ *   `AgentMessage.joined`. Nothing waits and nothing is cut off. The turn's
+ *   answer is that run's stream (`useChat` keeps showing the reply it was
+ *   showing). A run that cannot take it any more (it has just ended, or is on
+ *   its last step) is let finish, and the message starts a turn of its own
+ *   after it. Only a message joins: a turn with no text, files or event, or
+ *   one answering tool calls, is started after the run as `"queue"` would.
+ * - `"parallel"` starts a second run on the thread at once, beside the one
+ *   going. Each has its own `runId` and stream; their messages are stored in
+ *   the order they arrive. A parallel run reads the thread as it is when it
+ *   starts, without the messages another run is still writing, plus its own.
+ *   Each run counts against `maxConcurrentRuns`, and a thread takes at most
+ *   `maxThreadRuns` at once (a 429 `too_many_runs` past it).
+ * - `"skip"` starts nothing: `startTurn` answers `{ skipped: true }`, a client
+ *   turn a 409 `thread_busy`.
+ */
+export type AgentTurnBusyPolicy = "supersede" | "queue" | "join" | "parallel" | "skip";
+
+/** The busy policies a client turn may ask for (`ifBusy` in its body). */
+export type AgentClientBusyPolicy = "supersede" | "queue" | "join" | "parallel";
+
+/** One run going on the thread, as `AgentController.busyPolicy` is told about it. */
+export type AgentRunningTurn = {
+  runId: string;
+  /** When the run started. */
+  startedAt: Date;
+  /** Who started it (`runOwner`), `null` for an unowned run. A caller may join or supersede only a run it may access. */
+  owner: string | null;
+  /** What started the turn: the person's text and files, or a server turn's event. Empty for a turn with neither (answers, a continuation). */
+  turn: AgentRunningTurnMessage;
+  /**
+   * The turn the run answers (#1339): the id of the message that started it,
+   * `AgentMessage.turn` on everything the run writes. For a run that answers
+   * tool calls, the turn that asked them. `undefined` until the run has taken
+   * its turn in, a moment after it starts.
+   */
+  messageId: string | undefined;
+  /** The `body` the request that started the run carried, as `instructions()` got it. */
+  body: unknown;
+  /** The messages that joined it so far, oldest first. */
+  joined: AgentRunningTurnMessage[];
+};
+
+/** A message of a running turn, as `AgentRunningTurn` carries it. */
+export type AgentRunningTurnMessage = {
+  text?: string;
+  files?: ClientTurn["files"];
+  event?: { name: string };
+};
+
+/**
+ * What `AgentController.busyPolicy` is told about the turn arriving.
+ *
+ * `running` describes every run on the thread, other users' included, with
+ * their messages' text and files: server-side data to decide with, not to
+ * echo to the client.
+ */
+export type BusyPolicyParams<Body extends object = Record<string, unknown>> = {
+  threadId: string;
+  /** The runs going on the thread in this process, oldest first. Never empty: the hook is asked only when the thread is busy. */
+  running: AgentRunningTurn[];
+  /** What the turn asked for: the client's `ifBusy`, or `startTurn`'s. `undefined` when it asked nothing. */
+  requested: AgentTurnBusyPolicy | undefined;
+  /** Where the turn came from: a request to the route, or `startTurn`. */
+  source: "client" | "server";
+  /** The turn arriving: its text, files and answers, as `useChat` sends them. */
+  turn: ClientTurn | undefined;
+  /** The client's `body` option, as `instructions()` gets it. */
+  body: Body;
+  /** Who is sending (`runOwner`). */
+  owner: string | null;
+};
+
+/** What `startTurn({ ifBusy: "skip" })` answers when the thread was busy. */
+export type AgentTurnSkipped = {
+  skipped: true;
+  threadId: string;
 };
 
 /** A turn `AgentController.startTurn` started. */
@@ -318,6 +508,13 @@ export type AgentTurn = {
   threadId: string;
   /** The run: iterate it (or its `frames()`) to follow the turn as it goes. */
   run: AgentRun;
+  /**
+   * The turn's message joined a run already going (`ifBusy: "join"`): `run`
+   * is that run, and `result()` is its outcome. If the run ended before it
+   * took the message, `result()` is the outcome of the turn started for it
+   * after.
+   */
+  joined: boolean;
   /** What the chat's stop button does. */
   stop(params?: { reason?: string }): void;
   /**
@@ -328,6 +525,34 @@ export type AgentTurn = {
    */
   result(): Promise<AgentTurnResult>;
 };
+
+/**
+ * A message of the controller's threads, as `readThread` answers it (#1100):
+ * typed by the agent's tools, so it goes into the route's
+ * `useChat({ initialMessages })` with no cast. The tools' outputs, progress
+ * and previews are in their JSON form (`JsonToolShapes`, #1107), as the
+ * thread store hands them back and as `useChat` types them.
+ *
+ * A controller whose agent is not known (`AgentController`, or the
+ * `AgentController<any, any>` bound the route helpers use, or an agent whose
+ * tools have no literal names) answers `AgentMessage<any>`. `AgentMessage` is invariant in its tool shapes (a
+ * message of an agent with more tools has parts a narrower one does not
+ * expect), so a typed answer fits neither `AgentMessage<ToolShapes>` nor
+ * `AgentMessage<AgentToolShapes<AnyAgent>>`, and a concrete controller would
+ * no longer fit those bounds.
+ */
+export type ThreadMessage<A> = 0 extends 1 & A
+  ? AgentMessage<any>
+  : A extends AnyAgent
+    ? // `AnyAgent`'s shapes (and an untyped tool list's) are an index signature.
+      string extends keyof AgentToolShapes<A>
+      ? AgentMessage<any>
+      : // Re-checked against `ToolShapes` because the mapping over a generic
+        // agent's shapes cannot show it keeps `input` and `output`.
+        JsonToolShapes<AgentToolShapes<A>> extends infer J extends ToolShapes
+        ? AgentMessage<J>
+        : never
+    : AgentMessage<any>;
 
 /** What `AgentTurn.result()` answers: the run's result, and what a caller reads off it. */
 export type AgentTurnResult = AgentRunResult<ToolShapes, unknown> & {
@@ -396,6 +621,145 @@ function lastAssistantText(messages: AgentMessage[]): string {
   }
   return "";
 }
+
+/** The `AgentTurn` for a run `startTurn` started (or joined, with `joined`). */
+function serverTurnHandle(
+  threadId: string,
+  run: AgentRun,
+  hooks: Promise<void>,
+  joined = false,
+): AgentTurn {
+  let pending: PendingToolCall[] = [];
+  // The pending calls are on the `awaiting-input` event, not on the result.
+  // The run's frames are buffered from the start, so this misses nothing.
+  const watched = (async () => {
+    for await (const event of run) {
+      if (event.type === "awaiting-input") pending = event.pending as PendingToolCall[];
+    }
+  })().catch(noop);
+
+  let result: Promise<AgentTurnResult> | undefined;
+  return {
+    runId: run.runId,
+    threadId,
+    run,
+    joined,
+    stop: (stopParams) => stopByCaller(run, stopParams),
+    result: () =>
+      (result ??= (async () => {
+        const outcome = await run.result();
+        // After the transcript is stored and the hooks are done (or
+        // `hookHoldMs` passed), so a caller that reads the thread next sees
+        // this turn in it.
+        await Promise.all([hooks, watched]);
+        const messages = outcome.messages as AgentMessage[];
+        return {
+          ...outcome,
+          threadId,
+          text: lastAssistantText(messages),
+          pending: outcome.finishReason === "awaiting-input" ? pending : [],
+        };
+      })()),
+  };
+}
+
+/**
+ * The `AgentTurn` for a `startTurn` whose message joined a running run: that
+ * run's, and `result()` is the outcome of the run that answered the message.
+ * That is the joined run when it took it, the turn started for it when it did
+ * not (or the run it joined in turn), and the joined run's own outcome when a
+ * stop dropped it. A message no run could take, because the turn started for
+ * it was refused, rejects `result()` with that refusal.
+ */
+function joinedServerTurn(
+  threadId: string,
+  joined: { run: AgentRun; answer: Promise<JoinAnswer> },
+): AgentTurn {
+  // The running run's own request holds its hooks; the transcript being
+  // stored is what this caller can wait for.
+  const own = serverTurnHandle(
+    threadId,
+    joined.run,
+    persisted.get(joined.run) ?? joined.run.result().then(noop, noop),
+    true,
+  );
+  let result: Promise<AgentTurnResult> | undefined;
+  return {
+    ...own,
+    stop: (stopParams) => {
+      stopByCaller(joined.run, stopParams);
+      void joined.answer.then((answer) => {
+        if ("run" in answer) stopByCaller(answer.run, stopParams);
+      }, noop);
+    },
+    result: () =>
+      (result ??= (async () => {
+        const answer = await joined.answer;
+        if (answer.kind === "refused") {
+          await own.result();
+          throw answer.error;
+        }
+        if (answer.kind === "dropped" || answer.run === joined.run) return own.result();
+        return serverTurnHandle(threadId, answer.run, answer.hooks).result();
+      })()),
+  };
+}
+
+/** Every value `ifBusy` may be. */
+const BUSY_POLICIES: readonly AgentTurnBusyPolicy[] = [
+  "supersede",
+  "queue",
+  "join",
+  "parallel",
+  "skip",
+];
+
+/**
+ * What a turn hands `AgentRun.join`: its text and files, or a server turn's
+ * event. `null` for a turn that has nothing to join with: no message, or
+ * answers to tool calls, which belong to the end of a run, not its middle.
+ */
+function joinTurnOf(
+  turn: ClientTurn | undefined,
+  event: AgentTurnEvent | undefined,
+): AgentJoinTurn | null {
+  if (event) {
+    return {
+      event: {
+        name: event.name,
+        ...(event.text !== undefined ? { text: event.text } : {}),
+        ...(event.data !== undefined ? { data: event.data } : {}),
+      },
+    };
+  }
+  if (!turn || (turn.toolResults && turn.toolResults.length > 0)) return null;
+  if (!turn.text && !(turn.files && turn.files.length > 0)) return null;
+  return {
+    ...(turn.text ? { text: turn.text } : {}),
+    ...(turn.files && turn.files.length > 0 ? { files: turn.files } : {}),
+    ...(turn.localId ? { localId: turn.localId } : {}),
+  };
+}
+
+/** A turn's message as `AgentRunningTurn` describes it. */
+function runningTurnMessage(turn: ClientTurn | AgentJoinTurn | undefined): AgentRunningTurnMessage {
+  if (!turn) return {};
+  const event = "event" in turn ? turn.event : undefined;
+  const text = event ? event.text : turn.text;
+  return {
+    ...(text ? { text } : {}),
+    ...(!event && turn.files && turn.files.length > 0 ? { files: turn.files } : {}),
+    ...(event ? { event: { name: event.name } } : {}),
+  };
+}
+
+/** What a client may send as `ifBusy`: `"skip"` is `startTurn`'s alone. */
+const CLIENT_BUSY_POLICIES: readonly AgentClientBusyPolicy[] = [
+  "supersede",
+  "queue",
+  "join",
+  "parallel",
+];
 
 /** What `AgentController.attachmentLimits` answers. Both optional. */
 export type AttachmentLimits = {
@@ -528,6 +892,205 @@ const serverTurns = new WeakMap<
   { run: AgentRun; hooks: Promise<void> } | null
 >();
 
+/** The `scope` each `startTurn` was given, by the request it built (#1177). */
+const serverTurnScopes = new WeakMap<HttpRequest<any, any>, string>();
+/** `startTurn`'s busy policy, by the request it built (#1178). A route's turn reads the client's `ifBusy` instead. */
+const busyPolicies = new WeakMap<HttpRequest<any, any>, AgentTurnBusyPolicy>();
+
+/** Whether `response` is a run's stream rather than a refusal. */
+function isEventStream(response: Response): boolean {
+  return response.headers.get("Content-Type")?.startsWith("text/event-stream") ?? false;
+}
+
+/** What `busyPolicy` is told about each run a controller started. Weak, like `persisted`. */
+const runRecords = new WeakMap<
+  AgentRun,
+  {
+    startedAt: Date;
+    owner: string | null;
+    turn: AgentRunningTurnMessage;
+    joined: AgentRunningTurnMessage[];
+    body: unknown;
+  }
+>();
+
+/** Each threaded run's journal, so a parallel run can wait for what another has written. */
+const journals = new WeakMap<AgentRun, TurnJournal>();
+
+/**
+ * A joined turn's answer (`"join"`), by the response `withThread` built for
+ * it: settles once the stream it answers has ended, including the turn
+ * started after when the run did not take the message. What the turn's
+ * `maxConcurrentRuns` slot is held for.
+ */
+const joinHolds = new WeakMap<Response, Promise<unknown>>();
+
+/** The run each request started, once it has, with the promise its hooks are done. */
+const turnRuns = new WeakMap<HttpRequest<any, any>, { run: AgentRun; hooks: Promise<void> }>();
+
+/** How `stream`'s turn is started: alone on its thread, or beside the runs going (`"parallel"`). */
+type StartMode = {
+  parallel: boolean;
+  /** Frees the parallel run's own `maxConcurrentRuns` slot. */
+  release?: () => void;
+};
+const SOLO: StartMode = { parallel: false };
+
+/** What `withThread` needs to decide a busy thread's policy. */
+type BusyTurn = {
+  req: HttpRequest<any, any>;
+  requested: AgentTurnBusyPolicy | undefined;
+  /** Whether `busyPolicy` is asked; a regenerate is not. */
+  decide: boolean;
+  source: "client" | "server";
+  turn: ClientTurn | undefined;
+  body: any;
+  /** `runLimitKey`'s answer, for a parallel run's own slot. */
+  limitKey: string | null;
+  /**
+   * Set once a parallel turn has waited, outside the lock, for the runs going
+   * to take their turns in: the policy it was given, and the runs it waited
+   * for, which it does not wait for again (see `PARALLEL_INTAKE_WAIT_MS`).
+   */
+  intake?: { policy: AgentTurnBusyPolicy; waited: WeakSet<AgentRun> };
+};
+
+/**
+ * How long a parallel turn waits for a run going on its thread to take its
+ * own turn in before it reads the thread anyway. The wait is outside the
+ * thread's lock, so it holds up no other turn; the limit is for a run that
+ * takes long to reach its first model call (a slow tool it re-enters, a slow
+ * limiter).
+ */
+const PARALLEL_INTAKE_WAIT_MS = 5_000;
+
+/** Each run's intake (see `intakeOf`), once a parallel turn has asked. */
+const intakes = new WeakMap<AgentRun, { done: boolean; promise: Promise<void> }>();
+
+/** A `startTurn` that joined a run, by the request it built. See `AgentTurn.joined`. */
+const serverJoins = new WeakMap<
+  HttpRequest<any, any>,
+  { run: AgentRun; answer: Promise<JoinAnswer> }
+>();
+
+/**
+ * What became of a joined message (`"join"`):
+ *
+ * - `answered`: a run took it, the one it joined or, after that one ended
+ *   without it, the turn started for it (or a run that turn joined).
+ * - `dropped`: the run it joined was stopped by a caller (`/stop`,
+ *   `AgentTurn.stop`) before reading it. Nothing is started or stored for it:
+ *   a stop stops the conversation, messages sent into it included.
+ * - `refused`: the turn started for it was refused (a limit, another user's
+ *   run, `"skip"`). The message is stored, unanswered, so it is not lost, and
+ *   the refusal is reported: an `error` frame on the stream, and `result()`
+ *   rejecting for `startTurn`.
+ */
+type JoinAnswer =
+  | { kind: "answered"; run: AgentRun; hooks: Promise<void> }
+  | { kind: "dropped" }
+  | { kind: "refused"; error: AgentTurnError; stored: AgentMessage | null };
+
+/** By the response `joinResponse` answered: what became of its message. */
+const joinAnswers = new WeakMap<Response, Promise<JoinAnswer>>();
+
+/**
+ * Runs a caller stopped (`/stop`, `AgentTurn.stop`), as against runs stopped
+ * by a supersede or a time limit: their untaken joined messages are dropped
+ * rather than handed on to a turn of their own.
+ */
+const stoppedByCaller = new WeakSet<AgentRun>();
+
+function stopByCaller(run: AgentRun, params?: { reason?: string }): void {
+  stoppedByCaller.add(run);
+  run.stop(params);
+}
+
+/** What a stand-in for a run another instance holds stands for (#1416). See `remoteRun`. */
+const remoteRuns = new WeakMap<AgentRun, RelayedRun>();
+/**
+ * The stand-ins, by relay and run id, while their runs go: one object per
+ * run, so what is kept by run (`intakes`, a parallel turn's `waited`, a
+ * memoized end) holds across a turn's passes through the lock.
+ */
+const standIns = new WeakMap<RunRelay, Map<string, AgentRun>>();
+/** The thread's shared lease a turn holds while it starts its run, by its request. */
+const threadLeases = new WeakMap<HttpRequest<any, any>, ThreadLease>();
+
+/**
+ * A stand-in for a run another instance holds, as `withThread` handles runs:
+ * `stop` asks its holder through the relay, `result` settles once it has
+ * ended and its messages are stored, `frames` reads it from the relay, and
+ * it has no `join`, so a turn that would join it waits for it instead.
+ */
+function remoteRun(relay: RunRelay, info: RelayedRun): AgentRun {
+  let byId = standIns.get(relay);
+  if (!byId) {
+    byId = new Map();
+    standIns.set(relay, byId);
+  }
+  const known = byId.get(info.runId);
+  if (known) return known;
+  // Rejects when the relay stays unreachable: a supersede waiting on it fails
+  // rather than hangs.
+  const ended = relay.ended(info.runId);
+  const run = {
+    runId: info.runId,
+    denials: [],
+    stop(params?: { reason?: string }) {
+      void relay.stop(info.runId, { reason: params?.reason, byCaller: false }).catch(noop);
+    },
+    result: () => ended,
+    async *frames(from?: number) {
+      yield* await relay.replay(info.runId, from);
+    },
+  } as unknown as AgentRun;
+  remoteRuns.set(run, info);
+  byId.set(info.runId, run);
+  const forget = () => {
+    if (byId.get(info.runId) === run) byId.delete(info.runId);
+  };
+  ended.then(forget, forget);
+  return run;
+}
+
+/**
+ * Settles once `run` has taken its own turn in (its first model call has
+ * started, it asked a question, or it ended) and its journal has written
+ * what that changed. Watched from the first time a parallel turn asks.
+ */
+function intakeOf(
+  run: AgentRun,
+  journal: TurnJournal | undefined,
+): { done: boolean; promise: Promise<void> } {
+  const known = intakes.get(run);
+  if (known) return known;
+  const watched = (async () => {
+    for await (const frame of run.frames()) {
+      const type = frame.event.type;
+      if (type === "message-start" || type === "awaiting-input" || type === "run-end") return;
+    }
+  })().catch(noop);
+  const intake = { done: false, promise: Promise.resolve() };
+  intake.promise = Promise.race([watched, run.result().then(noop, noop)])
+    .then(() => journal?.settled())
+    .then(noop, noop)
+    .then(() => {
+      intake.done = true;
+    });
+  intakes.set(run, intake);
+  return intake;
+}
+
+/**
+ * `startTurn`'s event, by the request it built (#1181). Kept off the request's
+ * body on purpose: a client posting to the route cannot write one.
+ */
+const serverEvents = new WeakMap<HttpRequest<any, any>, AgentTurnEvent>();
+
+/** What `withThread` answers a `"skip"` turn on a busy thread. Never sent: `startTurn` reads it. */
+const THREAD_BUSY = "thread_busy";
+
 /** The URL of the request `startTurn` builds. Nothing routes to it. */
 const SERVER_TURN_URL = "http://gemi.internal/__gemi/agent-turn";
 
@@ -553,6 +1116,33 @@ export const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_MAX_HISTORY_MESSAGES = 1000;
 /** `AgentController.maxConcurrentRuns`'s default. */
 export const DEFAULT_MAX_CONCURRENT_RUNS = 5;
+/**
+ * What `maxThreadRuns` answers: how many runs one thread may have going, and
+ * what a parallel turn past that does. A bare number refuses it (429
+ * `too_many_runs`); `overflow: "queue"` holds it until one of the runs ends,
+ * then starts it as a parallel run.
+ */
+export type ThreadRunLimit = number | { max: number; overflow: "queue" | "reject" };
+
+/**
+ * `maxThreadRuns`'s answer, checked: a typo must not turn the limit off
+ * (`NaN` is never reached) or turn a queue into a refusal. Throws, which
+ * fails the turn, as a `busyPolicy` answer it does not know does.
+ */
+function threadRunLimit(limit: ThreadRunLimit): { max: number; overflow: "queue" | "reject" } {
+  const { max, overflow } =
+    typeof limit === "number" ? { max: limit, overflow: "reject" as const } : (limit ?? ({} as never));
+  const whole = max === Infinity || (Number.isInteger(max) && max > 0);
+  if (!whole || (overflow !== "queue" && overflow !== "reject")) {
+    throw new TypeError(
+      `AgentController.maxThreadRuns answers a positive whole number (or Infinity), or { max, overflow: "queue" | "reject" }; got ${JSON.stringify(limit)}.`,
+    );
+  }
+  return { max, overflow };
+}
+
+/** `AgentController.maxThreadRuns`'s default. */
+export const DEFAULT_MAX_THREAD_RUNS = 3;
 /** The cap on `attach` and `stop` bodies, which carry ids and nothing else. */
 const SMALL_BODY_BYTES = 64 * 1024;
 
@@ -606,6 +1196,35 @@ class RunSlots {
  * two registries has two sets of runs.
  */
 const runSlots = new WeakMap<object, RunSlots>();
+/**
+ * Who is watching each thread (`POST /<path>/watch`, #1180), per `liveRuns`
+ * registry like `runSlots`: a run is announced to the watchers of the
+ * registry it was registered in. Per process, like the runs themselves.
+ */
+const threadWatchers = new WeakMap<object, Map<string, Set<(runId: string) => void>>>();
+
+function watchersFor(liveRuns: object): Map<string, Set<(runId: string) => void>> {
+  let watchers = threadWatchers.get(liveRuns);
+  if (!watchers) {
+    watchers = new Map();
+    threadWatchers.set(liveRuns, watchers);
+  }
+  return watchers;
+}
+
+/** Tells the thread's watchers a run started on it. Never throws: a watcher is a stream that may be gone. */
+function announceRun(liveRuns: object, threadId: string, runId: string): void {
+  const listeners = threadWatchers.get(liveRuns)?.get(threadId);
+  if (!listeners) return;
+  for (const listener of [...listeners]) {
+    try {
+      listener(runId);
+    } catch {
+      // A closed stream; its cancel removes it.
+    }
+  }
+}
+
 function runSlotsFor(liveRuns: object): RunSlots {
   let slots = runSlots.get(liveRuns);
   if (!slots) {
@@ -639,6 +1258,35 @@ export type AuthorizeRequestParams<Body extends object = Record<string, unknown>
   | { route: "attach" | "stop"; threadId?: string; body?: undefined };
 
 /**
+ * What `AgentController.attachmentRetention` is told (#1307): which route asks
+ * (`upload` for an upload, `stream` for a turn and what its tools store), the
+ * thread when there is one the store knows, and the client's `body` option.
+ */
+export type AttachmentRetentionParams<Body extends object = Record<string, unknown>> = {
+  route: "stream" | "upload";
+  threadId?: string;
+  body: Body;
+};
+
+/** What `AgentController.sweepAttachments` answers. */
+export type AttachmentSweepResult = {
+  /** Attachments and provider-only files deleted. */
+  deleted: number;
+  /** Ones that could not be deleted; each was passed to `reportHookFailure`, and is tried again next sweep. */
+  failed: number;
+};
+
+/**
+ * What `AgentController.runTools()` answers for a turn (#1123): tools added to
+ * the agent's for this run, and which tools the model is offered. Both are
+ * optional; see `AgentStreamParams.tools` and `AgentStreamParams.activeTools`.
+ */
+export type AgentRunTools = {
+  tools?: readonly ToolEntry[];
+  activeTools?: readonly string[];
+};
+
+/**
  * HOOKS SHARED BY SEVERAL AGENT CONTROLLERS (#989), assigned to a controller's
  * `hooks`. Each one stands in for gemi's default of the controller method with
  * the same name, and takes the same arguments. See `AgentController.hooks`.
@@ -658,6 +1306,14 @@ export type AgentControllerHooks<Body extends object = object, Ctx = AgentContex
     req: HttpRequest<any, any>,
     params: { owner: string | null; threadId?: string },
   ) => string | null | Promise<string | null>;
+  busyPolicy?: (
+    req: HttpRequest<any, any>,
+    params: BusyPolicyParams<Body>,
+  ) => AgentTurnBusyPolicy | Promise<AgentTurnBusyPolicy>;
+  maxThreadRuns?: (
+    req: HttpRequest<any, any>,
+    params: { threadId: string; owner: string | null; body: Body },
+  ) => ThreadRunLimit | Promise<ThreadRunLimit>;
   instructions?: (
     req: HttpRequest<any, any>,
     extra: { body: Body },
@@ -670,6 +1326,18 @@ export type AgentControllerHooks<Body extends object = object, Ctx = AgentContex
     req: HttpRequest<any, any>,
     extra: { body: Body },
   ) => readonly SkillDefinition[] | void | Promise<readonly SkillDefinition[] | void>;
+  runTools?: (
+    req: HttpRequest<any, any>,
+    extra: { body: Body; context: Ctx },
+  ) => AgentRunTools | void | Promise<AgentRunTools | void>;
+  usageLimits?: (
+    req: HttpRequest<any, any>,
+    extra: { body: Body; context: Ctx },
+  ) => AgentUsageLimits | void | Promise<AgentUsageLimits | void>;
+  trailingContext?: (
+    req: HttpRequest<any, any>,
+    extra: { body: Body; context: Ctx },
+  ) => string | void | Promise<string | void>;
   /** Builds the run's context. `Ctx` is the agents' (see `defineAgentHooks`). */
   context?: (req: HttpRequest<any, any>, extra: { body: Body }) => Ctx | Promise<Ctx>;
   memoryScopes?: (
@@ -698,6 +1366,10 @@ export type AgentControllerHooks<Body extends object = object, Ctx = AgentContex
     req: HttpRequest<any, any>,
     extra?: UploadContext<Body>,
   ) => AttachmentDestination | Promise<AttachmentDestination>;
+  attachmentRetention?: (
+    req: HttpRequest<any, any>,
+    params: AttachmentRetentionParams<Body>,
+  ) => AttachmentRetention | null | Promise<AttachmentRetention | null>;
   onMessage?: (message: AgentMessage, ctx: AgentHookContext) => void | Promise<void>;
   onToolCall?: (
     call: { toolCallId: string; name: string; input: unknown },
@@ -710,7 +1382,8 @@ export type AgentControllerHooks<Body extends object = object, Ctx = AgentContex
   ) => void | Promise<void>;
   onAwaitingInput?: (pending: PendingToolCall[], ctx: AgentHookContext) => void | Promise<void>;
   redactError?: (error: AgentError, info: ErrorRedactionInfo, ctx: AgentHookContext) => AgentError;
-  onError?: (error: AgentError, ctx: AgentHookContext) => void | Promise<void>;
+  onError?: (error: AgentRunFailure, ctx: AgentHookContext) => void | Promise<void>;
+  onProviderRetry?: (info: AgentProviderRetry, ctx: AgentHookContext) => void | Promise<void>;
   onStreamComplete?: (
     result: AgentRunResult<any, any>,
     ctx: AgentHookContext,
@@ -831,12 +1504,103 @@ export abstract class AgentController<
   store: AgentStore = defaultAgentStore;
 
   /**
+   * THE STORE SCOPE OF THIS REQUEST (#1177): a tenant key (an organisation,
+   * workspace or app id) that keeps the tenant's threads apart from every
+   * other's. When it answers one, `stream` and `upload` use
+   * `store.forScope(scope)` instead of `store`, so a thread of another scope
+   * is a 404 like an unknown id, and `attach` and `watch` answer 404 for a
+   * thread not in the scope (they carry no `body`: it is `{}` there). `null`
+   * (the default) uses `store` as it is.
+   *
+   * ```ts
+   * protected storeScope(req, { body }) {
+   *   return `org:${req.ctx().user.orgId}`;
+   * }
+   * ```
+   *
+   * Called once per request, before the store is first read, with the
+   * client's `body` (the same unchecked claim `authorizeRequest()` gets): derive
+   * the scope from the authenticated user where you can. Server-started turns
+   * (`startTurn`, voice) come through here too, with the turn's `user` and
+   * `body`; `startTurn({ scope })` passes one explicitly, which wins. The store
+   * must implement `forScope` (`DatabaseAgentStore` and `MemoryAgentStore`
+   * do); one that does not is an error.
+   */
+  protected storeScope(
+    req: HttpRequest<any, any>,
+    params: { body: Body },
+  ): string | null | Promise<string | null> {
+    void req;
+    void params;
+    return null;
+  }
+
+  /**
+   * The scope this instance's `store` was bound to by its request, `null` for
+   * an unscoped one, `undefined` before any. The scoped view lives on the
+   * instance because everything a run does after the request (the journal,
+   * the transcript, a queued turn) reads `this.store`. That is safe because
+   * gemi builds a controller per request: the router, `startTurn` and the
+   * voice bridge (which calls `startTurn`) all construct a fresh one.
+   */
+  private boundScope: string | null | undefined = undefined;
+
+  /**
+   * For the routes that do not read the store (`attach`, `watch`): whether
+   * the thread is in this request's scope. Always true when the request has
+   * none, so an unscoped controller still never consults the store there.
+   */
+  private async threadInScope(req: HttpRequest<any, any>, threadId: string): Promise<boolean> {
+    // Neither route carries the app's `body`.
+    await this.scopeStore(req, {} as Body);
+    if (this.boundScope === null) return true;
+    return (await this.store.loadThread(threadId)) !== null;
+  }
+
+  /**
+   * Swaps `store` for its scoped view, once per request. An instance reused
+   * for a request in another scope (app code calling `stream` twice on one
+   * controller) is refused rather than handed the first request's view, or
+   * left to rescope the store under a run that is still going.
+   */
+  private async scopeStore(req: HttpRequest<any, any>, body: Body): Promise<void> {
+    const explicit = serverTurnScopes.get(req);
+    const scope = explicit ?? (await this.storeScope(req, { body })) ?? null;
+    if (this.boundScope !== undefined) {
+      if (this.boundScope !== scope) {
+        throw new Error(
+          "This AgentController instance already served a request in another store scope. Build a controller per request (the router and startTurn do).",
+        );
+      }
+      return;
+    }
+    if (scope !== null) this.store = scopedStore(this.store, scope);
+    this.boundScope = scope;
+  }
+
+  /**
    * Defaults to the process-wide map. Overridable so a test — or an app running
    * two agents that must not see each other's runs — can hold its own; not so
    * that it can be moved off the process, which is not a thing that can be
    * done. See `MemoryLiveRuns`.
    */
   liveRuns: MemoryLiveRuns = defaultLiveRuns;
+
+  /**
+   * MORE THAN ONE INSTANCE (#1416): what the other instances see of this one's
+   * runs. `null` (the default) keeps runs, `watch`, `attach`, `stop` and the
+   * thread's lock in the process, as `liveRuns` does. Assign one shared
+   * relay (a `DatabaseRunRelay`, module-level like `voiceStore`) and:
+   *
+   * - `watch` on any instance announces runs started on any other, and
+   *   `attach` streams them (their frames are relayed as they go);
+   * - `stop` reaches a run held elsewhere;
+   * - the thread's lock is taken across instances, and the busy policy sees
+   *   every instance's runs: `supersede` stops them, `queue` and `skip` wait
+   *   for or skip them. `join` cannot put a message into a run in another
+   *   process, so it waits for that run like `queue`.
+   */
+  runRelay: RunRelay | null = null;
 
   /**
    * VOICE (#921): what `this.voice(Controller)` needs to run voice calls in
@@ -871,6 +1635,14 @@ export abstract class AgentController<
    * different bucket from everything else.
    */
   attachmentStorage: AttachmentStorage = Storage;
+
+  /**
+   * How long an attachment kept for a `"turn"` (`attachmentRetention`) may wait
+   * for its turn (#1307). An upload no turn ever names, or one whose turn never
+   * completed in this process, stops resolving after this and is deleted by
+   * `sweepAttachments`. One hour by default.
+   */
+  turnAttachmentMaxAgeMs = 60 * 60 * 1000;
 
   /**
    * Who uploaded each provider file id (#443). `upload` records the id under
@@ -1023,6 +1795,97 @@ export abstract class AgentController<
     extra: { body: Body },
   ): readonly SkillDefinition[] | void | Promise<readonly SkillDefinition[] | void> {
     return this.hooks?.skills?.(req, extra);
+  }
+
+  /**
+   * THE TURN'S TOOLS (#1123): tools added to the agent's for this run, and
+   * which of them the model is offered, decided per turn from the request and
+   * the run's context.
+   *
+   * ```ts
+   * protected async runTools(req, { context }) {
+   *   const tenant = context.tenant;
+   *   return {
+   *     // The tenant's own tools, built from its configuration.
+   *     tools: tenant.integrations.map((integration) => integrationTool(integration)),
+   *     // A feature that is off is not offered at all.
+   *     activeTools: tenant.billingEnabled ? undefined : everythingBut("billing"),
+   *   };
+   * }
+   * ```
+   *
+   * Called once per turn, after `context()` (whose answer it is handed) and
+   * before anything is asked of the model, on turns from `useChat`,
+   * `startTurn` and voice alike. Answer nothing for the agent's own tools,
+   * all offered: the default. A name that clashes with the agent's, or an
+   * `activeTools` entry naming no tool, fails the turn. A turn that answers a
+   * pending call of a run tool has to return that tool again. `body` is
+   * client-controlled, as in `instructions()`.
+   */
+  protected runTools(
+    req: HttpRequest<any, any>,
+    extra: { body: Body; context: ContextOf<A> },
+  ): AgentRunTools | void | Promise<AgentRunTools | void> {
+    return this.hooks?.runTools?.(req, extra);
+  }
+
+  /**
+   * TEXT AFTER THE CONVERSATION (#1345): what the model should know on this
+   * turn that is not part of it (the screen the person is on, the time, a
+   * small note on the app's state), sent after the last message on every
+   * model call of the run.
+   *
+   * ```ts
+   * protected trailingContext(req, { body }) {
+   *   return `The person is looking at the page "${body.pageTitle}".`;
+   * }
+   * ```
+   *
+   * Unlike `instructions()`, it is not part of the prompt the provider
+   * caches, so it can change on every turn without a cache miss; and unlike a
+   * message, it is never stored, so the thread does not fill up with notes.
+   * Called once per turn, after `context()`, on turns from `useChat`,
+   * `startTurn` and voice alike. Answer nothing to send none (the default).
+   * `prepareStep` can change it for one call
+   * (`PrepareStepResult.trailingContext`). `body` is client-controlled, as
+   * in `instructions()`: treat it as what the client says, not as fact.
+   */
+  protected trailingContext(
+    req: HttpRequest<any, any>,
+    extra: { body: Body; context: ContextOf<A> },
+  ): string | void | Promise<string | void> {
+    return this.hooks?.trailingContext?.(req, extra);
+  }
+
+  /**
+   * THE TURN'S USAGE LIMITS (#1124): budgets on what its run may spend, its
+   * own and shared ones under keys this decides (the user, the tenant, the
+   * month), and `onUsage` to hear what was spent.
+   *
+   * ```ts
+   * protected usageLimits(req, { context }) {
+   *   const month = new Date().toISOString().slice(0, 7);
+   *   return {
+   *     run: { tokens: 200_000, toolCalls: 50 },
+   *     scopes: [{ key: `tenant:${context.tenantId}:${month}`, limit: { tokens: 5_000_000 } }],
+   *     store: this.usageStore, // shared across instances
+   *     onUsage: (report) => Billing.record(context.tenantId, report.delta.tokens),
+   *   };
+   * }
+   * ```
+   *
+   * Called once per turn, after `context()` (whose answer it is handed), on
+   * turns from `useChat`, `startTurn` and voice alike. A run over a limit
+   * ends with the error code `"usage_limit"` (`onError` and `result().error`
+   * carry `usageLimit`, which says which limit); a scope already spent ends
+   * the turn before the model is called. Answer nothing for no limits: the
+   * default. See `AgentUsageLimits`.
+   */
+  protected usageLimits(
+    req: HttpRequest<any, any>,
+    extra: { body: Body; context: ContextOf<A> },
+  ): AgentUsageLimits | void | Promise<AgentUsageLimits | void> {
+    return this.hooks?.usageLimits?.(req, extra);
   }
 
   /**
@@ -1204,15 +2067,68 @@ export abstract class AgentController<
    *
    * Counted per `runLimitKey` (by default `runOwner`, the authenticated user),
    * and per conversation rather than per request: every turn on one thread is
-   * one slot, because a thread holds one run at a time and a new turn there
-   * supersedes the old one rather than adding to it. So a user resending
-   * mid-answer is never refused; a user with five chats answering at once and
-   * starting a sixth is, with a 429 `{ error: { kind: "rate_limit", message,
-   * status, code: "too_many_runs" } }`, after `authorizeRequest` and before the
-   * model is asked anything. A slot is freed when the run ends (stopped, timed
-   * out, or finished). `Infinity` turns it off.
+   * one slot, because a new turn there supersedes, joins or waits for the run
+   * going rather than adding to it. So a user resending mid-answer is never
+   * refused; a user with five chats answering at once and starting a sixth
+   * is, with a 429 `{ error: { kind: "rate_limit", message, status, code:
+   * "too_many_runs" } }`, after `authorizeRequest` and before the model is
+   * asked anything. The exception is a parallel run (`ifBusy: "parallel"`),
+   * which adds a run to the thread and takes a slot of its own; how many one
+   * thread may have going is `maxThreadRuns`. A slot is freed when the run
+   * ends (stopped, timed out, or finished). `Infinity` turns it off.
    */
   protected maxConcurrentRuns = DEFAULT_MAX_CONCURRENT_RUNS;
+
+  /**
+   * How many runs one thread may have going at once, with parallel turns
+   * (`ifBusy: "parallel"`). Asked per turn, so it can differ per thread (a
+   * plan, a kind of conversation): default `DEFAULT_MAX_THREAD_RUNS` (3). A
+   * parallel turn on a thread that already has this many going is refused
+   * with a 429 `too_many_runs` before anything runs; `busyPolicy` sees
+   * `running.length` and can join instead. Answer `{ max, overflow: "queue" }`
+   * to hold such a turn until one of the runs ends instead (#1339), as a
+   * queued turn waits: it then starts as one more parallel run. Only parallel
+   * turns are counted here: the other policies never add a run to the thread.
+   */
+  protected maxThreadRuns(
+    req: HttpRequest<any, any>,
+    params: { threadId: string; owner: string | null; body: Body },
+  ): ThreadRunLimit | Promise<ThreadRunLimit> {
+    const hook = this.hooks?.maxThreadRuns;
+    if (hook) return hook(req, params);
+    return DEFAULT_MAX_THREAD_RUNS;
+  }
+
+  /**
+   * What a turn does on a thread that already has a run going (see
+   * `AgentTurnBusyPolicy`): asked under the thread's lock, after
+   * `authorizeRequest`, for every turn that finds the thread busy, a client's
+   * and `startTurn`'s alike. Not asked on a free thread, nor for a regenerate,
+   * which always supersedes.
+   *
+   * `requested` is what the turn asked for (the client's `ifBusy`, or
+   * `startTurn`'s), and the default answers it, `"supersede"` when it asked
+   * nothing. `running` lists the runs going, oldest first, with what started
+   * each and what joined it, so an app can decide by what the new message is
+   * about:
+   *
+   *   protected async busyPolicy(req: HttpRequest, { running, turn }: BusyPolicyParams) {
+   *     const current = running.at(-1)!;
+   *     return (await sameTopic(current.turn.text, turn?.text)) ? "join" : "parallel";
+   *   }
+   *
+   * A client sends `ifBusy` only when asked (`useChat`'s `ifBusy` option), and
+   * a client that asks for anything but `"supersede"` leaves the running
+   * reply alone itself, so whatever this answers is what it shows.
+   */
+  protected busyPolicy(
+    req: HttpRequest<any, any>,
+    params: BusyPolicyParams<Body>,
+  ): AgentTurnBusyPolicy | Promise<AgentTurnBusyPolicy> {
+    const hook = this.hooks?.busyPolicy;
+    if (hook) return hook(req, params);
+    return params.requested ?? "supersede";
+  }
 
   /**
    * Who `maxConcurrentRuns` counts a turn against (#444). The default is
@@ -1222,7 +2138,7 @@ export abstract class AgentController<
    * nothing sound to count it under: a client address is the proxy's unless
    * `GEMI_TRUST_PROXY` is set, which would put every visitor in one bucket, and
    * the session cookie is the visitor's to drop. An app that serves anonymous
-   * chats returns its own key here (`ip:${clientIp(req)}` behind a trusted
+   * chats returns its own key here (`ip:${clientAddress(req)}` behind a trusted
    * proxy, say), sets `requireThread`, or puts `RateLimitMiddleware` on the
    * route.
    */
@@ -1370,17 +2286,49 @@ export abstract class AgentController<
    *
    * The run lives in the process that called this, like every run. From a
    * queue job, await `result()` so the worker does not move on without it.
+   *
+   * On a thread that already has a run going, the turn supersedes it, as a
+   * resend from the chat does. Server code reacting to an event usually
+   * should not cut off the answer a person is reading: pass
+   * `ifBusy: "queue"` to start after it instead, `"join"` to hand the running
+   * turn the message (or event) to read at its next step, `"parallel"` to
+   * run beside it, or `"skip"` to start nothing (answered
+   * `{ skipped: true }`). See `AgentTurnBusyPolicy`; the controller's
+   * `busyPolicy` decides, and answers `ifBusy` by default. A queued turn's
+   * `startTurn` settles once the turn has started; a joined one's at once,
+   * with `joined: true` and the running run as `run`.
    */
+  static startTurn<C extends AgentController<any, any>>(
+    this: new () => C,
+    params: AgentTurnParams<ControllerBody<C>> & { ifBusy: "skip" },
+  ): Promise<AgentTurn | AgentTurnSkipped>;
+  static startTurn<C extends AgentController<any, any>>(
+    this: new () => C,
+    params: AgentTurnParams<ControllerBody<C>> & {
+      ifBusy?: "supersede" | "queue" | "join" | "parallel";
+    },
+  ): Promise<AgentTurn>;
+  static startTurn<C extends AgentController<any, any>>(
+    this: new () => C,
+    params: AgentTurnParams<ControllerBody<C>>,
+  ): Promise<AgentTurn | AgentTurnSkipped>;
   static async startTurn<C extends AgentController<any, any>>(
     this: new () => C,
     params: AgentTurnParams<ControllerBody<C>>,
-  ): Promise<AgentTurn> {
+  ): Promise<AgentTurn | AgentTurnSkipped> {
     const { threadId } = params;
     if (typeof threadId !== "string" || threadId === "") {
       throw new TypeError(
         "AgentController.startTurn needs a `threadId`: a server turn is stored on a thread. Create one with the store's `createThread`.",
       );
     }
+    const ifBusy = params.ifBusy;
+    if (ifBusy !== undefined && !BUSY_POLICIES.includes(ifBusy)) {
+      throw new TypeError(
+        `AgentController.startTurn's \`ifBusy\` is "supersede", "queue", "join", "parallel" or "skip"; got ${JSON.stringify(params.ifBusy)}.`,
+      );
+    }
+    const event = params.event === undefined ? undefined : checkTurnEvent(params);
     const turn: ClientTurn = {
       ...params.turn,
       ...(params.text !== undefined ? { text: params.text } : {}),
@@ -1401,6 +2349,9 @@ export abstract class AgentController<
     const controller = new this();
     // Marks the request as `startTurn`'s, so only its run is kept here.
     serverTurns.set(req, null);
+    if (params.scope !== undefined) serverTurnScopes.set(req, params.scope);
+    if (ifBusy !== undefined) busyPolicies.set(req, ifBusy);
+    if (event) serverEvents.set(req, event);
     // Its tools' calls to the app's routes run as its user (#1075): the
     // request carries no credentials of theirs to copy.
     if (params.user) actFor(req, params.user as User);
@@ -1411,46 +2362,24 @@ export abstract class AgentController<
       user: params.user ?? null,
     });
 
+    const joined = serverJoins.get(req);
     const started = serverTurns.get(req);
-    if (!started) {
-      throw await AgentTurnError.from(response);
+    if (!started && !joined) {
+      const error = await AgentTurnError.from(response);
+      if (ifBusy === "skip" && error.code === THREAD_BUSY) {
+        return { skipped: true, threadId };
+      }
+      throw error;
     }
     serverTurns.delete(req);
+    serverJoins.delete(req);
     // Nobody reads the stream; the run goes on without it (see `toResponse`).
     response.body?.cancel().catch(noop);
 
-    const { run, hooks } = started;
-    let pending: PendingToolCall[] = [];
-    // The pending calls are on the `awaiting-input` event, not on the result.
-    // The run's frames are buffered from the start, so this misses nothing.
-    const watched = (async () => {
-      for await (const event of run) {
-        if (event.type === "awaiting-input") pending = event.pending as PendingToolCall[];
-      }
-    })().catch(noop);
+    if (joined) return joinedServerTurn(threadId, joined);
 
-    let result: Promise<AgentTurnResult> | undefined;
-    return {
-      runId: run.runId,
-      threadId,
-      run,
-      stop: (stopParams) => run.stop(stopParams),
-      result: () =>
-        (result ??= (async () => {
-          const outcome = await run.result();
-          // After the transcript is stored and the hooks are done (or
-          // `hookHoldMs` passed), so a caller that reads the thread next sees
-          // this turn in it.
-          await Promise.all([hooks, watched]);
-          const messages = outcome.messages as AgentMessage[];
-          return {
-            ...outcome,
-            threadId,
-            text: lastAssistantText(messages),
-            pending: outcome.finishReason === "awaiting-input" ? pending : [],
-          };
-        })()),
-    };
+    const { run, hooks } = started!;
+    return serverTurnHandle(threadId, run, hooks);
   }
 
   /**
@@ -1477,6 +2406,18 @@ export abstract class AgentController<
     // meaningful on a thread: a stateless client trims its own history.
     const regenerate = threadId !== undefined && body.regenerate === true;
     const clientRunId = typeof body.clientRunId === "string" ? body.clientRunId : undefined;
+    // What the turn asks to do on a busy thread: `startTurn`'s, or the
+    // client's `ifBusy`. `busyPolicy` has the last word. See `withThread`.
+    let requested: AgentTurnBusyPolicy | undefined = busyPolicies.get(req);
+    if (!serverTurns.has(req) && body.ifBusy !== undefined) {
+      if (!CLIENT_BUSY_POLICIES.includes(body.ifBusy)) {
+        return invalidRequest({
+          body: {},
+          error: `\`ifBusy\` is "supersede", "queue", "join" or "parallel"; got ${JSON.stringify(body.ifBusy)}.`,
+        });
+      }
+      requested = body.ifBusy as AgentClientBusyPolicy;
+    }
     // The app's fields, separated once and handed to every method that reads
     // them — `authorizeRequest`, `instructions`, `context`, `attachmentScope` —
     // so none of them can disagree about what the client sent. They cannot read
@@ -1491,6 +2432,9 @@ export abstract class AgentController<
         message: "This agent takes a turn only on a thread: send a threadId.",
       });
     }
+
+    // Before the first read of the store: every one below is inside the scope.
+    await this.scopeStore(req, extraBody);
 
     if (regenerate && !this.store.removeMessages) {
       return jsonResponse(501, {
@@ -1552,22 +2496,26 @@ export abstract class AgentController<
     // What a regenerate took out of the thread, kept until the run replacing
     // it has started.
     let removed: AgentMessage[] = [];
-    const start = async (): Promise<Response> => {
+    const start = async (mode: StartMode = SOLO): Promise<Response> => {
       try {
-        return await startRun();
+        return await startRun(mode);
       } finally {
         // A regenerate that never started its run — stopped while it waited,
         // or a throw from the app's hooks — puts back what it took out, since
         // no new answer is coming to replace it. Still under the thread's lock,
-        // and appended at the end, which is where it was: it was the tail.
+        // and appended at the end: where it was when it was the tail, and
+        // otherwise after the turns stored since, which `splitTurns` still
+        // groups by `turn`.
         if (threadId && removed.length > 0 && (started as AgentRun | null) === null) {
           await this.store
             .appendMessages(threadId, removed)
             .catch((err) => this.reportHookFailure(err));
         }
+        // A parallel turn's own slot, when it did not get as far as a run.
+        if (mode.release && (started as AgentRun | null) === null) mode.release();
       }
     };
-    const startRun = async (): Promise<Response> => {
+    const startRun = async (mode: StartMode): Promise<Response> => {
       let messages: AgentMessage[];
       // The `<jobs>` block for this turn's system prompt (#461), on a thread
       // that has background jobs.
@@ -1599,7 +2547,20 @@ export abstract class AgentController<
         // lock and after the previous run's transcript is stored, so the only
         // unfinished message left is one no run in this process owns.
         const thread = await this.settleThread(threadId, history, { write: true });
-        messages = thread.messages;
+        // Without what another run on the thread is still writing (a parallel
+        // run, `ifBusy: "parallel"`): an unfinished message is no history to
+        // answer from, and a tool call in it with no result yet is one the
+        // provider refuses. This run reads the thread as it was when it
+        // started, plus its own.
+        messages = thread.messages.filter(
+          (message) =>
+            !(
+              message.role === "assistant" &&
+              message.finishReason === undefined &&
+              message.runId &&
+              this.liveRuns.isRunning(message.runId)
+            ),
+        );
         jobsBlock = this.jobsBlock(thread.jobs);
         if (regenerate) {
           const cut = regenerationCut(messages);
@@ -1609,19 +2570,18 @@ export abstract class AgentController<
               message: `Thread ${threadId} has no user turn to answer again.`,
             });
           }
-          // The last user turn and everything after it leave the store, and the
-          // turn is run again from what the store held — not from the client's
+          // The last turn a person started leaves the store, with its answer,
+          // and the turn is run again from what the store held — not from the client's
           // copy, which may be stale or carry local ids. The user message comes
           // back under a new id when the run reports it. Under the thread's
           // lock and after the previous run's transcript is stored, so nothing
           // writes the removed answer back. Each removed message takes its
           // `usage` with it: the thread never holds both answers' costs.
-          removed = messages.slice(cut.index);
-          await this.store.removeMessages!(
-            threadId,
-            removed.map((message) => message.id),
-          );
-          messages = messages.slice(0, cut.index);
+          // Other turns' messages stay, also those stored after it (#1405).
+          removed = cut.removed;
+          const gone = new Set(removed.map((message) => message.id));
+          await this.store.removeMessages!(threadId, [...gone]);
+          messages = messages.filter((message) => !gone.has(message.id));
           // The stored turn, under the client's `localId` for it: the message
           // is minted again, and the client has to be told the new id (#466).
           turn = turn?.localId ? { ...cut.turn, localId: turn.localId } : cut.turn;
@@ -1638,13 +2598,32 @@ export abstract class AgentController<
       const context = await this.context(req, { body: extraBody });
       const reasoning = (await this.reasoning(req, { body: extraBody })) || undefined;
       const skills = (await this.skills(req, { body: extraBody })) || undefined;
+      const runTools = (await this.runTools(req, { body: extraBody, context })) || undefined;
+      const usageLimits = (await this.usageLimits(req, { body: extraBody, context })) || undefined;
+      const trailingContext = (await this.trailingContext(req, { body: extraBody, context })) || undefined;
       // Above the cancel check, not below it, and that placement is the whole
       // reason this is a separate statement rather than an argument on the call
       // below: the comment on that check says nothing yields between it and
       // `register`, and an `await` for the app's `attachmentScope()` — a
       // database read, in any app that has one — is exactly the yield a stop
       // would land in and be missed.
-      const attachments = await this.attachmentsFor(req, threadId, { body: extraBody });
+      const scopedAttachments = await this.attachmentsFor(req, threadId, { body: extraBody });
+      // How long what this turn's tools store lives (#1307). Validated here,
+      // before the run, so a bad answer fails the turn rather than a tool.
+      const retention = await this.attachmentRetention(req, {
+        route: "stream",
+        threadId,
+        body: extraBody,
+      });
+      attachmentLifetime(retention, this.turnAttachmentMaxAgeMs);
+      const made: Attachment[] = [];
+      const attachments =
+        scopedAttachments && retention
+          ? scopedAttachments.withLifetime({
+              next: () => attachmentLifetime(retention, this.turnAttachmentMaxAgeMs)!,
+              onPut: (attachment) => made.push(attachment),
+            })
+          : scopedAttachments;
       // For the same reason as `attachments`: an `await` on the app's code,
       // which has to come before the cancel check below.
       const memoryScopes = (this.agent as AnyAgent).memory
@@ -1669,7 +2648,19 @@ export abstract class AgentController<
       // the run does: `redactError` below is handed it, and the run may call
       // it for its first frame.
       const runId = `run_${crypto.randomUUID()}`;
-      const ctx: AgentHookContext = { req, runId, threadId };
+      let denials: readonly ToolDenial[] = [];
+      let ofRun: AgentRun | undefined;
+      const ctx: AgentHookContext = {
+        req,
+        runId,
+        threadId,
+        get denials() {
+          return denials;
+        },
+        get turn() {
+          return ofRun?.turn;
+        },
+      };
 
       // The app's `onMessage` for the turn's user message, called while the
       // run goes rather than after it (#806). See `EarlyTurn`.
@@ -1680,6 +2671,17 @@ export abstract class AgentController<
         messages,
         turn,
         threadId,
+        // Beside other runs, a new message leaves their questions open
+        // (#1355): a run started parallel, or a turn that asked to be one
+        // and found the thread free (the other turns parked on questions).
+        // A server turn (`startTurn`: a scheduled report, an event, a job's
+        // result) always does, queued or not (#1371): the person said
+        // nothing, so nobody moved on from a question. Nor does a regenerate
+        // (#1405): it runs an earlier message again, which moves on from
+        // nothing another turn asked.
+        ...(mode.parallel || requested === "parallel" || serverTurns.has(req) || regenerate
+          ? { keepOtherTurnsOpen: true }
+          : {}),
         // The run reports each message as it finishes it, the user's turn
         // first and before the model is asked anything. Only the store hears
         // about most of them here: the app's `onMessage` runs after the run,
@@ -1698,9 +2700,20 @@ export abstract class AgentController<
           early.notified = written.then(() => this.safely(() => this.onMessage(message, ctx)));
         },
         instructions,
+        // A server turn's event (#1181), never the client's: see `serverEvents`.
+        ...(serverEvents.has(req) ? { event: serverEvents.get(req)! } : {}),
+        // A server turn's message is in no client's copy, so a chat watching
+        // the thread is sent it.
+        ...(serverTurns.has(req) ? { echoTurn: true } : {}),
         // Only when answered, so the agent's own applies otherwise.
         ...(reasoning ? { reasoning } : {}),
         ...(skills && skills.length > 0 ? { skills } : {}),
+        // The turn's own tools and which tools are offered (#1123).
+        ...(runTools?.tools && runTools.tools.length > 0 ? { tools: runTools.tools } : {}),
+        ...(runTools?.activeTools ? { activeTools: runTools.activeTools } : {}),
+        ...(trailingContext ? { trailingContext } : {}),
+        // Budgets on what the run may spend (#1124).
+        ...(usageLimits ? { usageLimits } : {}),
         // Built from this request once, here, and the only thing the run knows
         // about who asked. The run has no request of its own — see
         // `AgentContext` — so a tool that needs the user reads it from this.
@@ -1726,6 +2739,9 @@ export abstract class AgentController<
         // What the client, and for a tool's exception the model, is told about
         // a failure. See `redactError`.
         redactError: (error, info) => this.redactError(error, info, ctx),
+        // Each model-call attempt that is asked again (#1192). See
+        // `onProviderRetry`.
+        onProviderRetry: (info) => this.onProviderRetry(info, ctx),
         // Where answers' nonces are spent. See `nonces`.
         nonces: this.nonces,
         // Where approved tools' executions are recorded. See `receipts`.
@@ -1760,6 +2776,8 @@ export abstract class AgentController<
             }
           : {}),
       }) as AgentRun;
+      denials = run.denials;
+      ofRun = run;
 
       // Registered before the response is built: the run is now owned by the
       // process rather than by this request, which is the property `/attach`
@@ -1780,20 +2798,81 @@ export abstract class AgentController<
       });
 
       started = run;
-      if (journal) this.follow(run, journal);
+      // What `busyPolicy` is told about this run while it goes.
+      const event = serverEvents.get(req);
+      runRecords.set(run, {
+        startedAt: new Date(),
+        owner,
+        turn: event
+          ? { ...(event.text ? { text: event.text } : {}), event: { name: event.name } }
+          : runningTurnMessage(turn),
+        joined: [],
+        body: extraBody,
+      });
+      if (journal) {
+        journals.set(run, journal);
+        this.follow(run, journal);
+      }
+      // After `register`, so a watcher that attaches on hearing it finds it.
+      if (threadId) announceRun(this.liveRuns, threadId, run.runId);
 
       // Kept, not just fired: the next turn on this thread has to know when
       // this one's transcript is in the store. See `withThread`. The request
       // waits for more than the thread does — the hooks as well — so that
       // `onMessage` still finds the user who sent the message; the thread
       // waits only for the store, so a slow hook is not a slow next turn.
-      const { stored, hooks } = this.persistRun(run, ctx, eventHooks, journal, early);
+      // The turn's short-lived attachments are deleted once it has completed
+      // (#1307). Only for a controller that answers `attachmentRetention`, so
+      // every other turn costs no lookups.
+      const turnFiles = turn?.files ?? [];
+      const afterTurn =
+        this.definesRetention() && (turnFiles.length > 0 || retention === "turn")
+          ? () => this.expireTurn({ scoped: scopedAttachments, files: turnFiles, made, owner })
+          : null;
+      const { stored, hooks } = this.persistRun(run, ctx, eventHooks, journal, early, afterTurn);
       persisted.set(run, stored);
+      turnRuns.set(req, { run, hooks });
       if (serverTurns.has(req)) serverTurns.set(req, { run, hooks });
+      // A parallel run's own `maxConcurrentRuns` slot, held until it ends.
+      if (mode.release) run.result().then(mode.release, mode.release);
       // Registered now, while the request is certainly open: `waitUntil` is
       // ignored once it has ended, and the run settling can end it before a
       // single hook has been called.
       req.ctx?.()?.waitUntil(hooks);
+      // A graceful shutdown waits for the run, its transcript and its hooks
+      // (#1417), as it waits for a request in flight. A route's run is held by
+      // its streaming response only while the client reads it, and a
+      // `startTurn` run (a job, a voice bridge) by no request at all.
+      holdShutdown(hooks);
+      // Seen by every instance (#1416) before the thread's lock is let go, so
+      // the next turn on any of them finds it.
+      const relay = this.runRelay;
+      if (relay && threadId) {
+        // The lease ran out while the turn set up (a long `context()`, a
+        // database that stopped answering renewals): another instance may
+        // have started a run on the thread meanwhile. This one is stopped,
+        // and still published, so the others wait for its end.
+        const lease = threadLeases.get(req);
+        if (lease && !(await lease.held().catch(() => false))) {
+          run.stop({ reason: "The thread's lock was lost before the run could start." });
+          this.reportHookFailure(new Error(`The run relay's lock on thread ${threadId} was lost.`));
+        }
+        try {
+          const { mirrored } = await relay.publish(run, {
+            threadId,
+            owner,
+            clientRunId,
+            stored,
+            onStop: ({ reason, byCaller }) =>
+              byCaller ? stopByCaller(run, { reason }) : run.stop({ reason }),
+            onError: (err) => this.reportHookFailure(err),
+          });
+          holdShutdown(mirrored);
+        } catch (error) {
+          // The run goes on, seen by this instance only.
+          this.reportHookFailure(error);
+        }
+      }
 
       return run.toResponse();
     };
@@ -1837,14 +2916,32 @@ export abstract class AgentController<
           `You already have ${this.maxConcurrentRuns} conversations answering. Wait for one to finish, or stop it, and send again.`,
         );
       }
+      let response: Response | undefined;
       try {
-        return threadId ? await this.withThread(threadId, owner, start) : await start();
+        response = threadId
+          ? await this.withThread(threadId, owner, start, {
+              req,
+              // A regenerate replaces the thread's last answer, so it always
+              // supersedes: there is no answer to join or run beside.
+              requested: regenerate ? "supersede" : requested,
+              decide: !regenerate,
+              source: serverTurns.has(req) ? "server" : "client",
+              turn,
+              body: extraBody,
+              limitKey,
+            })
+          : await start();
+        return response;
       } finally {
         // A turn that never started a run (a dead thread, stopped while it
-        // waited, a throw) frees its slot now; one that did, when the run ends.
+        // waited, a throw) frees its slot now; one that did, when the run ends;
+        // one that joined a run, when the stream it answers has ended.
         const run = started as AgentRun | null;
+        const held = response ? joinHolds.get(response) : undefined;
         if (run) {
           run.result().then(release, release);
+        } else if (held) {
+          held.then(release, release);
         } else {
           release();
         }
@@ -1890,12 +2987,40 @@ export abstract class AgentController<
    * message later. Under the lock the later one finds the earlier one
    * registered and stops that instead. Per process, like `LiveRuns`, and for
    * the same reason: the run it guards lives here.
+   *
+   * `startTurn`'s `ifBusy` (#1178) is the one way out of superseding: a
+   * `"queue"` turn waits for the running run to end (outside the lock, so it
+   * holds no one up) and looks again; a `"skip"` turn answers `thread_busy`.
    */
   private async withThread(
     threadId: string,
     owner: string | null,
-    fn: () => Promise<Response>,
+    fn: (mode: StartMode) => Promise<Response>,
+    busy: BusyTurn,
   ): Promise<Response> {
+    if (busy.requested === "skip" && threadLocks.has(threadId)) {
+      // A turn is setting up on the thread, or superseding its run: busy.
+      return threadBusy(threadId);
+    }
+    for (;;) {
+      const outcome = await this.underThreadLock(threadId, owner, fn, busy);
+      if (!("waitFor" in outcome)) return outcome.response;
+      // A queued turn (#1178) waits for the run outside the lock, so a person
+      // who sends meanwhile is not held up behind it: their turn takes the
+      // lock and supersedes the run as usual. Then it takes its own place in
+      // the lock's line and looks again, which is what keeps queued turns in
+      // order: the first to get the lock starts, and the next finds its run.
+      await outcome.waitFor;
+    }
+  }
+
+  /** One pass of `withThread` under the thread's lock: start, join, or name the runs a waiting turn waits for. */
+  private async underThreadLock(
+    threadId: string,
+    owner: string | null,
+    fn: (mode: StartMode) => Promise<Response>,
+    busy: BusyTurn,
+  ): Promise<{ response: Response } | { waitFor: Promise<unknown> }> {
     const previous = threadLocks.get(threadId) ?? Promise.resolve();
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
@@ -1904,32 +3029,411 @@ export abstract class AgentController<
     const tail = previous.then(() => held);
     threadLocks.set(threadId, tail);
     await previous;
+    // With a relay (#1416), the thread's lock is also taken across instances,
+    // after this process's: one turn per process waits on the shared one.
+    let lease: ThreadLease | null = null;
+    // A lease lost while this turn looked (renewals that failed through a
+    // database blip, or found another holder): another instance may be
+    // starting a run on the thread, so this turn takes the lock again and
+    // looks again rather than start beside it.
+    const lost = async () => lease !== null && !(await lease.held());
+    const again = { waitFor: Promise.resolve() };
     try {
-      const live = await this.liveRuns.find({ threadId });
-      if (
-        live &&
-        this.liveRuns.isRunning(live.runId) &&
-        !this.liveRuns.mayAccess(live.runId, owner)
-      ) {
+      const relay = this.runRelay;
+      if (relay) {
+        lease = await relay.lockThread(threadId);
+        threadLeases.set(busy.req, lease);
+      }
+      const running = this.liveRuns
+        .running({ threadId })
+        .map((info) => ({ info, run: this.liveRuns.get(info.runId) }))
+        .filter((entry): entry is { info: LiveRunInfo; run: AgentRun } => entry.run !== null);
+      if (relay) {
+        // Runs other instances hold. Under the shared lock, so none starts
+        // meanwhile; this process's own are in `liveRuns` already.
+        for (const info of await relay.running(threadId)) {
+          if (this.liveRuns.get(info.runId)) continue;
+          running.push({
+            info: { runId: info.runId, seq: -1, startedAt: info.startedAt },
+            run: remoteRun(relay, info),
+          });
+        }
+      }
+
+      if (running.length === 0) {
+        // A run that already ended is still `find`-able for `ttlMs`, and may
+        // still be appending its transcript: the load below has to come after.
+        const live = await this.liveRuns.find({ threadId });
+        const ended = live ? this.liveRuns.get(live.runId) : null;
+        if (ended) await persisted.get(ended);
+        if (await lost()) return again;
+        return { response: await fn(SOLO) };
+      }
+
+      const policy =
+        busy.intake?.policy ??
+        (busy.decide
+          ? await this.decideBusy(threadId, owner, running, busy)
+          : (busy.requested ?? "supersede"));
+      // Its transcript stored, as for a supersede; a run of another
+      // process's registry has no `persisted`, and its end is enough.
+      const ended = (run: AgentRun) => (persisted.get(run) ?? run.result()).then(noop, noop);
+
+      if (policy === "skip") return { response: threadBusy(threadId) };
+      if (policy === "queue") {
+        return { waitFor: Promise.all(running.map(({ run }) => ended(run))) };
+      }
+
+      if (policy === "join") {
+        const mine = running.filter(({ run }) => this.mayAccessRun(run, owner));
+        // Joining puts a message into a run, which is someone else's to
+        // allow (#442), as superseding is.
+        if (mine.length === 0) return { response: notYourRun() };
+        // The newest run this caller may reach: the reply it is most likely
+        // reading.
+        const target = mine[mine.length - 1]!;
+        const joinTurn = joinTurnOf(busy.turn, serverEvents.get(busy.req));
+        const accepted = joinTurn ? (target.run.join?.(joinTurn) ?? null) : null;
+        // The run is ending (or this turn has nothing to join with): it is
+        // let finish, and the turn looks again after it, when the thread is
+        // most likely free.
+        if (!accepted) return { waitFor: ended(target.run) };
+        runRecords.get(target.run)?.joined.push(runningTurnMessage(joinTurn!));
+        return {
+          response: this.joinResponse(threadId, owner, target.run, accepted, joinTurn!, fn, busy),
+        };
+      }
+
+      if (policy === "parallel") {
+        // A parallel run reads the thread once the runs going on it have
+        // taken their own turns in: a turn that answers (or refuses) a
+        // question amends the message that asked it, and a parallel run that
+        // read the thread before that write would refuse it a second time.
+        // Waited for outside the lock, like a queued turn, then looked at
+        // again: a person who supersedes meanwhile is not held up by it.
+        const intake = (busy.intake ??= { policy, waited: new WeakSet() });
+        const behind = running.filter(
+          ({ run }) => !intakeOf(run, journals.get(run)).done && !intake.waited.has(run),
+        );
+        if (behind.length > 0) {
+          for (const { run } of behind) intake.waited.add(run);
+          const all = Promise.all(behind.map(({ run }) => intakeOf(run, journals.get(run)).promise));
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const limit = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, PARALLEL_INTAKE_WAIT_MS);
+          });
+          return { waitFor: Promise.race([all, limit]).finally(() => clearTimeout(timer)) };
+        }
+        const { max, overflow } = threadRunLimit(
+          await this.maxThreadRuns(busy.req, { threadId, owner, body: busy.body }),
+        );
+        if (running.length >= max) {
+          // Looked at again once one has ended: another turn may have taken
+          // the slot by then, and this one waits again.
+          if (overflow === "queue") return { waitFor: Promise.race(running.map(({ run }) => ended(run))) };
+          return {
+            response: limitResponse(
+              429,
+              "too_many_runs",
+              `This conversation already has ${running.length} answers going. Wait for one to finish, or stop it, and send again.`,
+            ),
+          };
+        }
+        if (await lost()) return again;
+        const slot =
+          busy.limitKey === null
+            ? noop
+            : runSlotsFor(this.liveRuns).take(
+                busy.limitKey,
+                `run:${crypto.randomUUID()}`,
+                this.maxConcurrentRuns,
+              );
+        if (!slot) {
+          return {
+            response: limitResponse(
+              429,
+              "too_many_runs",
+              `You already have ${this.maxConcurrentRuns} conversations answering. Wait for one to finish, or stop it, and send again.`,
+            ),
+          };
+        }
+        return { response: await fn({ parallel: true, release: slot }) };
+      }
+
+      // "supersede"
+      if (running.some(({ run }) => !this.mayAccessRun(run, owner))) {
         // Superseding is a stop, and someone else's run is not this caller's to
         // stop (#442). Only while it is still going: an ended run is kept for
         // `ttlMs` but a turn after it touches nothing of it. Whether this caller
         // may post on the thread at all is `authorizeRequest`'s question.
-        return notYourRun();
+        return { response: notYourRun() };
       }
-      const run = live ? this.liveRuns.get(live.runId) : null;
-      if (run) {
-        // A run that already ended is still `find`-able for `ttlMs`; stopping
-        // it is a no-op and waiting on it is the append it may still be doing.
+      for (const { run } of running) {
         run.stop({ reason: "superseded by a later turn on this thread" });
-        await persisted.get(run);
       }
-      return await fn();
+      // Another instance's run is waited for until its messages are stored.
+      await Promise.all(
+        running.map(({ run }) => (remoteRuns.has(run) ? run.result() : persisted.get(run))),
+      );
+      if (await lost()) return again;
+      return { response: await fn(SOLO) };
     } finally {
+      if (lease) {
+        threadLeases.delete(busy.req);
+        try {
+          await lease.release();
+        } catch (error) {
+          // Its lease runs out by itself.
+          this.reportHookFailure(error);
+        }
+      }
       release();
       if (threadLocks.get(threadId) === tail) {
         threadLocks.delete(threadId);
       }
+    }
+  }
+
+  /**
+   * `/stop` for runs another instance holds (#1416), by the same handles and
+   * the same rule: the caller's own, every one on the thread when it names
+   * only the thread.
+   */
+  private async stopRelayed(
+    body: Record<string, unknown>,
+    caller: string | null,
+  ): Promise<{ stopped: boolean } | Response> {
+    const relay = this.runRelay!;
+    const reason = typeof body.reason === "string" ? body.reason : undefined;
+    let runs: RelayedRun[] = [];
+    if (typeof body.runId === "string") {
+      const run = await relay.get(body.runId);
+      if (run) runs = [run];
+    } else if (typeof body.clientRunId === "string") {
+      const run = await relay.findByClientRunId(body.clientRunId);
+      if (run) runs = [run];
+    }
+    if (runs.length === 0 && typeof body.threadId === "string" && typeof body.runId !== "string") {
+      runs = await relay.running(body.threadId);
+    }
+    runs = runs.filter((run) => !run.ended && !this.liveRuns.get(run.runId));
+    if (runs.length === 0) return { stopped: false };
+    const mine = runs.filter((run) => run.owner === null || run.owner === caller);
+    if (mine.length === 0) return notYourRun();
+    await Promise.all(mine.map((run) => relay.stop(run.runId, { reason, byCaller: true })));
+    return { stopped: true };
+  }
+
+  /**
+   * Where the voice bridge looks for a run already going on the thread: this
+   * process's, then, with a relay, every instance's (#1416).
+   */
+  private voiceLiveRuns(): VoiceLiveRuns {
+    const liveRuns = this.liveRuns;
+    const relay = this.runRelay;
+    if (!relay) return liveRuns;
+    const remote = new Map<string, AgentRun>();
+    return {
+      async find({ threadId }) {
+        const here = await liveRuns.find({ threadId });
+        if (here && liveRuns.isRunning(here.runId)) return here;
+        const going = (await relay.running(threadId)).filter((run) => !liveRuns.get(run.runId));
+        const newest = going.at(-1);
+        if (!newest) return here;
+        remote.set(newest.runId, remoteRun(relay, newest));
+        return { runId: newest.runId };
+      },
+      get: (runId) => liveRuns.get(runId) ?? remote.get(runId) ?? null,
+    };
+  }
+
+  /** The run `attach` asks for, held by another instance: the one named, or the thread's newest. */
+  private async relayedRunFor(threadId: string, named: string | undefined): Promise<RelayedRun | null> {
+    const relay = this.runRelay!;
+    if (named) {
+      const run = await relay.get(named);
+      if (run && !run.ended && run.threadId === threadId) return run;
+    }
+    return relay.find(threadId);
+  }
+
+  /** Who started `run`, here or, for a stand-in, on its instance. See `runOwner`. */
+  private runOwnerOf(run: AgentRun): string | null {
+    const remote = remoteRuns.get(run);
+    return remote ? remote.owner : this.liveRuns.ownerOf(run.runId);
+  }
+
+  /** `MemoryLiveRuns.mayAccess` for a run here or another instance's stand-in. */
+  private mayAccessRun(run: AgentRun, caller: string | null): boolean {
+    const owner = this.runOwnerOf(run);
+    return owner === null || owner === caller;
+  }
+
+  /** `busyPolicy`, asked about the runs going on the thread, its answer checked. */
+  private async decideBusy(
+    threadId: string,
+    owner: string | null,
+    running: { info: LiveRunInfo; run: AgentRun }[],
+    busy: BusyTurn,
+  ): Promise<AgentTurnBusyPolicy> {
+    const policy = await this.busyPolicy(busy.req, {
+      threadId,
+      owner,
+      requested: busy.requested,
+      source: busy.source,
+      turn: busy.turn,
+      body: busy.body,
+      running: running.map(({ info, run }) => {
+        const record = runRecords.get(run);
+        return {
+          runId: info.runId,
+          startedAt: record?.startedAt ?? new Date(info.startedAt),
+          owner: this.runOwnerOf(run),
+          turn: record?.turn ?? {},
+          messageId: run.turn?.id,
+          body: record?.body,
+          joined: [...(record?.joined ?? [])],
+        };
+      }),
+    });
+    if (!BUSY_POLICIES.includes(policy)) {
+      throw new TypeError(
+        `AgentController.busyPolicy answers "supersede", "queue", "join", "parallel" or "skip"; got ${JSON.stringify(policy)}.`,
+      );
+    }
+    return policy;
+  }
+
+  /**
+   * The answer to a turn that joined `run`: that run's stream, from its first
+   * frame, so a client that was not following it gets the whole reply, and
+   * one that was drops what it already has (`seq`). The joined message shows
+   * on it as the run takes it in (a `message-id` frame, or `message`).
+   *
+   * If the run ends without taking the message (`taken` is `null`: it asked
+   * a question, failed, was superseded, ran into a limit), the message starts
+   * a turn of its own, as it would have a moment later, and the stream goes
+   * on with that run's frames. That turn starts whether or not anyone is
+   * still reading, so the message is answered either way. A run a caller
+   * stopped drops the message instead, and a turn that is refused stores it
+   * and reports the refusal: see `JoinAnswer`.
+   */
+  private joinResponse(
+    threadId: string,
+    owner: string | null,
+    run: AgentRun,
+    accepted: AgentRunJoin,
+    joinTurn: AgentJoinTurn,
+    fn: (mode: StartMode) => Promise<Response>,
+    busy: BusyTurn,
+  ): Response {
+    const answered = (target: AgentRun): JoinAnswer => ({
+      kind: "answered",
+      run: target,
+      hooks: persisted.get(target) ?? target.result().then(noop, noop),
+    });
+    // The second attempt's response, when the run did not take the message.
+    const followUp = accepted.taken.then(async (message): Promise<Response | null> => {
+      if (message || stoppedByCaller.has(run)) return null;
+      return this.withThread(threadId, owner, fn, busy);
+    });
+    const answer: Promise<JoinAnswer> = followUp.then(
+      async (next) => {
+        if (!next) return stoppedByCaller.has(run) ? { kind: "dropped" } : answered(run);
+        // It joined another run in turn: that one's answer is this one's.
+        const nested = joinAnswers.get(next);
+        if (nested) return nested;
+        const started = turnRuns.get(busy.req);
+        if (started && isEventStream(next)) return { kind: "answered", ...started };
+        const error = await AgentTurnError.from(next);
+        return { kind: "refused", error, stored: await this.storeUnanswered(threadId, run, joinTurn) };
+      },
+      async (err) => {
+        this.reportHookFailure(err);
+        const error = new AgentTurnError("The turn started for a joined message failed.", {
+          status: 500,
+        });
+        return { kind: "refused", error, stored: await this.storeUnanswered(threadId, run, joinTurn) };
+      },
+    );
+    if (serverTurns.has(busy.req)) serverJoins.set(busy.req, { run, answer });
+
+    async function* frames(): AsyncGenerator<AgentStreamFrame, void, void> {
+      let last = -1;
+      for await (const frame of run.frames()) {
+        last = frame.seq;
+        yield frame;
+      }
+      const next = await followUp.catch(() => null);
+      const outcome = await answer;
+      if (outcome.kind === "refused") {
+        next?.body?.cancel().catch(noop);
+        // On the joined run's stream, after its end: the client's copy is
+        // renamed to what was stored, and the refusal is its error.
+        if (outcome.stored && joinTurn.localId) {
+          yield {
+            seq: ++last,
+            event: {
+              type: "message-id",
+              localId: joinTurn.localId,
+              messageId: outcome.stored.id,
+              message: outcome.stored,
+            },
+          };
+        }
+        const limited = outcome.error.status === 429;
+        yield {
+          seq: ++last,
+          event: {
+            type: "error",
+            error: {
+              code: limited ? "rate_limited" : "unknown",
+              message: `Your message was not answered: ${outcome.error.message}`,
+              retryable: limited,
+            },
+          },
+        };
+        return;
+      }
+      if (!next?.body) return;
+      try {
+        for await (const frame of decodeSSE(next.body)) yield frame as AgentStreamFrame;
+      } finally {
+        // A reader that went away; the turn goes on without it.
+        next.body.cancel().catch(noop);
+      }
+    }
+
+    const finished = (async () => {
+      await run.result().catch(noop);
+      const outcome = await answer;
+      if (outcome.kind === "answered") await outcome.run.result().catch(noop);
+    })();
+    const response = sseResponse(frames());
+    joinHolds.set(response, finished);
+    joinAnswers.set(response, answer);
+    return response;
+  }
+
+  /**
+   * Stores a joined message no run answered, once the run it joined has
+   * stored its own transcript, so it lands after it. A turn start, not
+   * `joined`: it joined nothing in the end.
+   */
+  private async storeUnanswered(
+    threadId: string,
+    run: AgentRun,
+    turn: AgentJoinTurn,
+  ): Promise<AgentMessage | null> {
+    await persisted.get(run);
+    const message = userTurnMessage(turn.event ? turn.event.text : turn.text, turn.files, turn.event);
+    message.turn = message.id;
+    try {
+      await this.store.appendMessages(threadId, [message]);
+      return message;
+    } catch (err) {
+      this.reportHookFailure(err);
+      return null;
     }
   }
 
@@ -1963,26 +3467,60 @@ export abstract class AgentController<
     // Before the lookup: a refused caller learns neither whether a run is live
     // on the thread nor any frame of it.
     await this.authorizeRequest(req, { route: "attach", threadId });
+    // A scoped controller (#1177) answers only for its scope's threads: a run
+    // on another tenant's thread is a miss here, as no run at all is.
+    // `emptyMiss` is the client asking for the miss as a 204 (#1211): a 404 is
+    // logged as a red console error on every page load of a chat that probes on
+    // mount. Without it the miss stays the 404 older clients check for.
+    const emptyMiss = body.emptyMiss === true;
+    if (!(await this.threadInScope(req, threadId))) return noLiveRun(threadId, emptyMiss);
 
-    // The store is not consulted. This route answers whether a run is in
+    // Unscoped, the store is not consulted. This route answers whether a run is in
     // flight here, and a run it finds was started on a thread `stream` had
     // already loaded; a miss is `no_live_run` whether or not the thread exists,
     // because a client that gets one re-reads the thread anyway (see
     // `onAttachMiss`) and learns there. The thread's own 404 is `stream`'s,
     // where a turn would otherwise be persisted under it.
-    const live = await this.liveRuns.find({ threadId });
+    // A run the client names that is still going on this thread is the one it
+    // asks for: with parallel runs (`ifBusy: "parallel"`) the thread has more
+    // than one, and `watch` announces each by id. Otherwise the thread's
+    // newest, as before.
+    const named = typeof body.runId === "string" ? body.runId : undefined;
+    const live =
+      named && this.liveRuns.isRunning(named) && this.liveRuns.threadOf(named) === threadId
+        ? { runId: named }
+        : await this.liveRuns.find({ threadId });
     if (live && !this.liveRuns.mayAccess(live.runId, await this.runOwner(req))) {
       // Another caller's run (#442): none of its frames, ended or not.
       return notYourRun();
     }
+    if (this.runRelay && (!live || !this.liveRuns.isRunning(live.runId))) {
+      // Held by another instance (#1416): its frames come through the relay.
+      // Also over a run here that has ended, when another instance has one
+      // going on the thread now.
+      const found = await this.relayedRunFor(threadId, named);
+      const remote =
+        found && !this.liveRuns.get(found.runId) && (!live || !found.ended) ? found : null;
+      if (remote) {
+        if (remote.owner !== null && remote.owner !== (await this.runOwner(req))) return notYourRun();
+        const cursor = named && named !== remote.runId ? undefined : resolveCursor(req, body);
+        try {
+          // Ended at shutdown like `watch`: it reads another instance's run,
+          // and would hold this one's drain until that run ends. The client
+          // attaches again, elsewhere.
+          return sseResponse(
+            await this.runRelay.replay(remote.runId, cursor, { signal: shutdownSignal() }),
+          );
+        } catch (err) {
+          if (!(err instanceof LiveRunNotFoundError)) throw err;
+        }
+      }
+    }
     if (!live) {
       // An explicit miss, not a 200 with an empty stream. See `MemoryLiveRuns`:
       // behind a round-robin load balancer this is the common case, and it has
-      // to be visible as one.
-      return jsonResponse(404, {
-        code: "no_live_run",
-        message: `No run in progress for thread ${threadId} in this process.`,
-      });
+      // to be visible as one: a 404, or the 204 the client asked for.
+      return noLiveRun(threadId, emptyMiss);
     }
 
     // A cursor is only a number if you know which run it counts within: `seq`
@@ -2017,6 +3555,129 @@ export abstract class AgentController<
       }
       throw err;
     }
+  }
+
+  /**
+   * `POST /<path>/watch` — follow a thread (#1180): an SSE stream that sends
+   * `{ type: "run-start", runId }` for each run that starts on the thread
+   * from now on, whoever started it (another tab, `startTurn` from a job),
+   * and once on connect for a run already going. The client attaches to the
+   * run with `/attach`; this stream carries no frames of it. `useChat`'s
+   * `watch: true` opens it.
+   *
+   * Authorized as `attach` is (`authorizeRequest` with `route: "attach"`), and
+   * a run is announced only to a caller `attach` would let read it
+   * (`runOwner`). Per process, like `LiveRuns`, unless the controller has a
+   * `runRelay` (#1416): then runs other instances hold are announced too, and
+   * `attach` streams them. The stream stays open until the
+   * client closes it, with keepalive comments while it is quiet, or until
+   * this process starts shutting down (#1417): then it ends, so a drain does
+   * not wait on it, and the client follows the thread again on an instance
+   * that stays.
+   */
+  async watch(req: HttpRequest<any, any> = new HttpRequest()): Promise<Response> {
+    const parsed = await readJsonBody(req, SMALL_BODY_BYTES);
+    if (parsed.error) {
+      return invalidRequest(parsed);
+    }
+    const body = parsed.body;
+    const threadId =
+      typeof body.threadId === "string" ? body.threadId : searchParam(req, "threadId");
+    if (!threadId) {
+      return jsonResponse(400, {
+        code: "invalid_request",
+        message: "watch needs a threadId: it is the thread whose runs are announced.",
+      });
+    }
+    // Before anything is said about the thread's runs, as for `attach`.
+    await this.authorizeRequest(req, { route: "attach", threadId });
+    // Another scope's thread (#1177) is one this caller cannot follow.
+    if (!(await this.threadInScope(req, threadId))) {
+      return jsonResponse(404, {
+        code: "thread_not_found",
+        message: `Thread ${threadId} does not exist here, or has expired.`,
+      });
+    }
+    const owner = await this.runOwner(req);
+    const liveRuns = this.liveRuns;
+    const watchers = watchersFor(liveRuns);
+    const relay = this.runRelay;
+    let unwatch: (() => void) | null = null;
+
+    let listener: ((runId: string) => void) | null = null;
+    let keepalive: ReturnType<typeof sseKeepalive> | null = null;
+    let seq = 0;
+    const shutdown = shutdownSignal();
+    let end: (() => void) | null = null;
+    // A stream that never ends by itself would hold the shutdown's drain to
+    // its timeout. Ended, not cancelled: the client sees a clean end and
+    // reconnects, to an instance that is staying.
+    const onShutdown = () => end?.();
+    const close = () => {
+      keepalive?.stop();
+      shutdown.removeEventListener("abort", onShutdown);
+      unwatch?.();
+      unwatch = null;
+      if (!listener) return;
+      const set = watchers.get(threadId);
+      set?.delete(listener);
+      if (set && set.size === 0) watchers.delete(threadId);
+      listener = null;
+    };
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        end = () => {
+          close();
+          try {
+            controller.close();
+          } catch {
+            // Cancelled by the client already.
+          }
+        };
+        keepalive = sseKeepalive(controller);
+        const send = (runId: string) => {
+          // Someone else's run (#442): `attach` would refuse it, so it is not named.
+          if (!liveRuns.mayAccess(runId, owner)) return;
+          try {
+            controller.enqueue(
+              new TextEncoder().encode(
+                encodeFrame({ seq: ++seq, event: { type: "run-start", runId, threadId } }),
+              ),
+            );
+            keepalive?.touch();
+          } catch {
+            close();
+          }
+        };
+        listener = send;
+        let set = watchers.get(threadId);
+        if (!set) {
+          set = new Set();
+          watchers.set(threadId, set);
+        }
+        set.add(send);
+        // Every run going on it: more than one with parallel turns.
+        for (const { runId } of liveRuns.running({ threadId })) send(runId);
+        // And other instances' (#1416): each once, already going or new.
+        // This process's own were announced above, or will be by `announceRun`.
+        if (relay) {
+          unwatch = relay.watch(threadId, (run) => {
+            if (liveRuns.get(run.runId)) return;
+            if (run.owner !== null && run.owner !== owner) return;
+            send(run.runId);
+          });
+        }
+        if (shutdown.aborted) end();
+        else shutdown.addEventListener("abort", onShutdown, { once: true });
+      },
+      cancel() {
+        close();
+      },
+    });
+    // The client going away cancels the body; the request's signal is the
+    // same news by another road, for a runtime that does not cancel it.
+    req.rawRequest?.signal?.addEventListener("abort", close, { once: true });
+    return new Response(stream, { status: 200, headers: sseHeaders() });
   }
 
   /**
@@ -2081,10 +3742,48 @@ export abstract class AgentController<
       }
     }
     if (!runId && typeof body.threadId === "string") {
+      // By thread, every run going on it (parallel turns), when there is more
+      // than one: the stop button stops the conversation. The caller's own
+      // are stopped; refused only when none of them is its to stop.
+      const going = this.liveRuns.running({ threadId: body.threadId });
+      // With a relay (#1416), the thread's runs on other instances too: the
+      // one going may well be there while a run that ended here is still
+      // kept for `ttlMs`.
+      const remote = this.runRelay
+        ? (await this.runRelay.running(body.threadId)).filter((run) => !this.liveRuns.get(run.runId))
+        : [];
+      if (remote.length > 0) {
+        const mine = going.filter((info) => this.liveRuns.mayAccess(info.runId, caller));
+        const theirs = remote.filter((run) => run.owner === null || run.owner === caller);
+        if (mine.length + theirs.length === 0) return notYourRun();
+        const reason = typeof body.reason === "string" ? body.reason : undefined;
+        for (const info of mine) {
+          const run = this.liveRuns.get(info.runId);
+          if (run) stopByCaller(run, { reason });
+        }
+        await Promise.all(
+          theirs.map((run) => this.runRelay!.stop(run.runId, { reason, byCaller: true })),
+        );
+        return { stopped: true };
+      }
+      if (going.length > 1) {
+        const mine = going.filter((info) => this.liveRuns.mayAccess(info.runId, caller));
+        if (mine.length === 0) return notYourRun();
+        const reason = typeof body.reason === "string" ? body.reason : undefined;
+        for (const info of mine) {
+          const run = this.liveRuns.get(info.runId);
+          if (run) stopByCaller(run, { reason });
+        }
+        return { stopped: true };
+      }
       runId = (await this.liveRuns.find({ threadId: body.threadId }))?.runId;
     }
 
     const run = runId ? this.liveRuns.get(runId) : null;
+    if (!run && this.runRelay) {
+      // Held by another instance (#1416): asked through the relay.
+      return this.stopRelayed(body, caller);
+    }
     if (!run) {
       // Already finished, already evicted, or never here. Not an error: the
       // caller wanted the run stopped and it is not running.
@@ -2095,7 +3794,7 @@ export abstract class AgentController<
       return notYourRun();
     }
 
-    run.stop({ reason: typeof body.reason === "string" ? body.reason : undefined });
+    stopByCaller(run, { reason: typeof body.reason === "string" ? body.reason : undefined });
 
     // Deliberately not awaiting `run.result()`. Unwinding means letting tools
     // in flight settle into `denied` results and finalizing the assistant
@@ -2230,6 +3929,162 @@ export abstract class AgentController<
       return { key: `thread:${threadId}` };
     }
     return null;
+  }
+
+  /**
+   * HOW LONG A TURN'S ATTACHMENTS LIVE (#1307). `null`, the default, keeps them
+   * as before. Asked once per upload (`route: "upload"`) for the upload, and
+   * once per turn (`route: "stream"`) for what the turn's tools store
+   * (`ctx.attachments.put`, `ctx.generateImage`, `ctx.editImage`).
+   *
+   * - `"turn"`: deleted, from `attachmentStorage` and from the provider
+   *   (`AgentProvider.deleteFile`), once the turn has completed, after
+   *   `onStreamComplete`. An upload is deleted after the turn that names it in
+   *   `turn.files`; one no turn names stops resolving after
+   *   `turnAttachmentMaxAgeMs` and is deleted by `sweepAttachments`.
+   * - `{ ttlMs }`: kept for that long, then no longer resolves, and is deleted
+   *   by `sweepAttachments`.
+   *
+   * The client has everything the stream sent it by then, so a tool that wants
+   * the person to see an image it made under `"turn"` puts the image in its
+   * output; a page that fetches it by id later needs `{ ttlMs }` instead.
+   *
+   *   protected attachmentRetention() {
+   *     return "turn" as const;
+   *   }
+   *
+   * A turn's deletion failures are passed to `reportHookFailure`, and the
+   * record stays for the sweep to try again. The stores have to be able to
+   * delete: `AttachmentStore.delete`/`expired` and `FileOwners.delete`/
+   * `expired` (the in-memory defaults do).
+   */
+  protected attachmentRetention(
+    req: HttpRequest<any, any>,
+    params: AttachmentRetentionParams<Body>,
+  ): AttachmentRetention | null | Promise<AttachmentRetention | null> {
+    return this.hooks?.attachmentRetention?.(req, params) ?? null;
+  }
+
+  /** Whether this controller answers `attachmentRetention` itself or through `hooks`. */
+  private definesRetention(): boolean {
+    return (
+      this.attachmentRetention !== AgentController.prototype.attachmentRetention ||
+      Boolean(this.hooks?.attachmentRetention)
+    );
+  }
+
+  /**
+   * DELETES EXPIRED ATTACHMENTS (#1307): every attachment whose `expiresAt`
+   * has passed (its stored bytes, its provider file and its record), and every
+   * short-lived provider-only upload. For a `CronJob`'s callback:
+   *
+   *   await new StoreChatController().sweepAttachments();
+   *
+   * Deletes at most `limit` of each (default 500) per call. A failure is passed
+   * to `reportHookFailure` and counted in `failed`; its record stays, so the
+   * next sweep tries again. Throws when `attachments` cannot list or delete
+   * (`AttachmentStore.expired` and `delete`).
+   */
+  async sweepAttachments(
+    options: { now?: Date; limit?: number } = {},
+  ): Promise<AttachmentSweepResult> {
+    const now = options.now ?? new Date();
+    const limit = options.limit ?? 500;
+    if (!this.attachments.expired || !this.attachments.delete) {
+      throw new Error(
+        "sweepAttachments() needs an attachment store with expired() and delete(). Implement both on the controller's `attachments` store.",
+      );
+    }
+    const result: AttachmentSweepResult = { deleted: 0, failed: 0 };
+    const targets = this.deletionTargets();
+    for (const attachment of await this.attachments.expired(now, limit)) {
+      try {
+        await deleteAttachment(attachment, targets);
+        result.deleted++;
+      } catch (err) {
+        result.failed++;
+        this.reportHookFailure(err);
+      }
+    }
+    for (const fileId of (await this.fileOwners.expired?.(now, limit)) ?? []) {
+      try {
+        await this.deleteProviderFile(fileId);
+        result.deleted++;
+      } catch (err) {
+        result.failed++;
+        this.reportHookFailure(err);
+      }
+    }
+    return result;
+  }
+
+  /** Where `deleteAttachment` deletes from, for this controller. */
+  private deletionTargets() {
+    return {
+      store: this.attachments,
+      storage: this.attachmentStorage,
+      provider: this.agent.provider as { deleteFile?(fileId: string): Promise<void> },
+      fileOwners: this.fileOwners,
+    };
+  }
+
+  /** Deletes a provider file and forgets its owner record. */
+  private async deleteProviderFile(fileId: string): Promise<void> {
+    const provider = this.agent.provider as { deleteFile?(fileId: string): Promise<void> };
+    if (!provider.deleteFile) {
+      throw new Error(`Cannot delete provider file ${fileId}: the agent's provider has no deleteFile().`);
+    }
+    await provider.deleteFile(fileId);
+    await this.fileOwners.delete?.(fileId);
+  }
+
+  /**
+   * After a turn (#1307): deletes what its tools stored under `"turn"`
+   * retention (`made`), and every upload the turn named that was kept for a
+   * `"turn"`. An upload is looked up under the turn's own scope, and a
+   * provider-only file only when it was recorded for this caller, so a turn
+   * cannot delete anyone else's file by naming it.
+   */
+  private async expireTurn(turn: {
+    scoped: ScopedAttachments | null;
+    files: readonly { fileId?: string; attachmentId?: string }[];
+    made: readonly Attachment[];
+    owner: string | null;
+  }): Promise<void> {
+    const targets = this.deletionTargets();
+    const deletedIds = new Set<string>();
+    const deletedFiles = new Set<string>();
+    const remove = async (attachment: Attachment) => {
+      if (deletedIds.has(attachment.id)) return;
+      deletedIds.add(attachment.id);
+      if (attachment.fileId) deletedFiles.add(attachment.fileId);
+      try {
+        await deleteAttachment(attachment, targets);
+      } catch (err) {
+        this.reportHookFailure(err);
+      }
+    };
+
+    for (const attachment of turn.made) {
+      if (attachment.deleteAfterTurn) await remove(attachment);
+    }
+    for (const file of turn.files) {
+      if (file.attachmentId && turn.scoped) {
+        const attachment = await turn.scoped.get(file.attachmentId).catch(() => null);
+        if (attachment?.deleteAfterTurn) await remove(attachment);
+      }
+      if (file.fileId && !deletedFiles.has(file.fileId)) {
+        deletedFiles.add(file.fileId);
+        const record = await this.fileOwners.get(file.fileId);
+        if (record?.deleteAfterTurn && record.owner === turn.owner) {
+          try {
+            await this.deleteProviderFile(file.fileId);
+          } catch (err) {
+            this.reportHookFailure(err);
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -2544,7 +4399,7 @@ export abstract class AgentController<
         call: { realtime: voice.realtime, callId: call.callId },
         sessionId,
         store: this.voiceStore,
-        liveRuns: this.liveRuns,
+        liveRuns: this.voiceLiveRuns(),
         delegate: voice.delegate,
         session,
       });
@@ -2696,6 +4551,7 @@ export abstract class AgentController<
       throw new LimitedUploadError(refusal.code, refusal.message);
     }
 
+    await this.scopeStore(req, extraBody);
     const threadId =
       typeof threadField === "string" &&
       threadField.length > 0 &&
@@ -2706,6 +4562,10 @@ export abstract class AgentController<
     // Who the provider's copy will belong to (#443): the same key that owns a
     // run this caller starts, so the turn that names the file finds it its own.
     const owner = await this.runOwner(req);
+    // How long this upload lives (#1307), on the provider's copy and on ours.
+    // Asked before anything is kept, so an answer that is not a retention
+    // fails the upload rather than keeping the file for good.
+    let lifetime: ReturnType<typeof attachmentLifetime> = null;
     const recordOwner = (fileId: string) =>
       this.fileOwners.record(fileId, {
         owner,
@@ -2713,6 +4573,7 @@ export abstract class AgentController<
         mimeType,
         size: file.size,
         createdAt: new Date().toISOString(),
+        ...lifetime,
       });
 
     // The app's own rule about this file and its subject (#836), still before
@@ -2731,6 +4592,10 @@ export abstract class AgentController<
     const destination = narrowDestination(policy, form.get("destination"));
 
     const scope = await this.attachmentScope(req, threadId, { body: extraBody });
+    lifetime = attachmentLifetime(
+      await this.attachmentRetention(req, { route: "upload", threadId, body: extraBody }),
+      this.turnAttachmentMaxAgeMs,
+    );
 
     // The app's policy wanted a copy of these bytes and the request has no
     // subject to file them under. Recorded rather than merely warned about,
@@ -2799,6 +4664,7 @@ export abstract class AgentController<
       size: file.size,
       createdAt: new Date().toISOString(),
       destination,
+      ...lifetime,
     };
     await this.attachments.put(scope, record);
 
@@ -2932,11 +4798,24 @@ export abstract class AgentController<
 
   /**
    * A failure on the run's stream, unredacted: the provider's own message,
-   * and the HTTP `status` and `requestId` when there were any. The client was
-   * sent `redactError`'s copy.
+   * and the HTTP `status` and `requestId` and the provider's error
+   * `providerType`, `providerCode` and `providerParam` (#1302) when there were
+   * any. The client was sent `redactError`'s copy.
    */
-  protected onError(error: AgentError, ctx: AgentHookContext): void | Promise<void> {
+  protected onError(error: AgentRunFailure, ctx: AgentHookContext): void | Promise<void> {
     return this.hooks?.onError?.(error, ctx);
+  }
+
+  /**
+   * A model call of the run (or of a sub-run) failed and is about to be asked
+   * again (#1192): the attempt, the unredacted error with its HTTP `status`
+   * and `requestId`, the wait before the next attempt and the time spent so
+   * far, with the run's `runId`, `agent` and `step`. Called before the wait,
+   * not awaited, and a hook that throws is logged and ignored. The client is
+   * sent a `retry` frame with the error code only.
+   */
+  protected onProviderRetry(info: AgentProviderRetry, ctx: AgentHookContext): void | Promise<void> {
+    return this.hooks?.onProviderRetry?.(info, ctx);
   }
 
   protected onStreamComplete(
@@ -3028,10 +4907,25 @@ export abstract class AgentController<
    *
    * It does not write: the next turn on the thread settles the same messages
    * the same way and stores them then, under the thread's lock.
+   *
+   * Typed by the controller's agent (#1100), as `useChat`'s `initialMessages`
+   * for the route is, so the result goes there with no cast. A controller that
+   * picks its agent per request is typed by the widest one, `A`.
    */
-  async readThread(threadId: string): Promise<AgentMessage[] | null> {
-    const history = await this.store.loadThread(threadId);
-    return history ? (await this.settleThread(threadId, history, { write: false })).messages : null;
+  async readThread(
+    threadId: string,
+    options: { scope?: string | null } = {},
+  ): Promise<ThreadMessage<A>[] | null> {
+    // `scope`: the thread's store scope (#1177), as `storeScope()` answers it.
+    const store =
+      options.scope === null || options.scope === undefined
+        ? this.store
+        : scopedStore(this.store, options.scope);
+    const history = await store.loadThread(threadId);
+    if (!history) return null;
+    const { messages } = await this.settleThread(threadId, history, { write: false });
+    // The store is not typed per agent; these are this agent's messages.
+    return messages as ThreadMessage<A>[];
   }
 
   /**
@@ -3188,7 +5082,12 @@ export abstract class AgentController<
     eventHooks: Promise<void>,
     journal: TurnJournal | null = null,
     early: EarlyTurn = { id: null, notified: Promise.resolve() },
+    afterTurn: (() => Promise<void>) | null = null,
   ): { stored: Promise<void>; hooks: Promise<void> } {
+    // Last, after every hook, on both paths: `onStreamComplete` (or `onError`)
+    // may still read what the turn made.
+    const thenAfterTurn = (hooks: Promise<void>) =>
+      afterTurn ? hooks.then(() => this.safely(afterTurn)) : hooks;
     // Assigned before `stored` settles, on every path, so `hooks` below reads
     // the chain this run actually started.
     let notified: Promise<void> = Promise.resolve();
@@ -3205,15 +5104,17 @@ export abstract class AgentController<
         await journal?.settled();
         // After the turn's own `onMessage`, if the run got that far: the hooks
         // keep their order on every path.
-        notified = early.notified.then(() =>
-          this.safely(() =>
-            this.onError(
-              {
-                code: "unknown",
-                message: err instanceof Error ? err.message : String(err),
-                retryable: false,
-              },
-              ctx,
+        notified = thenAfterTurn(
+          early.notified.then(() =>
+            this.safely(() =>
+              this.onError(
+                {
+                  code: "unknown",
+                  message: err instanceof Error ? err.message : String(err),
+                  retryable: false,
+                },
+                ctx,
+              ),
             ),
           ),
         );
@@ -3236,7 +5137,7 @@ export abstract class AgentController<
         }
       }
 
-      notified = this.notifyRun(result, messages, ctx, early);
+      notified = thenAfterTurn(this.notifyRun(result, messages, ctx, early));
     })();
 
     // The bound starts once the run has settled, not with the run: a long run
@@ -3321,7 +5222,7 @@ type EarlyTurn = {
  * change; an app that depended on their shape would break on a release that
  * never mentioned them.
  */
-const ENVELOPE_KEYS = ["turn", "clientRunId", "threadId", "messages", "regenerate"] as const;
+const ENVELOPE_KEYS = ["turn", "clientRunId", "threadId", "messages", "regenerate", "ifBusy"] as const;
 
 /**
  * The turn's own fields, which `toClientTurn` reads off the top level when the
@@ -3890,18 +5791,26 @@ function searchParam(req: HttpRequest<any, any>, key: string): string | undefine
 }
 
 /**
- * Where a threaded regenerate cuts the history: at the last message the user
- * wrote, with the turn that wrote it. A file a tool showed is a user-role
- * message too, but it is part of the answer being replaced, so it is stepped
- * over (`injectedMessageIds`, the test `historyForProvider` uses).
+ * What a threaded regenerate takes out of the history: the last turn a person
+ * started, its own message and every message that belongs to it
+ * (`splitTurns`: its answer, the files its tools showed, the calls it asked
+ * and their answers, any message that joined it), with the turn to run again.
+ *
+ * A turn a server event started (`startTurn({ event })`) is not a person's
+ * and is stepped over, so its text is never sent again as their words
+ * (#1405). Nor is a file a tool showed, which is part of an answer. Every
+ * other turn's messages stay where they are, before the cut or after it: with
+ * parallel runs, or an event answered after the person's turn, they are not
+ * the reply being replaced (#1405).
  */
 function regenerationCut(
   messages: AgentMessage[],
-): { index: number; turn: ClientTurn } | null {
+): { removed: AgentMessage[]; turn: ClientTurn } | null {
   const injected = injectedMessageIds(messages);
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index]!;
-    if (message.role !== "user" || injected.has(message.id)) continue;
+  const turns = splitTurns(messages);
+  for (let index = turns.length - 1; index >= 0; index--) {
+    const message = turns[index]![0]!;
+    if (message.role !== "user" || message.event || injected.has(message.id)) continue;
     let text = "";
     const files: NonNullable<ClientTurn["files"]> = [];
     for (const part of message.content) {
@@ -3917,7 +5826,7 @@ function regenerationCut(
     }
     if (!text && files.length === 0) continue;
     return {
-      index,
+      removed: turns[index]!,
       turn: { ...(text ? { text } : {}), ...(files.length > 0 ? { files } : {}) },
     };
   }
@@ -3929,6 +5838,45 @@ function stoppedBeforeStart(): Response {
   return jsonResponse(409, {
     code: "stopped",
     message: "The turn was stopped before it started.",
+  });
+}
+
+/** `startTurn`'s `event`, checked and copied, or a throw saying what is wrong with it. */
+function checkTurnEvent(params: AgentTurnParams<any>): AgentTurnEvent {
+  const event = params.event as AgentTurnEvent;
+  if (params.text !== undefined || params.turn !== undefined) {
+    throw new TypeError(
+      "AgentController.startTurn takes an `event` or a `text`/`turn`, not both: an event is not a person's message.",
+    );
+  }
+  if (typeof event !== "object" || event === null || typeof event.name !== "string" || !EVENT_NAME.test(event.name)) {
+    throw new TypeError(
+      "AgentController.startTurn's `event.name` must be letters, digits and `.`, `_`, `:`, `-` (at most 64), like \"job-settled\".",
+    );
+  }
+  if (event.text !== undefined && typeof event.text !== "string") {
+    throw new TypeError("AgentController.startTurn's `event.text` must be a string.");
+  }
+  let data: unknown;
+  if (event.data !== undefined) {
+    try {
+      data = JSON.parse(JSON.stringify(event.data));
+    } catch (error) {
+      throw new TypeError(`AgentController.startTurn's \`event.data\` is not JSON: ${String(error)}`);
+    }
+  }
+  return {
+    name: event.name,
+    ...(event.text ? { text: event.text } : {}),
+    ...(data !== undefined ? { data } : {}),
+  };
+}
+
+/** A `startTurn({ ifBusy: "skip" })` on a busy thread (#1178). `startTurn` answers `{ skipped: true }` for it. */
+function threadBusy(threadId: string): Response {
+  return jsonResponse(409, {
+    code: THREAD_BUSY,
+    message: `Thread ${threadId} has a run going, and this turn was not to interrupt it.`,
   });
 }
 
@@ -4119,8 +6067,10 @@ export type AgentRoute<T> = {
  *  type its messages, and nothing that drags server code into the bundle. */
 export type AgentRouteRPC<T extends new () => AgentController<any, any>> = {
   __agent: true;
+  // In their JSON form (#1107): what the browser holds is what came over the
+  // wire, so a `Date` in a tool's output or preview is a `string` there.
   tools: InstanceType<T>["agent"] extends AnyAgent
-    ? AgentToolShapes<InstanceType<T>["agent"]>
+    ? JsonToolShapes<AgentToolShapes<InstanceType<T>["agent"]>>
     : ToolShapes;
   output: unknown;
   /**
@@ -4221,4 +6171,31 @@ function hasRunningResult(messages: AgentMessage[]): boolean {
   return messages.some((message) =>
     message.content.some((part) => part.type === "tool-result" && part.status === "running"),
   );
+}
+
+/** `store.forScope(scope)`, or an error naming what is missing (#1177). */
+function scopedStore(store: AgentStore, scope: string): AgentStore {
+  if (typeof scope !== "string" || scope === "") {
+    throw new TypeError("A store scope is a non-empty string.");
+  }
+  if (!store.forScope) {
+    throw new Error(
+      "This controller's store cannot be scoped: storeScope() or a turn's `scope` needs a store that implements `forScope` (DatabaseAgentStore or MemoryAgentStore).",
+    );
+  }
+  return store.forScope(scope);
+}
+
+/**
+ * `/attach`'s miss: a 204 when the client sent `emptyMiss` (#1211), otherwise
+ * the 404 `no_live_run` that clients written before it check for.
+ */
+function noLiveRun(threadId: string, empty = false): Response {
+  if (empty) {
+    return new Response(null, { status: 204 });
+  }
+  return jsonResponse(404, {
+    code: "no_live_run",
+    message: `No run in progress for thread ${threadId} in this process.`,
+  });
 }

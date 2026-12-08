@@ -13,6 +13,7 @@ import {
   authConfigDefaults,
   checkOAuthProviders,
   emailCodeDefaults,
+  passwordLimitDefaults,
   type AuthConfig,
   type LegacySessionMigrator,
 } from "./config";
@@ -88,13 +89,15 @@ export class AuthManager {
       // Nested, so the shallow merge above would drop the defaults of every
       // key the app's `emailCode` leaves out.
       emailCode: emailCodeDefaults(config.emailCode),
+      passwordLimits: passwordLimitDefaults(config.passwordLimits),
     };
     this.provider = provider;
   }
 
   /**
    * The OAuth sign-in provider `name` names, or `null` when there is none or
-   * its `feature` is off for this request (#885) — the two answer alike.
+   * its `feature` (#885) or `enabled` (#1135) is off for this request — they
+   * answer alike.
    */
   async oauthProvider(name: string): Promise<OAuthProvider | null> {
     return await enabledOAuthProvider(this.config.oauthProviders, name);
@@ -127,6 +130,13 @@ export class AuthManager {
       // not `localhost`, and could not sign in.
       secure: this.publicOrigin(req).startsWith("https://"),
       httpOnly: true,
+      // `Lax`, not the `Strict` default: a signed-in user who follows a link
+      // to the app from another site (a chat message, an email, a document)
+      // has to arrive signed in. A `Strict` cookie is left off that top-level
+      // navigation, so `auth` sent them to the sign-in page, and the redirect
+      // there, part of the same navigation, went without it too. `Lax` still
+      // withholds the cookie from cross-site `POST`s, frames and `fetch`es.
+      sameSite: "Lax",
       domain: this.cookieDomain(req),
     };
   }
@@ -471,10 +481,11 @@ export class AuthManager {
    * row `createSessionV2` returns has the base select and none of a provider's
    * `findSession` shaping, and every sign-in path returns this to the client or
    * passes its `user` to `extendSession` (#619). One extra lookup by its unique
-   * token, on sign-in only. Should the read come back empty — a `findSession`
-   * that caught a database error, or one that filters more narrowly than the
-   * row just written — the created row is returned rather than failing a
-   * sign-in that has already succeeded.
+   * token, on sign-in only. Should the read fail or come back empty — a
+   * database error on the read (which `findSession` no longer swallows, #1120),
+   * or an override that filters more narrowly than the row just written — the
+   * created row is returned rather than failing a sign-in that has already
+   * succeeded.
    */
   async createOrUpdateSession(user: { email: string; id?: number }) {
     const req = new HttpRequest();
@@ -497,10 +508,15 @@ export class AuthManager {
       userAgent,
       ...this.freshLifetime(Date.now()),
     });
-    const found = await this.userProvider.findSession({
-      token,
-      userAgent: userAgent ?? "",
-    });
+    let found: Awaited<ReturnType<typeof this.userProvider.findSession>> = null;
+    try {
+      found = await this.userProvider.findSession({
+        token,
+        userAgent: userAgent ?? "",
+      });
+    } catch (error) {
+      console.error("Reading the new session back failed:", error);
+    }
     return found?.user ? found : created;
   }
 

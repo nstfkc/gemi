@@ -72,16 +72,22 @@ export class App {
   }
 
   /**
-   * The hosts the dev server's Vite may answer: the `route.domains` root and
-   * its subdomains, or any host when custom domains are on, since those are
-   * only known to the app's resolver.
+   * The hosts the dev server's Vite may answer, besides the ones it always
+   * admits (`localhost`, `*.localhost`, IP addresses): the `route.domains`
+   * root, its subdomains and `route.domains.devHosts`. `true`, any host, only
+   * when the app sets `devHosts: true` itself. Custom domains are not let
+   * through on their own: the dev server cannot tell a real one from a host
+   * name pointed at it by DNS rebinding, even less so with `custom.fallback`.
    */
   public devAllowedHosts(): true | string[] {
-    const domains = this.kernel.domains();
-    if (!domains.resolver) {
+    const { resolver } = this.kernel.domains();
+    if (!resolver) {
       return [];
     }
-    return domains.acceptsCustomDomains ? true : [`.${domains.resolver.root}`];
+    if (resolver.devHosts === true) {
+      return true;
+    }
+    return [`.${resolver.root}`, ...resolver.devHosts];
   }
 
   /**
@@ -94,9 +100,9 @@ export class App {
   }
 
   /**
-   * Applies `route.domains.trustProxy.clientIpHeader`, or
-   * `GEMI_CLIENT_IP_HEADER` for an app without `route.domains`: on a request
-   * that carries the proxy's secret, the address that header names becomes
+   * Applies `route.domains.trustProxy`'s `clientIpHeader` and, failing that,
+   * `GEMI_CLIENT_IP_HEADER` (with or without `route.domains`): on a request
+   * that carries a proxy's secret, the address its header names becomes
    * the one in `X-Forwarded-For`. The servers call it right after settling
    * `X-Forwarded-For` (`GEMI_TRUST_PROXY`) and before anything reads it —
    * the socket upgrade and the global middleware included. `fetch` calls it
@@ -104,6 +110,33 @@ export class App {
    */
   public applyTrustedClientIp(req: Request) {
     this.kernel.domains().applyClientIp(req);
+  }
+
+  /**
+   * Whether the api answers `req`: a path under `/api`, or one its host
+   * group's `unprefixedRouter` declares (#1426). The servers shape their
+   * last-resort 500 by it (#1434). A host that fails to resolve falls back
+   * to the path alone, so the 500 is always answered.
+   */
+  public async servesApi(req: Request): Promise<boolean> {
+    try {
+      return await this.kernel.run.call(this.kernel, () => this.kernel.domains().servesApi(req));
+    } catch {
+      return isApiPath(new URL(req.url).pathname);
+    }
+  }
+
+  /**
+   * How the servers serve static files to `req`'s host (#1015): whether the
+   * files copied out of `public/` are served, and whether a miss under
+   * `/assets` reaches the routes, and whether `/assets` files are sent with
+   * `Access-Control-Allow-Origin: *` (#1311). Resolves the host only when a
+   * `route.domains` group sets one of them differently from the root.
+   */
+  public async staticFiles(
+    req: Request,
+  ): Promise<{ publicFiles: boolean; assetRoutes: boolean; assetCors?: boolean }> {
+    return this.kernel.run.call(this.kernel, () => this.kernel.domains().staticFiles(req));
   }
 
   public getRouteManifest() {
@@ -174,9 +207,13 @@ export class App {
         const unknown = new Response("Unknown host", { status: 404 });
         return outcome ? outcome.apply(unknown) : unknown;
       }
+      // `/api`, then the paths the group's `unprefixedRouter` declares, ahead
+      // of its views (#1426), then the views.
       const result = isApiPath(url.pathname)
         ? await dispatchers.api.handleApiRequest(req, carried)
-        : await dispatchers.view.handleViewRequest(req, carried);
+        : dispatchers.api.servesUnprefixed(url.pathname)
+          ? await dispatchers.api.unprefixed!.handleApiRequest(req, carried)
+          : await dispatchers.view.handleViewRequest(req, carried);
       if (!outcome) {
         return result;
       }

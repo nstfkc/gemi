@@ -180,6 +180,21 @@ const { push } = useNavigate();
 <Form action="/admin/user" onSuccess={() => push("/admin/users")}>
 ```
 
+## Scroll position
+
+The router sets the window's scroll once per navigation, after the new page has
+rendered:
+
+- `push` and `replace` (a `Link`, `useNavigate`, a redirect) start at the top, or
+  at the element whose `id` the URL's `#hash` names;
+- back and forward return to where that history entry was left. Positions are
+  kept per entry, so two entries with the same URL each keep their own, and in
+  `sessionStorage`, so a reload restores the page's position too;
+- a `shallow` navigation keeps the position: the page on screen stays.
+
+The browser's own restoration is switched off (`history.scrollRestoration =
+"manual"`) because it would scroll before the restored page is on screen.
+
 ## Reading the current location
 
 ### `useParams`
@@ -232,6 +247,8 @@ and pagination together with `useQuery` (see [Data Fetching](./data-fetching.md)
 ### `useLocation`
 
 Returns the current location: `{ pathname, search, hash, state, locale, key }`.
+`pathname` is the resolved URL without its locale segment (`/users/7/ai`), on a
+direct load and after a client navigation alike.
 
 ```tsx
 import { useLocation } from "gemi/client";
@@ -241,8 +258,11 @@ const { pathname, search, locale } = useLocation();
 
 ### `useRoute`
 
-Returns the matched route `pathname` and a typed `startsWith` helper — useful for
-highlighting nav sections:
+Returns the matched route's template as `pathname` (`/users/:userId/ai`, not
+`/users/7/ai`) and a typed `startsWith` helper — useful for highlighting nav
+sections and breadcrumbs. It is the template on a direct load and after a client
+navigation alike; use `useLocation().pathname` for the resolved URL. On the `404`
+view, which matched no route, it is the requested path.
 
 ```tsx
 import { useRoute } from "gemi/client";

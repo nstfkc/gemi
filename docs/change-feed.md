@@ -59,6 +59,8 @@ Seqs are commit-ordered: a subscriber never sees seq 6 while seq 5 could still a
 return { site, changesCursor: await ChangeFeed.cursor(`site:${site.id}`) };
 ```
 
+With the database driver on Postgres, `head` and `cursor` called inside an ORM transaction read on that transaction, so they see its own publishes and don't take a second connection from the pool.
+
 ## Streaming to the browser
 
 `ChangeFeed.stream(req, channels)` answers with an SSE response. Use it in a route handler **after** deciding that the caller may read those channels.
@@ -95,7 +97,7 @@ const { status, cursor, error } = useSubscription(
 ```
 
 - `status` is `"connecting"`, `"open"`, `"paused"` (tab hidden) or `"closed"` (disabled or refused).
-- After a drop it reconnects with `Last-Event-ID`, backing off from 1 second up to 30, or by the server's `Retry-After`.
+- After a drop it reconnects with `Last-Event-ID`, backing off from 1 second up to 30, or exactly by the server's `Retry-After`. Each backoff wait is jittered: a random point between half the step and all of it (0.5–1s, 1–2s, 2–4s, …), so the tabs a server restart disconnects at once don't all reconnect at once.
 - While the tab is hidden it disconnects, and catches up from its cursor once the tab is shown.
 - A `4xx` other than `408` and `429` stops it.
 - The callbacks may change between renders without reconnecting.

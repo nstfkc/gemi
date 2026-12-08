@@ -15,6 +15,17 @@ import { ApiRouter, ViewRouter, HttpRequest } from "gemi/http";
 
 A project wires a root `ApiRouter` (`app/http/routes/api.ts`) and a root `ViewRouter` (`app/http/routes/view.ts`) into the kernel. Everything else hangs off those two via nesting.
 
+API handlers, including those called through MCP, receive path parameters in
+`req.params` decoded once after route matching. For `/notes/:id`, the request
+`/api/notes/a%2Fb` matches one segment and gives the handler the ID `a/b`.
+For a splat such as `/assets/:src*`, both `a%2Fb/c` and `a/b/c` give
+`src === "a/b/c"`. A malformed escape in a matched parameter returns HTTP 404.
+
+Remove manual `decodeURIComponent` calls on API parameters. A decoded value can
+contain `/` and `..`. When building a filesystem path or an S3 key, validate the
+result against the directory or key prefix the caller may access. View loaders
+and client-side view routes still receive raw captures such as `a%2Fb`.
+
 ## The `routes` object
 
 A router is a class with a `routes` field. Keys are URL path segments; values describe what happens at that path — a route handler, a group of handlers, a nested router, a layout, or a resource.
@@ -63,6 +74,22 @@ export default class extends ApiRouter {
   };
 }
 ```
+
+A callback can also be a function declared elsewhere and passed by name. It receives the request the same way:
+
+```typescript
+async function showDict(req: HttpRequest<{}, { id: string }>) {
+  return { id: req.params.id };
+}
+
+export default class extends ApiRouter {
+  routes = {
+    "/dict/:id": this.get(showDict),
+  };
+}
+```
+
+The same goes for `this.stream(...)`, `this.file(...)` and view routes. A function passed by name is handed a plain `HttpRequest`, whatever its parameter's type says. To validate against a custom request class's `schema` there, build it inside the function: `const input = await new CreateCustomerRequest().input()`.
 
 **Controller reference** — pass a `Controller` class and the method name to invoke ([Controllers](./controllers.md)):
 
@@ -236,6 +263,50 @@ routes = {
 };
 ```
 
+### CORS for API routes
+
+An api route answers browsers on other origins only when it says so. Declare a CORS policy on the route with `.cors()`, or on a router with `cors`, which covers every route in it and in the routers it mounts. gemi has no app-wide CORS default.
+
+```typescript
+class WidgetApiRouter extends ApiRouter {
+  cors = { origins: "*", headers: ["content-type", "x-widget-token"] };
+  middlewares = ["widget-token"]; // checks the signed token, see below
+  routes = {
+    "/messages": this.post(WidgetController, "send"),
+    "/chat": this.agent(WidgetChatController),
+    "/admin": this.post(WidgetController, "admin").cors(false), // no CORS here
+  };
+}
+
+export default class extends ApiRouter {
+  routes = {
+    "/widget": WidgetApiRouter,
+    "/account": this.post(AccountController, "update").cors({
+      origins: ["https://shop.example"],
+      credentials: true,
+    }),
+  };
+}
+```
+
+With a policy:
+
+- gemi answers the route's preflight (`OPTIONS` with `Access-Control-Request-Method`) itself, before any middleware runs, since a preflight carries no credentials. It allows the methods the path answers under the policy (or `methods`), the request headers in `headers` (default `["content-type"]`), and caches for `maxAge` seconds (default 600). A preflight asking for an origin, method or header the policy does not allow gets a `204` without CORS headers, so the browser never sends the request.
+- Every response from the route carries the headers: the handler's, a middleware's refusal (`401`, `413`, `429`), a policy denial and a `404` for a missing record, so the page can read the status. A `500` from an uncaught error is rendered by the server without them.
+- `origins: "*"` answers `Access-Control-Allow-Origin: *`. An exact origin or a list of them (`"https://shop.example"`, scheme, host and port only) echoes the matching one with `Vary: Origin`. `exposeHeaders` lists the response headers the page may read.
+- `credentials: true` sends `Access-Control-Allow-Credentials: true`, so the browser sends cookies and the page may read the answer. It is accepted only with a list of exact origins.
+- A route's `.cors()` replaces its router's policy, a nested router's `cors` replaces its parent's, and `false` turns it off (`.cors(false)`, `cors = false`). Setting it on the root router covers every app route, so prefer the router that groups the routes you mean. A policy that cannot be answered safely (credentials with `"*"` or `"null"`, a URL with a path in `origins`) throws when the routes are built.
+- The route's policy decides its CORS headers: a [`cors` middleware](./middleware.md#cors--corsmiddleware) on the same route cannot add credentials it does not allow.
+- A [global middleware](./middleware.md#global-middleware) runs before the router, preflights included, so one that refuses requests without a credential has to let `OPTIONS` through.
+
+#### `Origin: null` and sandboxed frames
+
+A page in a sandboxed frame (`<iframe sandbox="allow-scripts">` without `allow-same-origin`, or a document sent with `Content-Security-Policy: sandbox`), a `file:` page and some cross-origin redirects send `Origin: null`. `origins: "*"` admits it, and so does `"null"` in a list, which is echoed back as `null`.
+
+Credentials are never allowed for `null`. Any site can put its own page in a sandboxed frame and send `Origin: null`, so a cookie-bearing answer to `null` is an answer to every site. A policy with `credentials: true` cannot list `"null"`, and a request from `null` never gets `Access-Control-Allow-Credentials`. A sandboxed frame usually has no cookies to send anyway: its origin is opaque, so it is third-party to every site.
+
+A widget in such a frame authenticates with a token instead: a short-lived value your server signed (an HMAC of a visitor id and an expiry, or a JWT) and handed to the frame in its URL or by `postMessage`, sent in a header the policy lists (`x-widget-token`, `authorization`) or in the body, and checked by a middleware on the routes. Treat the route as reachable from any site: the token, not the origin, is the access check.
+
 ### Nesting API routers
 
 A route value can be **another `ApiRouter` class**. The key becomes a path prefix for every route inside the nested router:
@@ -299,6 +370,28 @@ class PagesRouter extends ApiRouter {
 ```
 
 Both spellings work, `"/(builds)"` and `"(builds)/"`, and groups at several levels are all stripped. Two groups may answer different methods on the same path. Parentheses right after a `:param` are its URLPattern regex (`"/:id(\\d+)"`), not a group. The client's types (`CreateRPC`) already left groups out of the path; the server now serves the same path.
+
+### API routes outside `/api`
+
+Every route of `rootRouter` is served under `/api`. A route that must answer at its own path, such as an MCP endpoint at `POST /mcp` or a public `GET /search` an outside client calls, goes in a second api router, `unprefixedRouter`, next to `rootRouter` in `route.api` or in a [`route.domains` group's](./domains.md#api-routes-at-the-root-of-a-group) `api`:
+
+```typescript
+class PublicApiRouter extends ApiRouter {
+  routes = {
+    "/mcp": this.mcp(StoreMcp),                                      // POST /mcp; GET and DELETE 405
+    "/search": this.get(SearchController, "index").middleware(["rate-limit:60"]), // GET /search
+  };
+}
+
+// app/config/route.ts
+api: { rootRouter: AppApiRouter, unprefixedRouter: PublicApiRouter },
+```
+
+- They are api routes in every way but the prefix: per-method handlers, per-route and router middleware, `.cors()`, `onRequestStart`/`onRequestEnd`/`onRequestFail`, `req.routePath` (`"/search"`, which a `rate-limit` key reads), and an `McpEndpoint` tool's `rateLimit: "GET /search"` twin.
+- A path one of them declares is the api's for every method, ahead of the views: a method it does not declare answers `405` with `Allow`. A `HEAD` to a `GET` route runs that route (its middleware included) and answers its status and headers without the body. The routes under `/api` answer the same way. Every other path still goes to the views. A view at the same path is never reached, so keep the two apart.
+- They are not served under `/api` too (`/api/search` stays a 404 unless `rootRouter` has it), and `CreateRPC`/`useQuery`, which call `/api`, do not see them.
+- A path under `/api`, `/assets` or `/__gemi__` fails the boot: it would never be reached, or would take a path gemi serves.
+- Global middleware and the server's last-resort 500 treat them as api paths too: a global middleware's break answers its `api` payload, and an uncaught error (a controller's throw, a throw in an `McpEndpoint`'s `context(req)`) answers the same JSON 500 as under `/api`. A path no `unprefixedRouter` of the host's group declares is still a page.
 
 ## ViewRouter
 
@@ -386,13 +479,31 @@ Layouts nest arbitrarily deep — a child route inside a layout can itself be an
 
 > **Gotcha:** The [`Redirect`](./facades.md) facade works by throwing, which the framework catches to perform the redirect. Never wrap a `Redirect` call in `try/catch` — it swallows the throw and breaks the redirect.
 
+### Files
+
+`this.file(...)` serves bytes at a page's address: a favicon, a sitemap, an image. The handler returns a `Blob` (a `Bun.file()` included), a `Response`, or `{ file, name?, type?, download?, status?, headers? }`:
+
+```typescript
+routes = {
+  "/favicon.ico": this.file(() => ({
+    file: Bun.file("public/favicon.ico"),
+    type: "image/x-icon",
+  })).middleware(["cache:public"]),
+  "/image/:src": this.file(MediaController, "image").middleware(["cache:public"]),
+};
+```
+
+- **Headers.** The headers middleware and the handler set on the request context (`cache:public`'s `Cache-Control`, `req.ctx().setHeaders("Vary", "Range")`) are sent whatever the handler returns. A returned `Response` keeps its own headers; the context only fills the ones it doesn't set.
+- **Cookies.** A file route is an asset, so gemi sets none of its own cookies on it (`session_id`, `csrf_token`, `i18n-locale`), as for a [static view](./static-views-and-islands.md#cookies-and-caching). The cookies your middleware and handler set are sent, **unless the response's `Cache-Control` lets a shared cache store it** (`public` or `s-maxage`): then no `Set-Cookie` is sent at all, because a CDN would hand that cookie to every visitor who gets the cached copy. Development logs a warning when this drops one of your cookies; make the route's caching `private` if it needs the cookie.
+- **File name.** `Content-Disposition` names the file by `name`, else by the blob's name. Only the last path segment is used, so `Bun.file("/srv/app/public/favicon.ico")` is sent as `favicon.ico` (stream routes too).
+
 ### Trailing slashes
 
 A page's address has no trailing slash. A document request for `/about/` (or `/about//`) that no route matches as it stands is answered with a `301` to `/about`, keeping the query (`/about/?x=1` → `/about?x=1`). Catch-all routes (`/:path*`) included: their pattern never matches a trailing slash. The root `/` and a locale's root (`/de-DE/`) are served as they are; `.json` route-data requests and paths starting with `//` are never redirected.
 
 ### The 404 view
 
-`app/views/404.tsx` renders whenever a request has no page to show: a path no route matches, a missing record (`findUniqueOrThrow`, `FileNotFoundError`), a refusal (see [Authorization](./authorization.md)) or a gated [feature](./feature-flags.md). It gets the app stylesheet and its own CSS, like any view.
+`app/views/404.tsx` renders whenever a request has no page to show: a path no route matches, a missing record (`findUniqueOrThrow`, `FileNotFoundError`), a refusal (see [Authorization](./authorization.md)) or a gated [feature](./feature-flags.md). It gets the app stylesheet and its own CSS, like any view. The page's `.json` navigation data (`/<path>.json`, what the client router fetches) answers the same status as the page, `404` or `403`, with `is404` in it, so nothing probing a `.json` address reads a missing page as a `200`.
 
 It has no handler, so it reads what it needs from the request. `useLocation()` gives the path that was requested (without its locale segment) and its query, in the server render and after hydration:
 
@@ -418,6 +529,47 @@ export default defineRouteConfig({
   },
 });
 ```
+
+#### A static not-found page of its own
+
+A `route.domains` group whose pages are [`.static()`](./static-views-and-islands.md) with their own `layout` (a storefront, a published site) can answer a missing page in the same spirit: `view.notFound` names a view rendered as a static document, with the `layout` it gives, instead of the app's hydrated `404` in the app's `RootLayout`. It answers everything the `404` view would on a document request: a path no route matches, a handler or middleware that throws `NotFoundError`, `FileNotFoundError` or `RecordNotFoundError`, a refusal (under its `403`) and a gated feature. The status stays `404` (or `403`), and the page ships no app bundle, like any static view.
+
+The view's props are what `onNotFound` returns, so the page can be branded from the host:
+
+```typescript
+// app/config/route.ts
+domains: {
+  root: "example.shop",
+  groups: [
+    {
+      subdomain: ":shop",
+      view: {
+        rootRouter: ShopViewRouter,
+        notFound: {
+          view: "shop/NotFound",
+          static: { layout: "shop/ShopLayout" },
+        },
+        async onNotFound(req: HttpRequest, { status }) {
+          const store = await Store.findFirst({ where: { slug: req.domain?.params.shop } });
+          Meta.title(store ? `${store.name}: page not found` : "Store unavailable");
+          return { store: store && { name: store.name, logoUrl: store.logoUrl } };
+        },
+      },
+    },
+  ],
+},
+```
+
+```tsx
+// app/views/shop/NotFound.tsx
+export default function NotFound(props: { store: { name: string; logoUrl: string } | null }) {
+  return <main>{props.store ? `${props.store.name} has no such page.` : "This store is unavailable."}</main>;
+}
+```
+
+`static` takes the [`.static()` options](./static-views-and-islands.md): islands, `script` and `navigation` work as on any static page. `cacheControl` applies to an unmatched path only, since a route that became a 404 depends on who asked: a refusal or a missing record is sent `Cache-Control: no-store`, and a gated route no `Cache-Control` at all. A client-side navigation from a hydrated page of the group still lands on the app's `404` view, as the client router has only that one. Left out, the group renders the app's `404` view as before. Set on the root `view`, it applies to the root (and to every group that does not set its own, as groups inherit the root's hooks).
+
+On a group with `localeRouting: "off"`, no route middleware runs for a path no route matches, so a locale middleware cannot reach the not-found page. Pick the locale with the group's [`view.detectLocale`](./i18n.md#picking-the-locale-of-a-group-out-of-locale-routing) instead: it runs for matched and unmatched paths alike, before `onNotFound`, and the not-found view's `useDictionary` renders in it. When the not-found page needs a rule of its own (`Accept-Language` on the 404 only, say), `onNotFound` can call `Lang.setLocale(locale, { cookie: false })`: the not-found view, its `<html lang>` and the default `meta` render in that locale, and matched pages keep theirs ([A different rule for the not-found page](./i18n.md#a-different-rule-for-the-not-found-page)).
 
 ### Nesting view routers
 

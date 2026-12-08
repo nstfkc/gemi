@@ -124,6 +124,8 @@ Sets a `Cache-Control` header on `GET` responses. Parameters are `scope`, `maxAg
 | `cache:private,0,no-store` | `private, max-age=0, no-store` |
 | `cache:public,12840,must-revalidate` | `public, max-age=12840, must-revalidate` |
 
+**On views, `public` only holds for a response that sets no cookie.** A hydrated view sets `session_id` and `csrf_token`, and a shared cache (a CDN, a proxy) that stored the page would hand one visitor's cookies to everyone who gets that copy. So when a view response (the document or its `.json` navigation) sets any cookie and its `Cache-Control` has `public` or `s-maxage`, gemi sends it `private` instead: `public` becomes `private`, `s-maxage` and `proxy-revalidate` are dropped, and `max-age` and the other directives stay, so the browser still caches it. Development logs a warning once per route. A page a CDN should cache is a [static view](./static-views-and-islands.md#cookies-and-caching), which sets none of gemi's cookies. File routes drop the cookies instead of the caching (see [Files](./routing.md#files)); api routes are unchanged.
+
 ### `rate-limit:N,W` → `RateLimitMiddleware`
 
 Limits how often one client may hit a route. `N` is the number of requests, `W` the window in **seconds**; both fall back to the rate-limiter service defaults (`1000` per `60`s). Over the limit the middleware throws a **429**.
@@ -134,7 +136,7 @@ Limits how often one client may hit a route. `N` is the number of requests, `W` 
 | `rate-limit:100` | 100 requests per 60s |
 | `rate-limit:10,30` | 10 requests per 30s |
 
-The default bucket is the client's IP (the `x-forwarded-for` address the server settled on — see [`GEMI_TRUST_PROXY`](./configuration.md#behind-a-proxy-gemi_trust_proxy)) **plus the route path**, so a client's budget for `/api/search` is separate from its budget for `/api/upload`. Every response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`; a rejected one also carries `Retry-After`.
+The default bucket is the client's address, `clientAddress(req)` (see [The client's address](#the-clients-address)), **plus the route path**, so a client's budget for `/api/search` is separate from its budget for `/api/upload`. Every response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`; a rejected one also carries `Retry-After`.
 
 Counting uses a **sliding window**, so a client cannot spend a full budget at the end of one window and another at the start of the next. See [Rate limiting](#rate-limiting) below for drivers, Redis, and limiting by something other than an IP.
 
@@ -149,6 +151,7 @@ Bounds the request body of a route, for public endpoints anyone can post to: a f
 | `body-limit:64kb` | 413 past 64 KiB |
 | `body-limit:1.5mb` | sizes are `b`, `kb`, `mb`, `gb` (binary: `1kb` is 1024 bytes), case-insensitive |
 | `body-limit:4096` | a plain byte count |
+| `body-limit:upload` | the app's [`uploadBodyLimit`](#upload-routes) (50 MiB unless configured) |
 | `body-limit:none` | no limit: lifts the app-wide [`bodyLimit`](#an-app-wide-default) for this route |
 
 ```typescript
@@ -180,23 +183,40 @@ aliases: { "beacon-limit": BodyLimitMiddleware.configure({ limit: "8kb" }) },
 
 #### An app-wide default
 
-`bodyLimit` in the `middleware` config applies to every api route that has no `body-limit` of its own:
+Every api route without a `body-limit` of its own takes the app-wide `bodyLimit`: **1 MiB** unless the `middleware` config says otherwise. A body over it, declared or chunked, is the same `413` refusal.
 
 ```typescript
 // app/config/middleware.ts
 export default defineMiddlewareConfig({
   aliases: { /* ... */ },
-  bodyLimit: "1mb",
+  bodyLimit: "4mb",        // the default for every api route; `null` or "none" turns it off
+  uploadBodyLimit: "200mb", // the default for upload routes, see below
 });
 ```
 
 Unlike a route's own limit, the default checks `Content-Length` when the body is read rather than before the route's middleware runs, so a route's `body-limit:50mb` (or `body-limit:none`) can still raise it for an upload. An invalid size stops the server at boot. View routes take no default; put `body-limit` on one that accepts a body.
 
+#### Upload routes
+
+`uploadBodyLimit` (**50 MiB** unless configured) replaces the 1 MiB default where the route is an upload:
+
+- **A multipart body whose schema has file rules.** When `req.input()` (or `safeInput()`) reads a `multipart/form-data` body and the request's [rules schema](./controllers.md#errors-and-validation) has a `file`, `fileType:…` or `fileSize:…` rule, the limit becomes `uploadBodyLimit`, or the schema's `fileSize` ceilings added up plus `bodyLimit` (room for the other fields), whichever is larger. A file over its `fileSize` but within that limit is the usual validation error on its field, not a 413. A `"photos.*"` rule counts once, so a route taking many files of one field sets its own `body-limit`.
+- **`body-limit:upload`**, for a route that reads its body some other way (`req.rawRequest.blob()`, a stream to `Storage.put`, a proxy):
+
+  ```typescript
+  "/videos": this.post(VideoController, "store").middleware("body-limit:upload"),
+  "/backups": this.post(BackupController, "store").middleware("body-limit:2gb"),
+  ```
+
+- **An agent's `upload` route** (`POST /chat/files`). Its `attachmentLimits().maxBytes` is checked after the body is read, so a chat that accepts files over `uploadBodyLimit` raises the route's limit too: `this.agent(ChatController).middleware({ upload: "body-limit:200mb" })`. An agent's `stream` route takes no default: it bounds its own body by `maxBodyBytes` (4 MiB unless the controller sets it).
+
+A route's own `body-limit` always wins, on an upload route too. With `bodyLimit` off (`null` or `"none"`), upload routes take no default either.
+
 Putting `body-limit` in the `global` list works too, but a global entry refuses a declared length before any route is matched, so no route can raise it. Prefer `bodyLimit` for a default.
 
 #### Bun's `maxRequestBodySize`
 
-Bun has a server-wide limit of its own, `maxRequestBodySize`, applied before a request reaches gemi. `gemi start` sets it to 10 GB, so uploads are not cut off; `gemi dev` leaves Bun's default, 128 MB. It is the ceiling: a body over it is answered by Bun itself, with a bare `413` and no JSON body, and the connection closed, whatever the route says. `body-limit` and `bodyLimit` are what a route actually gets, and they answer in gemi's refusal shape, so set them well below that ceiling.
+Bun has a server-wide limit of its own, `maxRequestBodySize`, applied before a request reaches gemi. `gemi start` sets it to 10 GB, so a route that raised its own limit for uploads is not cut off; `gemi dev` leaves Bun's default, 128 MB. It is the ceiling: a body over it is answered by Bun itself, with a bare `413` and no JSON body, and the connection closed, whatever the route says. `body-limit` and `bodyLimit` are what a route actually gets, and they answer in gemi's refusal shape, so set them well below that ceiling.
 
 ### `cors` → `CorsMiddleware`
 
@@ -210,11 +230,15 @@ A `"*"` key allows any origin: the response gets `Access-Control-Allow-Origin: *
 }),
 ```
 
+`Origin: null` (a sandboxed frame, a `file:` page) matches a `"null"` key or `"*"`, and never gets `Access-Control-Allow-Credentials`: any site can send it, so credentials for it would be credentials for everyone.
+
+`cors` does not answer preflights: an `OPTIONS` request runs no route middleware. A route called from another origin with a JSON body or a token header needs one, so declare a [CORS policy](./routing.md#cors-for-api-routes) on it (`.cors()`, or `cors` on its router) instead; gemi answers the preflight from it.
+
 `cors` also covers refusals. When a middleware before it in the chain refuses the request (a router's `rate-limit` 429, a `body-limit` 413, a `400` for a body that isn't JSON, an `auth` 401), `cors` still runs, and the refusal carries its headers. Without them the browser reports a network error and the page never sees the status. A refusal from the handler, or from a middleware after `cors`, already carried them. An error that becomes the server's `500` does not.
 
 ### `same-site-bounce` → `SameSiteBounceMiddleware`
 
-For a page that needs the session and that another site redirects the browser to: an OAuth callback, a payment provider's return URL. The `access_token` cookie is `SameSite=Strict`, so the browser leaves it off a navigation another site started, and `auth` sends a signed-in user to the sign-in page. Listed before `auth`, this answers such a request with a small page (`<meta http-equiv="refresh">`, no script, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`) that loads the same URL again from this origin with `?gemi_same_site=1`. That navigation is same-site, so the cookie goes with it.
+For a page that needs the session and that another site redirects the browser to: an OAuth callback, a payment provider's return URL. gemi writes the `access_token` cookie `SameSite=Lax`, which such a navigation carries; a `SameSite=Strict` one (written before 0.244, or by an app that overrides `accessTokenCookieOptions`) is left off it, and `auth` sends a signed-in user to the sign-in page. Listed before `auth`, this answers such a request with a small page (`<meta http-equiv="refresh">`, no script, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`) that loads the same URL again from this origin with `?gemi_same_site=1`. That navigation is same-site, so the cookie goes with it.
 
 ```typescript
 // app/config/middleware.ts
@@ -241,9 +265,22 @@ streaming, so without this a large static page renders blank until JS runs.
 
 ```ts
 class MarketingRouter extends ViewRouter {
-  middlewares = ["cache:public", "no-stream"];
-  // ...
+  middlewares = ["no-stream"];
+  routes = {
+    "/pricing": this.view("Pricing"),
+  };
 }
+```
+
+A hydrated page like this sets the session and CSRF cookies, so `cache:public`
+on it is sent as `private` (see [`cache`](#cache--cachemiddleware)). To have a
+CDN cache a marketing page, make it a static view, which renders settled
+without `no-stream` and sets no cookie of gemi's own:
+
+```ts
+"/pricing": this.view("Pricing").static({
+  cacheControl: "public, max-age=60, s-maxage=600",
+}),
 ```
 
 Streaming stays the right default for the authenticated app, where JS is a
@@ -269,7 +306,7 @@ app on the same origin. A routing directive with no alias to register.
 
 ## Registering middleware
 
-The `middleware` config slice has three fields: `aliases` — `Record<string, MiddlewareClass>` — `global`, a list that runs on every request (see [Global middleware](#global-middleware)), and `bodyLimit`, the [default request body limit](#an-app-wide-default). `aliases` is where DSL names become classes:
+The `middleware` config slice has four fields: `aliases` — `Record<string, MiddlewareClass>` — `global`, a list that runs on every request (see [Global middleware](#global-middleware)), `bodyLimit`, the [default request body limit](#an-app-wide-default), and `uploadBodyLimit`, the default for [upload routes](#upload-routes). `aliases` is where DSL names become classes:
 
 ```typescript
 // app/config/middleware.ts
@@ -593,9 +630,10 @@ App providers run after the framework's, so they can rebind anything the framewo
 | Driver | Use it when |
 | --- | --- |
 | `InMemoryRateLimiter` (default) | one instance, or local development |
+| `DatabaseRateLimiter` | budgets that must outlast a deploy (daily quotas, sign-up caps), or several instances without Redis |
 | `RedisRateLimiter` | more than one instance — counters are shared, so the limit is the limit |
 
-The in-memory driver keeps counters in the process that served the request. With N instances behind a load balancer the effective limit is N × the configured limit, and it resets on every deploy. Switch to Redis as soon as you scale past one:
+The in-memory driver keeps counters in the process that served the request. With N instances behind a load balancer the effective limit is N × the configured limit, and it resets on every deploy. In production, `gemi` logs a warning at boot when the queue uses the database driver and the rate limiter is still in memory. Switch to the database or Redis as soon as you scale past one instance, or as soon as a budget must last longer than a deploy:
 
 ```typescript
 // app/config/ratelimiter.ts
@@ -622,6 +660,69 @@ export default defineRateLimiterConfig({
 | `onError` | one `console.error` line a minute | called with every Redis failure |
 | `failOpen` | | deprecated: `true` is `onRedisError: "open"`, `false` is `"closed"` |
 
+#### The database driver
+
+`DatabaseRateLimiter` counts in the application's database, in the locks table the database queue already uses (`gemi_locks`). Budgets survive restarts and deploys, and every instance on the database shares them.
+
+**Create the table first.** An app on the database queue has it already. Otherwise add the Prisma model from [Locks](./jobs-and-queues.md#locks--the-lock-facade), or call `new DatabaseLockStore(app(DatabaseManager)).createTable()` once. Without it every limited request fails, since a database error refuses the call.
+
+```typescript
+// app/config/ratelimiter.ts
+import { DatabaseRateLimiter, defineRateLimiterConfig } from "gemi/services";
+
+export default defineRateLimiterConfig({
+  driver: new DatabaseRateLimiter(),
+});
+```
+
+```typescript
+// Three starts a day per visitor, durable across deploys.
+await RateLimiter.enforce(`starts:visitor:${visitor.id}`, { limit: 3, window: 86_400 });
+```
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `table` | `gemi_locks` | the locks table the default store uses |
+| `prefix` | `ratelimit:` | prepended to every key, so limiter rows never meet a lock's |
+| `store` | a `DatabaseLockStore` on the default connection | another `LockStore`, or `() => LockStore` built on the first call |
+| `pruneEvery` | `1000` | every this many calls, delete ended windows in the background; `0` turns it off |
+| `pruneBatch` | `1000` | the most rows one prune deletes |
+| `hashKeys` | `true` | store each key as its HMAC-SHA256 under `SECRET`; a string keys with that secret instead, `false` stores keys as given |
+
+**What is stored.** Each key gets one row: the prefix in clear plus an HMAC of the key (`ratelimit:#3f9a…`), a count and the window's end. The key itself never reaches the database, so a client address (`RateLimitMiddleware` keys on it) or an email (the email-code limits) isn't kept. A row stays until its window ends and the next prune deletes it: the window plus up to `pruneEvery` calls, or your cron interval with `pruneEvery: 0`. For a daily limit that can be more than a day. Without `SECRET` (and no `hashKeys` secret given), a production boot fails, a development boot warns, and every limited call fails rather than storing keys in clear. Set a `SECRET` in test environments too. Changing `SECRET` starts every budget again.
+
+Unlike the other two drivers it counts a **fixed window**: the window starts at the first call after the last window ended and lasts `window`. A client that spends its whole budget at the end of one window gets a new budget when the next one starts. That suits quotas (so many a day). For a burst limit on a busy route, the sliding window of the memory and Redis drivers is smoother.
+
+Each call is one guarded write, so concurrent calls never admit more than the limit. On Postgres and SQLite that is a single upsert (one round trip), with one more read when it refuses. On MySQL it is three statements: insert the row if missing, update it, read it back. `allowed` is exact everywhere. `remaining` is exact for an allowed call on Postgres and SQLite; on MySQL, and `retryAfter` on a refusal everywhere, are read just after the decision and may already include other instances' calls, so treat them as hints.
+
+Costs are whole numbers (a fractional `cost` is rounded up). A `cost` above the limit is always refused, and a `cost` of `0` always passes: it reads the budget without checking it. With `hashKeys: false`, a key longer than 150 characters is stored as its SHA-256. A database error rejects the call, so the request fails rather than going unlimited.
+
+**Old windows are deleted as it goes.** Each key is one row, and a per-IP limit sees a new key for every new address, so every `pruneEvery` calls the limiter deletes up to `pruneBatch` windows that have ended, in the background. It deletes only rows under its own `prefix` (compared as a string, not a `LIKE` pattern), never a lock's. To prune on a schedule instead, set `pruneEvery: 0` and call `prune()` from a cron job:
+
+```typescript
+// app/config/ratelimiter.ts
+import { DatabaseRateLimiter, defineRateLimiterConfig } from "gemi/services";
+
+export const limiter = new DatabaseRateLimiter({ pruneEvery: 0 });
+export default defineRateLimiterConfig({ driver: limiter });
+```
+
+```typescript
+// app/cron/PruneRateLimits.ts
+import { CronJob } from "gemi/services";
+import { limiter } from "@/app/config/ratelimiter";
+
+export class PruneRateLimits extends CronJob {
+  name = "PruneRateLimits";
+  cron = CronJob.exp("*/5 * * * *");
+
+  async callback() {
+    // A batch at a time, until no ended window is left.
+    while ((await limiter.prune()) > 0) {}
+  }
+}
+```
+
 #### When Redis fails
 
 `onRedisError` decides what a call gets when Redis fails, times out, or the client says it is disconnected:
@@ -636,12 +737,25 @@ Not sending is what keeps an outage from being counted twice. Bun's client queue
 
 Each call costs at most `timeout`: without it a request would wait as long as Bun's client does, which is the connect timeout plus the reconnect loop (10 to 30 s), and forever when Redis stops answering on an open connection. `onError` gets a `RedisRateLimiterTimeoutError` for a call that timed out, a `RedisRateLimiterDisconnectedError` for one skipped because the client said it was disconnected, and the client's own error otherwise; while Redis stays down it also gets each failed `PING`, so at most one a second. The default writes one `console.error` line at most once a minute, with how many calls were answered without Redis since the last one, and a `console.info` line when Redis answers again.
 
+### The client's address
+
+`clientAddress(req)` is the address a limit should be keyed on. It is `clientIp(req)` (the `x-forwarded-for` address the server settled on, see [`GEMI_TRUST_PROXY`](./configuration.md#behind-a-proxy-gemi_trust_proxy)), grouped:
+
+| `clientIp(req)` | `clientAddress(req)` |
+| --- | --- |
+| `203.0.113.7` | `203.0.113.7` |
+| `2001:db8:1:2:aaaa:bbbb:cccc:dddd` | `2001:db8:1:2::/64` |
+| `::ffff:203.0.113.7` (IPv4-mapped) | `203.0.113.7` |
+| `unknown`, or anything else that is not an address | unchanged |
+
+An IPv6 client is counted by its /64 because one host is usually given a whole /64 and can use any address in it: keyed on the full address, it would get a fresh budget each time it changed address. `clientAddress(req, { ipv6Prefix: 48 })` groups by a different prefix length (0 to 128; 128 keeps the full address). It is the default key of `rate-limit`, the [auth limits](./authentication.md) and the MCP endpoints' limits. Use it in your own keys too, and keep `clientIp(req)` for logs, where the exact address is what you want.
+
 ### Limiting by something other than an IP
 
 Under `gemi start` the IP cannot be spoofed past the proxies [`GEMI_TRUST_PROXY`](./configuration.md#behind-a-proxy-gemi_trust_proxy) trusts, but it still does not distinguish two users behind one NAT. `configure()` replaces the key with anything you can read off the request:
 
 ```typescript
-import { RateLimitMiddleware, clientIp } from "gemi/http";
+import { RateLimitMiddleware, clientAddress } from "gemi/http";
 
 export default class extends MiddlewareServiceProvider {
   aliases = {
@@ -650,7 +764,7 @@ export default class extends MiddlewareServiceProvider {
     "user-rate-limit": RateLimitMiddleware.configure({
       limit: 60,
       window: 60,
-      key: (req) => `user:${req.ctx().user?.id ?? clientIp(req)}`,
+      key: (req) => `user:${req.ctx().user?.id ?? clientAddress(req)}`,
     }),
   };
 }

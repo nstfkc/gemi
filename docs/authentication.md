@@ -72,15 +72,16 @@ a binding into the container, and a facade resolves it.**
 
 | Field | Type | Default | Purpose |
 | --- | --- | --- | --- |
-| `oauthProviders` | `Record<string, OAuthProvider \| { provider, feature }>` | `{}` | OAuth providers keyed by name (the `:provider` in the callback route), each optionally behind a feature flag. See [OAuth](#oauth) and [A provider behind a feature flag](#a-provider-behind-a-feature-flag). |
+| `oauthProviders` | `Record<string, OAuthProvider \| { provider, feature, enabled }>` | `{}` | OAuth providers keyed by name (the `:provider` in the callback route), each optionally behind a feature flag or a per-request switch. See [OAuth](#oauth), [A provider behind a feature flag](#a-provider-behind-a-feature-flag) and [Per-request switches](#per-request-switches). |
 | `oauthFailurePath` | `string \| null` | `null` | Where a refused OAuth callback redirects, with `?error=<reason>` and `?redirect=<page>`. `null` renders the callback view with `{ session: null, error, redirectTo }`. See [When a callback fails](#when-a-callback-fails). |
 | `oauthCompleteProfilePath` | `string \| null` | `null` | Where a successful OAuth sign-in sends a user who has no email (see [Providers without an email](#providers-without-an-email)), with the intended page as `?redirect=`. `null` sends them on like everyone else. |
 | `connections` | `Record<string, OAuthConnectionProvider>` | `{}` | Providers a user can connect their account to, to call their API. See [OAuth connections](#oauth-connections). |
 | `connectionStore` | `ConnectionStore \| () => ConnectionStore \| null` | `null` | Where connections are kept. `null` is the `gemi_oauth_connections` table. See [Where connections are kept](#where-connections-are-kept). |
 | `onConnected` | `({ user, provider, connection, profile, req }) => void \| Promise<void>` | no-op | Runs after the connect callback stores a connection. `profile` is what the provider said about the account, when its connection provider reports it (`InstagramConnectionProvider` does), else `null`. |
-| `password` | `boolean` | `true` | `false` answers 404 on the email + password routes: `sign-in`, `sign-in-v2`, `sign-up`, `forgot-password`, `reset-password`, `change-password`, `verify-email`. See [Switching flows off](#switching-flows-off). |
-| `magicLink` | `boolean` | `true` | `false` answers 404 on `magic-link`, `sign-in-with-pin` and `sign-in-with-pin-v2`. See [Switching flows off](#switching-flows-off). |
-| `verifyEmail` | `boolean` | `true` | When `true`, sign-in only succeeds for users whose `emailVerifiedAt` is set. |
+| `password` | `boolean \| ({ req }) => boolean \| Promise<boolean>` | `true` | `false` answers 404 on the email + password routes: `sign-in`, `sign-in-v2`, `sign-up`, `forgot-password`, `reset-password`, `change-password`, `verify-email`. A function decides per request. See [Switching flows off](#switching-flows-off). |
+| `passwordLimits` | `{ signIn?, signUp?, forgot?, reset? }` | see [Password rate limits](#password-rate-limits) | Rate limits on the password routes, per address and per IP. |
+| `magicLink` | `boolean \| ({ req }) => boolean \| Promise<boolean>` | `true` | `false` answers 404 on `magic-link`, `sign-in-with-pin` and `sign-in-with-pin-v2`. A function decides per request. See [Switching flows off](#switching-flows-off). |
+| `verifyEmail` | `boolean \| ({ req }) => boolean \| Promise<boolean>` | `true` | When on, password sign-in, forgot/reset and change password only find users whose `emailVerifiedAt` is set; when off, sign-up stores no verification token. A function decides per request ([Per-request switches](#per-request-switches)). |
 | `sessionExpiresInHours` | `number` | `24` | Idle timeout. A session used after half of it has passed is pushed to `now + N` hours, never past the absolute cap. |
 | `sessionAbsoluteExpiresInHours` | `number` | `672` (4 weeks) | Hard ceiling set at session creation; not extended on use. |
 | `cookieDomain` | `"root" \| string \| null` | `null` | Shares the session cookie across subdomains. `"root"` means `route.domains.root`. Custom domains keep their own session. See [Domains](./domains.md#sessions-across-subdomains). |
@@ -129,7 +130,9 @@ isSessionToken(token); // true — the prefix is the whole test
 
 The cookie such a token is written as comes from `AuthManager.accessTokenCookieOptions(req,
 expiresAt)`, which every `access_token` write in gemi goes through (`Secure` from the scheme
-the client addressed, `HttpOnly`, and `cookieDomain`).
+the client addressed, `HttpOnly`, `SameSite=Lax`, and `cookieDomain`). `Lax` lets a signed-in
+user who follows a link to the app from another site arrive signed in, while a cross-site
+`POST`, frame or `fetch` still goes without the cookie.
 
 #### Converting sessions from before 0.64
 
@@ -165,8 +168,8 @@ export default defineAuthConfig({
   never picked up the new cookie — deletes that session too. Once it no longer resolves to
   it, it no longer revokes it either: only the new token can then.
 - **A sign-out and a conversion never interleave.** Both run in one transaction under a lock
-  on the old token (`UserProvider.withLegacySessionLock`: an advisory lock on Postgres, a
-  queue in the process on SQLite), and a conversion writes the new session only if it is the
+  on the old token (`UserProvider.withLegacySessionLock`: an advisory lock on Postgres, the
+  transaction queue on SQLite), and a conversion writes the new session only if it is the
   one that deleted the old row. A sign-out that lands while a request is converting the same
   token either ends the session that request wrote or leaves it nothing to write.
 - **Concurrent requests share one session.** Requests converting the same token at once all
@@ -263,7 +266,7 @@ The twenty-six query methods, all overridable, and the `select` the session quer
 | `findUserByEmailAddress(email, verifyEmail)` | Look up a user; when `verifyEmail` is true, only return verified users. |
 | `createSession(args)` / `createSessionV2(args)` | Persist a new session (V2 selects a trimmed user shape incl. `accounts`). A sign-in reads the new session back through `findSession`. |
 | `updateSession(args)` | Push a session's `expiresAt` forward. Only the `expiresAt` it returns is used. |
-| `findSession(args)` | Load a session (+ its user) by token. The one place a session's shape comes from — see [Shaping the session](#shaping-the-session). |
+| `findSession(args)` | Load a session (+ its user) by token, or `null` when there is none. The one place a session's shape comes from — see [Shaping the session](#shaping-the-session). Return `null` only for a session that does not exist; let a lookup error (database down, pool timeout) throw, so it answers 500 rather than "signed out" — see [Lookup errors](#lookup-errors). |
 | `sessionSelect()` *(protected)* | The `select` `findSession`, `updateSession` and `createSessionV2` share. Override it to add a column or order/filter `accounts` — see [Changing the session query](#changing-the-session-query). |
 | `deleteSession(args)` | Delete a session by token (sign-out). |
 | `claimLegacySession(args)` | Delete a pre-0.64 session row and answer whether this call deleted it; a conversion writes the new session only on `true`. |
@@ -383,8 +386,7 @@ export class AppUserProvider extends UserProvider<AppSession> {
 ```
 
 - **Spread `SESSION_SELECT`, do not copy it.** A copy goes stale when gemi changes its select,
-  and a column the schema does not have makes `findSession` catch, log and return `null` —
-  which reads as "signed out", not as a bug. Keep the fields it selects; `AuthManager` reads
+  and a column the schema does not have makes `findSession` throw on every signed-in request. Keep the fields it selects; `AuthManager` reads
   `token`, `expiresAt`, `absoluteExpiresAt` and `user`, and clients decode the rest.
 - **The type comes from the select.** `satisfies SelectInput<SessionTypes>` checks every
   column, relation, `orderBy` and `where` against your schema, and `Payload` turns the same
@@ -462,18 +464,32 @@ may be sync or async.
 
 | Hook | Signature | Fires when |
 | --- | --- | --- |
-| `onUserCreated` | `(user, { method, input }) => Promise<void>` | A user row is written — **inside the transaction that writes it**, before it commits. A throw rolls the user back. See [onUserCreated](#onusercreated). |
-| `onSignUp` | `(user, verificationToken, search)` | A new account is created (email/password, or first OAuth sign-in), after it is committed. `verificationToken` is empty when `verifyEmail` is off, and on the OAuth path, where there is nothing to verify. |
-| `onSignIn` | `(session, search)` | A user authenticates (password, magic-link/PIN, or returning OAuth). |
-| `onSignOut` | `(session)` | The `/auth/sign-out` endpoint revokes a session. Not fired when the request carried none, so the argument is always a real user. |
-| `onForgotPassword` | `(user, token)` | A password-reset is requested — send the reset email with `token`. |
-| `onResetPassword` | `(session)` | A password reset completes (all the user's sessions are already invalidated). |
-| `onMagicLinkCreated` | `(session, { email, token, pin })` | The `/auth/magic-link` endpoint mints a link — send the PIN/link email. |
+| `onUserCreated` | `(user, { method, input, req }) => Promise<void>` | A user row is written — **inside the transaction that writes it**, before it commits. A throw rolls the user back. See [onUserCreated](#onusercreated). |
+| `onSignUp` | `(user, verificationToken, search, { req })` | A new account is created (email/password, or first OAuth sign-in), after it is committed. `verificationToken` is empty when `verifyEmail` is off, and on the OAuth path, where there is nothing to verify. |
+| `onSignIn` | `(session, search, { req })` | A user authenticates (password, magic-link/PIN, or returning OAuth). |
+| `onSignOut` | `(session, { req })` | The `/auth/sign-out` endpoint revokes a session. Not fired when the request carried none, so the argument is always a real user. |
+| `onForgotPassword` | `(user, token, { req })` | A password-reset is requested — send the reset email with `token`. |
+| `onResetPassword` | `(session, { req })` | A password reset completes (all the user's sessions are already invalidated). |
+| `onMagicLinkCreated` | `(session, { email, token, pin, req })` | The `/auth/magic-link` endpoint mints a link — send the PIN/link email. |
 | `onAuthenticated` | `({ user, session, isNewUser, method, req })` | Any sign-in that sets a session: `method` is `"password"`, `"magic-link"` (PIN or link), `"email-code"` or `"oauth"`. Has the request, so it can read a cookie the app set before sign-in and claim anonymous work for `user`; `isNewUser` is true when this sign-in created the account. |
 | `extendSession` | `(user) => object` | Every session load and create/update; the returned object is merged onto `user.extension`. |
 
 `search` is the request's query string as a plain object (useful for attribution / redirect
 params).
+
+Every hook is handed the request that triggered it (`req`, an `HttpRequest`): last, as
+`{ req }`, after the positional arguments, or as a field of the object argument. Read the host,
+a header or a cookie from it, for example to tell which tenant a sign-in or a reset mail
+belongs to. A hook that declares fewer parameters keeps working.
+
+```ts
+export default defineAuthConfig({
+  async onForgotPassword(user, token, { req }) {
+    const tenant = await Tenant.forHost(req.headers.get("host"));
+    await ResetEmail.send({ to: [user.email], data: { token, brand: tenant.name } });
+  },
+});
+```
 
 ### onUserCreated
 
@@ -724,6 +740,12 @@ export default defineAuthConfig({
   `{ session, isNewUser }`, sets the `access_token` cookie, and fires `onSignIn` and
   `onAuthenticated`. A wrong, expired or missing code is a validation error on `code`
   (`"invalid_code"`); the guess past `maxAttempts` burns the code (`"too_many_attempts"`).
+  Two verifies at once for a new address (a double submit, a retry) create the user once:
+  with an issued code the second is `"invalid_code"` (the code is spent); with the fixed
+  development code it signs in to the same user, with `isNewUser: false`. `onUserCreated`
+  runs once. On SQLite, transactions queue one after another in the process, each releasing
+  the next at its commit ([Transactions](./orm.md#transactions)). The queue doesn't cover
+  several processes on one database file.
 
 Both answer 404 unless `enabled`. On the client:
 
@@ -753,10 +775,13 @@ request's own error (a 429, say), or `null` once it succeeds, not the old `inval
 | `verifyLimit` | `{ perEmail: [10, 900], perIp: [50, 900] }` | Also `/auth/sign-in-with-pin*`. Its `perIp` (on a counter of its own) also limits `/auth/sign-in/magic-link`. |
 | `uniformMagicLinkResponse` | `false` | See above. |
 | `send` | logs the code outside production | Awaited before the answer: enqueue the mail rather than sending it inline, so a known and an unknown address take the same time. |
+| `fixedCode` | `AUTH_FIXED_CODE`, else none | A code `/verify` accepts for any address, for development and tests. Refused in production unless `allowFixedCodeInProduction` opts in. See [Configuration → A fixed sign-in code](./configuration.md#a-fixed-sign-in-code-auth_fixed_code). |
+| `allowFixedCodeInProduction` | `AUTH_FIXED_CODE_ALLOW_PRODUCTION=1`, else `false` | `true` accepts `fixedCode` under `NODE_ENV=production`, for a local production-build test server (`gemi start`). Logs a warning at boot: anyone who knows the code can sign in as any user. Never on a real deployment. |
 
 Codes come from `generateCode` when it returns one, else random digits. The per-IP limits
-key on `clientIp(req)`, which is only as good as the `GEMI_TRUST_PROXY` setting behind your
-proxy; the per-address limits and the attempt cap hold regardless. All of these counters
+key on `clientAddress(req)` (an IPv6 client counts by its /64, see
+[The client's address](./middleware.md#the-clients-address)), which is only as good as the
+`GEMI_TRUST_PROXY` setting behind your proxy; the per-address limits and the attempt cap hold regardless. All of these counters
 live in the rate limiter (`ratelimiter.driver`): with the default in-memory driver they are
 per process, so N instances allow N times the limits and a restart resets them. Bind
 `RedisRateLimiter` when you run more than one instance.
@@ -769,11 +794,61 @@ churning one-hit keys (spoofed IPs, random addresses) does not push out a code's
 or an address's budget until every less-spent key has gone. Enough churn can still reset one,
 so **use `RedisRateLimiter` in production**: it has no such cap.
 
+In an app where one address can be a separate account in several tenants, give each tenant
+its own budget with `rateLimitKey`. It is asked, per request and per counter, for a partition
+of the key: answer the tenant the request is for and that counter is kept per tenant; answer
+nothing to keep the shared one. `limit` is `"perEmail"` or `"perIp"`, and `scope` is
+`"request"`, `"verify"` or `"link"`, or for the [password limits](#password-rate-limits)
+`"sign-in"`, `"sign-up"`, `"forgot"` or `"reset"`. Unset, every key is unchanged.
+
+```ts
+export default defineAuthConfig({
+  // One budget per address per tenant; one per-IP budget across all tenants.
+  rateLimitKey: ({ req, limit }) =>
+    limit === "perEmail" ? (req.headers.get("host") ?? undefined) : undefined,
+});
+```
+
 Codes and links are stored as HMAC-SHA256 under `SECRET`, keyed to the address, so a code
 issued for one address never matches another's row, and rotating `SECRET` invalidates the
 ones outstanding. In tests, turn the limits off with `requestLimit: { perEmail: false,
 perIp: false }` (and the same for `verifyLimit`), and give fixed test accounts a known code
 with `generateCode` rather than writing `MagicLinkToken` yourself.
+
+## Password rate limits
+
+The email + password routes are limited through the same limiter and keys as the email codes,
+so a password cannot be guessed online and sign-up cannot be scripted from one address.
+`passwordLimits` sets them; each limit is `[count, windowSeconds]`, or `false` to turn it off:
+
+| `passwordLimits` field | Routes | Default |
+| --- | --- | --- |
+| `signIn` | `/auth/sign-in`, `/auth/sign-in-v2`, and `/auth/change-password` (per signed-in address) | `{ perEmail: [10, 900], perIp: [50, 900] }` |
+| `signUp` | `/auth/sign-up` | `{ perEmail: false, perIp: [10, 3600] }` |
+| `forgot` | `/auth/forgot-password` | `{ perEmail: [5, 900], perIp: [20, 900] }` |
+| `reset` | `/auth/reset-password` (per IP; a reset token names no address) | `{ perEmail: false, perIp: [20, 900] }` |
+
+```ts
+export default defineAuthConfig({
+  passwordLimits: {
+    signIn: { perEmail: [5, 900] }, // the per-IP limit keeps its default
+    signUp: { perIp: [3, 3600] },
+  },
+});
+```
+
+A refused attempt answers the middleware's `429` with `{ error: { kind: "rate_limit" } }`
+and a `Retry-After`, before the password is checked: the right password is refused too until
+the window has room. The per-IP limit is spent first, and an IP over it does not spend the
+address's budget. An address over its sign-in limit is still put through a hash check before
+the `429`, so the refusal takes as long as a wrong password and says nothing about whether
+the address has an account. The address is folded (trimmed, lowercased), so `Ada@Example.com`
+and `ada@example.com` share one budget.
+
+The counters are partitioned by [`rateLimitKey`](#email-codes-sign-up-or-sign-in) like the
+code limits, with the scopes `"sign-in"`, `"sign-up"`, `"forgot"` and `"reset"`. In tests that
+sign in many times, turn the limits off (`passwordLimits: { signIn: { perEmail: false,
+perIp: false } }`).
 
 ## Switching flows off
 
@@ -809,7 +884,47 @@ connections keep working. The `/auth/sign-in/magic-link` page stays while
 `magicLink` and `emailCode.enabled` off it is not mounted (see
 [Views the auth routes render](#views-the-auth-routes-render)).
 `hashPassword` and `verifyPassword` stay available to an app that calls them itself. A value
-that isn't `true` or `false` (say `"false"`) fails the boot.
+that isn't `true`, `false` or a function (say `"false"`) fails the boot; the same holds for
+`verifyEmail` and `emailCode.enabled`.
+
+### Per-request switches
+
+An app that serves several hosts or tenants from one process can decide each flow per
+request. `password`, `magicLink`, `verifyEmail` and `emailCode.enabled` each take a function
+of the request instead of a boolean, and so does an OAuth provider entry's `enabled`:
+
+```typescript
+// app/config/auth.ts
+const isAppHost = (req: HttpRequest<any, any>) => req.headers.get("host") === "app.example.com";
+
+export default defineAuthConfig({
+  // The app's own host signs in by email code only; tenant hosts offer passwords.
+  password: ({ req }) => !isAppHost(req),
+  verifyEmail: ({ req }) => isAppHost(req),
+  magicLink: false,
+  emailCode: { enabled: async ({ req }) => isAppHost(req) || (await tenantSendsEmail(req)) },
+  oauthProviders: {
+    google: { provider: google, enabled: async ({ req }) => await tenantHasGoogle(req) },
+  },
+});
+```
+
+The function is handed `{ req }` and answers `true` or `false` (or a promise of one). Only
+`true` turns the flow on. It is asked on every request the switch guards, before the body is
+read, so keep it cheap or cache what it looks up; a throw fails the request with a 500.
+
+- Off for a request, a flow answers exactly as it does when switched off with `false`: the
+  same 404, before the body is read.
+- An OAuth provider whose `enabled` answers `false` is treated like one whose
+  [`feature`](#a-provider-behind-a-feature-flag) is off: its routes answer 404 and
+  `Auth.oauthProviders()` leaves it out. With both `feature` and `enabled` set, both must be
+  on. Outside a request, a function-gated provider is off.
+- `verifyEmail` off for a request lets password sign-in, forgot/reset and change password find
+  unverified users, and a sign-up on that request stores no verification token (`onSignUp`
+  is handed `""`).
+- A function counts as "may be on" for the [views the auth routes render](#views-the-auth-routes-render):
+  the view must exist, and `/auth/sign-in/magic-link` answers 404 on a request where both
+  `magicLink` and `emailCode.enabled` are off.
 
 ### Views the auth routes render
 
@@ -840,8 +955,8 @@ The starter templates ship all three.
 ## OAuth
 
 Register providers under `oauthProviders`, keyed by the name that appears in the callback
-URL. `GoogleOAuthProvider`, `XOAuthProvider` and `InstagramOAuthProvider` (see
-[Instagram](./instagram.md)) are exported from `gemi/services`:
+URL. `GoogleOAuthProvider`, `GitHubOAuthProvider`, `XOAuthProvider` and
+`InstagramOAuthProvider` (see [Instagram](./instagram.md)) are exported from `gemi/services`:
 
 ```typescript
 import {
@@ -867,6 +982,18 @@ Google's consent URL, e.g. `{ prompt: "select_account" }`). `HOST_NAME` + `redir
 be registered with Google and routed to the callback. It reads `GOOGLE_CLIENT_ID`,
 `GOOGLE_CLIENT_SECRET`, and `HOST_NAME` from the environment by default. `XOAuthProvider` reads
 `X_CLIENT_ID` / `X_SECRET` and takes a `scope` array.
+
+`GitHubOAuthProvider` config: `clientId`, `clientSecret` (default `GITHUB_CLIENT_ID` /
+`GITHUB_CLIENT_SECRET`), `redirectPath` (default `/auth/oauth/github/callback`), `scope`
+(default `read:user user:email`) and `authorizationParams` (e.g. `{ allow_signup: "false" }`).
+It sends the state and a PKCE challenge, and exchanges the code with the secret in the body.
+`providerId` is the account's numeric GitHub id (never the login, which can be renamed and
+taken by someone else). The email is the **primary, verified** address from
+`GET /user/emails`, which also finds an address the user keeps private, reported with
+`emailVerified: true`. Without one (no verified primary address, or `user:email` not
+granted), the profile's public email comes back unverified, which signs into no existing
+user and creates none (`email_not_verified`). Register
+`HOST_NAME` + `redirectPath` as the OAuth app's callback URL.
 
 The framework mounts two view routes per provider automatically:
 
@@ -955,7 +1082,62 @@ return { signInProviders: await Auth.oauthProviders() }; // ["google"] while it 
 ```
 
 A plain provider entry is never gated. An entry that is neither a provider nor
-`{ provider, feature }` fails the boot.
+`{ provider, feature, enabled }` fails the boot. To gate a provider on the request itself
+(the tenant the host names, say), give it `enabled` instead; see
+[Per-request switches](#per-request-switches).
+
+### One provider, many hosts
+
+An app that serves several hosts (tenant subdomains, custom domains), each with an OAuth app of
+its own, gives a built-in provider a `resolve` function. It is asked once per request with the
+request and the origin its client addressed, and answers the client to use there:
+
+```typescript
+export default defineAuthConfig({
+  oauthProviders: {
+    google: new GoogleOAuthProvider({
+      redirectPath: "/auth/oauth/google/callback",
+      resolve: async ({ req, origin }) => {
+        const tenant = await Tenant.forHost(new URL(origin).host);
+        if (!tenant?.googleClientId) return null; // not offered on this host
+        return {
+          clientId: tenant.googleClientId,
+          clientSecret: tenant.googleClientSecret,
+          origin, // the user comes back to the host they started on
+        };
+      },
+    }),
+  },
+});
+```
+
+- The `redirect_uri` is `origin` + `redirectPath`, for the authorization URL and the token
+  exchange alike, so register `https://<each host><redirectPath>` with that host's client.
+- `origin` is the request's public origin: the host `route.domains` routes by (a
+  [`trustProxy`](./domains.md) proxy's forwarded host included), with `X-Forwarded-Proto`'s
+  scheme. Pass it back as `origin`: the round trip's cookie is host-only, so the provider has to
+  send the browser back to the host that started the sign-in.
+- What `resolve` leaves out comes from the static options: `clientId` and `clientSecret` (or
+  the environment), and `HOST_NAME` for `origin`. `resolve: ({ origin }) => ({ origin })` keeps
+  one client and only moves the callback to each host.
+- `null` turns the provider off for the request, like an `enabled` that answers false: its
+  routes answer 404 and `Auth.oauthProviders()` leaves it out. Outside a request a provider
+  with `resolve` is off.
+- An `origin` that is not a bare http(s) origin (`https://example.com`, no path) fails the
+  request.
+- The `redirect_uri` the sign-in started with is kept in the round trip's signed cookie. A
+  callback for which `resolve` now answers another (the tenant's client changed mid sign-in,
+  say) is refused with `redirect_mismatch` before the code is exchanged.
+
+`GoogleOAuthProvider`, `GitHubOAuthProvider`, `XOAuthProvider` and `InstagramOAuthProvider`
+take `resolve`. Without
+it they behave as before: the static client and `HOST_NAME` on every host, and
+`getRedirectUrl` answers synchronously. With it, `getRedirectUrl(req, ctx)` returns a promise.
+
+A custom provider can join in by overriding `protected clientFor(req)` to answer a
+`ResolvedOAuthClient` (`{ clientId, clientSecret, redirectUri }`) or `null`: gemi then asks it
+whether the provider is offered (`isAvailable(req)`) and binds the callback to its
+`redirectUri` (`redirectUriFor(req)`), as for the built-in providers.
 
 ### State and PKCE
 
@@ -1077,6 +1259,7 @@ export default defineAuthConfig({
 | `account_conflict` | The email belongs to a user already linked to a different account at this provider. |
 | `account_exists` | The email belongs to an existing user, and the provider has `linkByEmail = false`. |
 | `signup_disabled` | The identity is not linked to a user, and the provider has `createUsers = false`. |
+| `redirect_mismatch` | The provider's `redirect_uri` for the callback is not the one the sign-in started with (see [One provider, many hosts](#one-provider-many-hosts)). |
 | `unknown_provider` | No provider is registered under this name. |
 
 The `intended_url` cookie is cleared whether the callback succeeds or fails.
@@ -1117,6 +1300,13 @@ racing to sign up or link the same account both try to write the same identity; 
 the other fails on the constraint, and the loser then signs in **only if** the identity now
 resolves — the database error alone is never taken as proof of who the user is. Without the
 constraint the lookups still work, but a race can write two rows for one account.
+
+The same holds for two password sign-ups at once for one address (a double submit): one
+creates the account, and the other is answered the validation error on `email` ("Email
+address already exists") it would have got a moment later, not a 500, with or without an
+invitation (the loser of an invited sign-up fails on consuming the invitation the winner
+used). Only a failed insert or invitation delete is read that way, and only when the user now exists; an `onUserCreated` that throws fails
+the request as before.
 
 `username` is the provider's handle where it has one (X). Google has none, so it is left
 empty; it used to hold the display name.
@@ -1181,8 +1371,11 @@ provider's API on their behalf. gemi keeps the tokens encrypted, refreshes them,
 only on the provider's API.
 
 Register providers under `connections`, keyed by the name used in the URLs and in code.
-`OAuthConnectionProvider` is exported from `gemi/services`, and so is
-`InstagramConnectionProvider`, a ready-made one for Instagram (see [Instagram](./instagram.md)):
+`OAuthConnectionProvider` is exported from `gemi/services`, and so are ready-made ones:
+`InstagramConnectionProvider` (see [Instagram](./instagram.md)), and
+`FacebookConnectionProvider`, `LinkedInConnectionProvider`, `TikTokConnectionProvider`,
+`YouTubeConnectionProvider` and `XConnectionProvider` for publishing (see
+[Social connections](./social-connections.md)):
 
 ```typescript
 import { defineAuthConfig, OAuthConnectionProvider } from "gemi/services";
@@ -1212,7 +1405,9 @@ export default defineAuthConfig({
 | `refreshUrl` | `tokenUrl` | Where refresh tokens are spent, for a provider with a refresh endpoint of its own (Figma's `https://api.figma.com/v1/oauth/refresh`). https only. |
 | `refreshGrantType` | `"refresh_token"` | The `grant_type` sent with a refresh. `false` leaves it out, for a refresh endpoint that documents only `refresh_token` (Figma's). |
 | `revokeUrl` | none | The RFC 7009 revocation endpoint, for `revoke()`. |
+| `revokeTokenHint` | `"refresh_token"` | Which token `revoke()` sends: the refresh token when the connection has one (it ends the whole grant), else the access token. `"access_token"` always sends the access token (TikTok). |
 | `clientId`, `clientSecret` | (required) | The app's credentials at the provider. |
+| `clientIdParam` | `"client_id"` | The parameter that carries `clientId` on the authorization URL and, with `clientAuth: "body"`, in token, refresh and revocation requests. TikTok's is `"client_key"`. |
 | `scopes` | (required) | The scopes to request. |
 | `scopeSeparator` | `" "` | How the scopes are joined on the authorization URL. Some providers want `","`. |
 | `clientAuth` | `"body"` | How the client authenticates to the token, refresh and revocation endpoints: `"body"` sends `client_id`/`client_secret` as form fields, `"basic"` as HTTP Basic credentials (Figma). |
@@ -1234,10 +1429,10 @@ The framework mounts two view routes, both behind the [`auth` middleware](#the-a
 - `/auth/connections/:provider/callback` checks the round trip, exchanges the code, stores the
   connection for the signed-in user, calls `onConnected`, and redirects back.
 
-The provider's redirect back is a navigation another site started, so the browser leaves the
-`SameSite=Strict` session cookie off it. The callback answers that hop with a small same-origin
-page that loads the same URL again (with `?gemi_same_site=1`); that navigation carries the cookie,
-and the callback goes on as the signed-in user. See
+The provider's redirect back is a navigation another site started, so the browser leaves a
+`SameSite=Strict` session cookie (one written before 0.244) off it. The callback answers that
+hop with a small same-origin page that loads the same URL again (with `?gemi_same_site=1`); that
+navigation carries the cookie, and the callback goes on as the signed-in user. See
 [`same-site-bounce`](middleware.md#same-site-bounce--samesitebouncemiddleware).
 
 A "Connect Figma" button is a link. `?redirect=` names the same-origin page to come back to
@@ -1487,7 +1682,7 @@ current user and session.
 | `Auth.intendedUrl(fallback?)` | `string` | The page the current request's `?redirect=` names, if it is a path on this origin; otherwise `fallback`, or `redirectPath`. See [Returning to the intended page](#returning-to-the-intended-page). |
 | `Auth.authenticate(email)` | `Promise<session>` | Programmatically sign a user in — creates the session and sets the cookie. |
 | `Auth.createMagicLink(email)` | `Promise<{ user, email, token, pin } \| {}>` | Mint a magic-link token + PIN (see above). |
-| `Auth.oauthProviders()` | `Promise<string[]>` | The names of the OAuth sign-in providers that are on for this request, in `oauthProviders` order. A provider whose `feature` is off is left out. See [A provider behind a feature flag](#a-provider-behind-a-feature-flag). |
+| `Auth.oauthProviders()` | `Promise<string[]>` | The names of the OAuth sign-in providers that are on for this request, in `oauthProviders` order. A provider whose `feature` is off, or whose `enabled` answers `false`, is left out. See [A provider behind a feature flag](#a-provider-behind-a-feature-flag). |
 
 ```typescript
 import { Auth } from "gemi/facades";
@@ -1713,6 +1908,21 @@ The middleware parameter is a **path only**. Alias arguments are split on `:` an
 rather than redirected to. Put a sign-in page on another origin in `signInPath`, where the
 whole URL survives.
 
+### Lookup errors
+
+Only a session that is not there is "no user": no token, an unknown token, an expired
+session. A lookup that **fails** — the database is down, the pool timed out, the session
+`select` names a column the schema does not have — throws, and the request answers **500**:
+an API route gets `{ error: { kind: "server_error", … } }` (which `useQuery` retries), and a
+page load or navigation gets the error page rather than the sign-in page. `Auth.userOrNull()`
+throws in the same case, so an outage is never served as a signed-out page.
+
+Before 0.180 the default `UserProvider.findSession` caught every error and returned `null`, so
+a database blip signed every request out: a 401 `authentication` to API clients and a redirect
+to sign-in for pages, which a client cannot tell from a session that really ended. A
+`findSession` override should keep to the same rule: return `null` for a missing session, and
+let anything else throw.
+
 ### Returning to the intended page
 
 The redirect carries the page that was asked for, as `?redirect=`:
@@ -1777,3 +1987,51 @@ export default function OauthCallback({ session, redirectTo }) {
 A **magic link** is opened from an email, not from the sign-in page, so it carries no
 `?redirect=` unless your `onMagicLinkCreated` / `onSignUp` hook puts one on the link it
 mails; when it does, `useIntendedUrl()` in the `auth/MagicLinkSignIn` view reads it.
+
+### A session that ends while the page is open
+
+A page load or a navigation to an `auth` route with no session is sent to sign-in. A tab that
+stays open past the session's end gets no navigation, though: its `/api` queries and mutations
+are refused with a 401 `authentication`, a query keeps the data it had next to its `error`, and
+a mutation hands the error to its caller. Nothing sends the user anywhere, unless the app asks
+for it with `onAuthenticationError` on `init()`:
+
+```tsx
+// app/client.tsx
+import { init } from "gemi/client";
+
+init(RootLayout, { onAuthenticationError: "redirect" });
+```
+
+- **Confirmed first.** A 401 alone is not proof that the session ended, so a second after the
+  refusal gemi asks `/auth/me` once, uncached. Only when that is refused as well does it act.
+  When `/auth/me` still has a user — or gives no clear answer (a 5xx, no connection) — the
+  failed queries are fetched again and nothing else happens. A page gets at most two such
+  checks, so a route refused for a reason `/auth/me` does not share cannot loop.
+- **Once per incident.** However many queries fail together, there is one check and one call.
+  The next page is a new incident.
+- **Only `authentication`.** `authorization` and `permission` refusals (a signed-in user who may
+  not do this, 401 or 403) are never reported; they reach the query or the caller as before.
+  Neither is a refusal of `/auth/me` itself, which is how `useUser()` on a public page learns
+  that nobody is signed in.
+- **`"redirect"`** replaces the page with the sign-in page, through the router, carrying the
+  page on screen as `?redirect=` — the parameter `Auth.intendedUrl()` and `useIntendedUrl()`
+  read. The sign-in path is the one the server refused with: `auth.signInPath`, or the route's
+  own from `"auth:/admin/sign-in"`; the server sends it in an `x-gemi-sign-in` header. A
+  sign-in page on another origin gets a full load, with the path only, as the server's own
+  redirect does. The sign-in page itself is never sent to itself.
+- **A function** is called instead, with `{ source, path, error, signInUrl, redirect }`, and
+  decides: show a "your session has expired" prompt (which keeps unsaved input on the page),
+  clear local state, or call `redirect()`:
+
+```tsx
+init(RootLayout, {
+  onAuthenticationError: ({ signInUrl, redirect }) => {
+    if (hasUnsavedChanges()) showSessionExpiredBanner(signInUrl);
+    else redirect();
+  },
+});
+```
+
+A mutation's caller still gets its error, unchanged (`isAuthenticationError(error)` is true),
+before the check runs, so code that already handles it keeps working.

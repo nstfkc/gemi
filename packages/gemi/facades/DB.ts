@@ -5,10 +5,15 @@ import type { Dialect } from "../database/dialect";
 import type { DatabaseSchema } from "../database/introspect/types";
 import { app } from "../foundation/app";
 import {
+  applyTransactionSettings,
   assertConnectionUsable,
   currentConnectionName,
+  currentSettings,
   currentTransaction,
+  noteFailedStatement,
   runOnConnection,
+  runWithSettings,
+  type SessionSettingValue,
   withTransaction,
 } from "../orm/context";
 import { dialectFor } from "../orm/dialect";
@@ -175,10 +180,12 @@ export class ConnectionQueries {
   // caller won the compare-and-swap and 0 means it lost, and an API that
   // discarded it could not express that at all.
   //
-  // **Where the number comes from.** Bun puts it on `count`, and leaves
-  // `affectedRows` null — measured on both dialects rather than read from a
-  // changelog, for `update`, `delete`, `insert`, a statement matching nothing,
-  // and one with `returning`.
+  // **Where the number comes from.** Bun puts it on `count` — measured on both
+  // dialects rather than read from a changelog, for `update`, `delete`,
+  // `insert`, a statement matching nothing, and one with `returning`, on Bun
+  // 1.3 and 1.4. `affectedRows` is not used: it was null on both dialects up to
+  // Bun 1.4.3, and from 1.4.4 it carries the same number (and 0 for a
+  // `select`).
   //
   // `result.count` on what is otherwise an *array* reads like a bug, so: Bun
   // returns an array with `count`, `command` and `lastInsertRowid` hung off it,
@@ -229,6 +236,8 @@ export class ConnectionQueries {
       {
         slowTransactionThreshold: connection.config.slowTransactionThreshold,
         connection: name,
+        // Queued per pool on SQLite, like `Model.transaction` (#1362).
+        dialect: connection.dialect,
       },
     );
   }
@@ -284,12 +293,16 @@ export class ConnectionQueries {
         connection.sql,
         async (tx) => {
           for (const statement of statements) await tx.unsafe(statement);
+          // After them: SET TRANSACTION has to be the first statement.
+          await applyTransactionSettings();
           const value = await runOnConnection(name, () => fn(tx));
           throw new ReadOnlyRollback(value);
         },
         {
           slowTransactionThreshold: connection.config.slowTransactionThreshold,
           connection: name,
+          dialect: connection.dialect,
+          deferSettings: true,
         },
       );
     } catch (error) {
@@ -326,6 +339,26 @@ export class ConnectionQueries {
     return introspect(this.handle() ?? db.sql, db.dialect);
   }
 
+  /**
+   * Runs `fn` with Postgres session settings (#1158), for row-level security
+   * policies that read `current_setting('app.tenant_id', true)`. Every
+   * transaction opened inside starts with `set_config(name, value, true)` for
+   * each, and so does a single ORM call or `DB.query` outside a transaction,
+   * which gets a transaction of its own for it. Postgres only.
+   */
+  async withSettings<T>(
+    settings: Record<string, SessionSettingValue>,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const connection = this.connection();
+    if (connection.dialect !== "postgres") {
+      throw new Error(
+        `DB.withSettings is supported on Postgres only, and the "${connection.name}" connection is ${connection.dialect}.`,
+      );
+    }
+    return runWithSettings(settings, fn);
+  }
+
   private run(fragment: SqlFragment, operation: string) {
     const db = this.connection();
     // Per call, never captured: the same rule `Model.$exec` follows, and what
@@ -335,7 +368,22 @@ export class ConnectionQueries {
       dialectFor(db.dialect),
       operation,
     );
-    return (this.handle() ?? db.sql).unsafe(text, values);
+    const handle = this.handle();
+    // Outside a transaction, inside `withSettings` (#1158): a transaction of
+    // its own, so the statement runs with the settings applied.
+    if (handle === undefined && currentSettings()) {
+      const name = this.name;
+      return withTransaction(
+        db.sql,
+        (tx) => runOnConnection(name, () => tx.unsafe(text, values)),
+        { slowTransactionThreshold: db.config.slowTransactionThreshold, connection: name, dialect: db.dialect },
+      );
+    }
+    if (handle === undefined) return db.sql.unsafe(text, values);
+    return handle.unsafe(text, values).catch((error: unknown) => {
+      noteFailedStatement(handle);
+      throw error;
+    });
   }
 
   /**
@@ -434,6 +482,16 @@ export class DB extends Facade {
   // `User.create` inside this joins it. See `ConnectionQueries.transaction`.
   static transaction<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
     return ambient.transaction(fn);
+  }
+
+  // Runs the callback with Postgres session settings (`set_config`) applied to
+  // every transaction inside it, and to single statements outside one: row-level
+  // security. See `ConnectionQueries.withSettings`.
+  static withSettings<T>(
+    settings: Record<string, SessionSettingValue>,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    return ambient.withSettings(settings, fn);
   }
 
   // Runs the callback in a read-only transaction on the ambient connection

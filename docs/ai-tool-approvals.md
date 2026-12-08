@@ -64,16 +64,71 @@ export const executeWrite = AgentTool.create({
 
 ```tsx
 // The page: the preview is on the pending call.
-{chat.pending.map((call) => (
-  <WriteApproval key={call.toolCallId} preview={call.preview} onAnswer={(ok) => chat.approve(call.toolCallId, ok)} />
-))}
+{chat.pending.map((call) =>
+  call.name === "executeWrite" ? (
+    // call.preview is { sql: string; affectedRows: number; sample: ... } | undefined
+    <WriteApproval key={call.toolCallId} preview={call.preview} onAnswer={(ok) => chat.approve(call.toolCallId, ok)} />
+  ) : null,
+)}
 ```
 
 - **When it runs.** Once for each call that goes pending, after the input is validated and `requiresApproval` said to ask, with the same `input` and `ctx` (`ToolApprovalContext`) as a `requiresApproval` function. Not for a call that runs without asking, and not under `onPending: "deny"`.
 - **Where it goes.** The value is the pending call's `preview`: on the `awaiting-input` frame, in `useChat`'s `pending`, and in the stored `AgentMessage.pending`, so it is still there after a reload. It is sent and stored as JSON (a `Date` becomes its ISO string). `undefined` means no preview.
+- **Its type.** `preview` is typed by what the tool's `approvalPreview` returns (awaited), the way `input` is typed by its schema: narrow the pending call on `name` and `preview` needs no cast. In the browser (`useChat`, `readThread`) it is typed in its JSON form, as it arrives: a `Date` is a `string`, `undefined` members are optional or gone, and `toJSON` is honoured (see [Tool data in the browser is JSON](#tool-data-in-the-browser-is-json)). A tool without `approvalPreview` has `preview?: never`. A hand-written `ToolShapes` map types it from an optional `preview` member of each tool, and as `unknown` without one. Return one type, sync or async: a function declared as returning `A | Promise<B>` infers `B` from the promise and then fails against `A`. With type arguments written out (`AgentTool.create<Name, Input, Output, Progress, Ctx>`), pass the preview type as the sixth, or `preview` is typed `never`.
 - **Display only.** The signature covers the input, not the preview, so approving approves the call. The data can change between the preview and the click: `execute` should re-check what it relies on, for example that the write still changes the number of rows the preview showed.
 - **A preview that throws**, or runs past the tool's `timeoutMs`, is logged, and the call is still asked, without `preview`.
 - It needs `requiresApproval` (`true` or a function), and is refused on client tools.
+
+### Tool data in the browser is JSON
+
+Everything a tool hands the browser travels as JSON: a pending call's `preview`, a result's `output`, and what a generator tool yields (`progress`). So the client types them as `Jsonify<T>` of the server's type, which is what `JSON.parse(JSON.stringify(value))` gives:
+
+```ts
+approvalPreview: async ({ userId }) => ({ userId, expiresAt: new Date(), note: undefined as string | undefined }),
+
+// In the browser, on chat.pending, narrowed to this tool:
+// call.preview is { userId: string; expiresAt: string; note?: string } | undefined
+new Date(call.preview.expiresAt); // parse it back where a Date is needed
+```
+
+- A `Date`, or anything with a `toJSON()`, is what `toJSON()` returns (`string` for a `Date`). A member whose `toJSON()` may answer `undefined` is optional, and gone when it always does.
+- Object members that are `undefined`, functions or symbols are dropped; a member that may be `undefined` (or is `void`) is optional. In arrays they are `null`.
+- At the top level `undefined` stays: a tool returning `Foo | undefined` is `Jsonify<Foo> | undefined` in the browser, and one returning nothing (`void`) is `undefined`.
+- Class instances are read as their public members, getters included. At run time only own enumerable properties are written (an `Error` arrives as `{}`), so give such a type a `toJSON` if it crosses.
+- `Map` and `Set` arrive as `{}`, and a `bigint` cannot be sent (`never`).
+- A type that is JSON already is unchanged, so most tools see no difference.
+- This applies to `useChat` (`messages`, `pending`, `onToolResult`, `onToolProgress`, `initialMessages`, `initialPending`), to the route's `AgentRouteRPC` tools and to `readThread`. `input` is left as its schema types it. Server-side code (hooks, `ToolShapesOf`, `AgentToolShapes`) keeps the tool's own types, since it gets the values themselves.
+- Every thread store hands back JSON: the database store parses what it stored, and `MemoryAgentStore` stores a JSON copy of each message, so `readThread` returns the same thing in dev and tests as in production.
+- `Jsonify` and `JsonToolShapes` are exported from `gemi/ai` and `gemi/ai/client` for code that types the same data by hand. A component that takes a preview or an output as a prop types it as the client form, for example `preview: Jsonify<WritePreview>`, or reads it off `chat.pending`.
+
+## While the answer is sent
+
+`useChat` keeps a call in `pending` until the server takes the answer, so a request that fails does not lose the question:
+
+```tsx
+{chat.pending.map((call) => (
+  <ApprovalCard
+    key={call.toolCallId}
+    call={call}
+    disabled={call.answering}
+    onAnswer={(ok) => chat.approve(call.toolCallId, ok)}
+  />
+))}
+{chat.error && <p>{chat.error.message}. Try again.</p>}
+```
+
+- **One reply, several questions** (#1380). When a reply asks two things (two approvals, an approval and a form), each card stays open until it is answered. Answering one carries the reply on (the model sees that answer and is told the other is still waiting on the user) and leaves the other card in `pending`, to answer later, in any order. Answering both in the same tick sends them as one turn, as before. To close the rest, answer them (`approve(id, false)`) or send a new message, which refuses every open card as before.
+- **While the request is in flight**, the answered call has `answering: true` (plus the other questions of the same sub-agent run, if it came from one: that run's tool is re-entered once). The reply's other cards stay answerable. `status` stays `awaiting-input` while any card is held, a reply streaming included.
+- **Questions of other turns** (parallel turns, `ifBusy: "parallel"`) are not touched: each call carries the `turn` that asked it, and answering one turn's question leaves another turn's card as it is, to answer in any order. An answer given while another turn's answer streams goes out beside it (`ifBusy: "parallel"`), without cutting it. A failed run (`error`) keeps other turns' cards too. Calls without a `turn` (from an older server) settle together.
+- **When the server takes it** (a 2xx), the calls leave `pending` and the stream shows what happened to them, as before.
+- **When it fails** (a network error or a non-2xx), the calls are back to plain pending (`answering` absent), the failure is in `error` and `onError`, and calling `approve`/`answer` again sends the answer again, including from inside `onError`. No thread re-read or remount is needed. Since the calls are back, `status` is `awaiting-input`, not `"error"`: show the retry message from `chat.error`, not from `status === "error"`.
+- **When the server took it and the stream then fails** (the connection drops after the 2xx), the answered calls stay gone: the server has the answer and the run goes on there (`reattach` picks it up). `error` is set, and `status` is `"error"` unless other cards are still held.
+- **The same answer again while it is in flight** (a double click) sends nothing and resolves with the request already going out.
+- **Another card answered while an earlier answer is going out or its reply streams** waits in the chat until that reply ends, then goes out with the history it left (#1380). It keeps `answering: true` meanwhile, also when the running reply asks something new and its `awaiting-input` frame restates the card. A second click on it is the answer already waiting, `stop()` puts it back to plain pending without sending it, and a new message sent meanwhile settles it: only cards still held and still marked go out. Nothing on the server overlaps and nothing is cut, in a stateless chat too. An answer to another turn's card doesn't wait: it goes out beside (#1355).
+- **The same card answered the other way while it is in flight** is not sent. It is reported like an answer to a call the chat no longer holds: `error` and `onError` get `invalid_tool_result` with that `toolCallId`. Disabling a card while `call.answering` avoids it.
+- Answers given in the same tick still go out as one turn, and the same call answered twice in that tick is sent once, with the first answer.
+- **`stop()`** while an answer is in flight puts the calls back to plain pending. If the answer had reached the server, answering again is refused like any stale answer (`invalid_tool_result`).
+- `answering` is client state: `initialPending` drops it, so a `pending` persisted mid-request does not mount stuck. The type is `ChatPendingToolCall` (from `gemi/ai/client`), a `PendingToolCall` with an optional `answering`.
 
 ## Who approved a call
 
@@ -103,6 +158,25 @@ hooks = defineAgentHooks({
 });
 ```
 
+## Not asking again after a refusal
+
+A model that is refused often asks for the same call again a step later. With `rememberDenials`, the run remembers what the user refused and answers a repeat itself:
+
+```ts
+const agent = Agent.create({
+  name: "editor",
+  provider,
+  tools: [publishPage],
+  rememberDenials: true,
+});
+```
+
+- **`true`** matches a later call of the same tool with the same input (as the tool's schema parsed it, whatever the key order). **`"name"`** matches any later call of the same tool. **`false`** (the default) asks every time.
+- A matching call is not asked: it gets a `denied` result with `cause: "denied-earlier"` and the earlier refusal's `reason`, and the model is told the user already declined it. It has no `approval` record, since nobody answered it.
+- A tool's own `rememberDenials` wins over the agent's, so `rememberDenials: false` on one tool keeps it asking.
+- The memory lasts for the run, which is one turn: the refusal arrives on the turn that answers the approval, and a repeat in that turn is refused. The user's next message starts a new run that asks again.
+- The run lists its refusals as `run.denials`, and the controller's hooks read them as `ctx.denials` (`{ toolCallId, name, input, approval }` each), whatever the setting.
+
 ## Through the MCP registry
 
 A native tool registered with `fromTool` keeps its function:
@@ -131,6 +205,7 @@ const chat = useChat("/chat", { threadId, initialMessages });
 // and chat.approve(call.toolCallId, true) answers it.
 ```
 
+- `readThread` answers the messages typed by the controller's agent, in their JSON form (`AgentMessage<JsonToolShapes<AgentToolShapes<typeof agent>>>[]`, also spelled `ThreadMessage<typeof agent>[]`), which is what the route's `initialMessages` takes, so no cast is needed. A controller that picks its agent per request is typed by `A`, the agent it is declared with; declare the widest one. Like any typed message, it is not an untyped `AgentMessage[]`, and it does not fit a route whose agent has fewer tools; a controller whose agent is not known (`AgentController`) answers `AgentMessage<any>[]`.
 - `useChat` starts with the calls that are still open in `initialMessages`, and `setMessages` takes them from the messages it is given, so a re-read thread also drops a question another tab answered. `openPending(messages)` (from `gemi/ai/client`) is the same read for code outside the hook.
 - A call that has a result since (answered, refused by a later turn, closed as `interrupted`) is not handed back, and the turn that answers or refuses the calls takes them off the message.
 - The signatures are bound to the turn's owner (`runOwner`). Anyone else holding the thread sees the question but cannot answer it.

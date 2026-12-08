@@ -3,6 +3,8 @@ import {
   ISLAND_SLOT_ATTRIBUTE,
   ISLAND_SLOT_TAG,
   ISLAND_SLOT_TEMPLATE_ATTRIBUTE,
+  islandI18nPayload,
+  islandQueriesPayload,
   type StaticRenderCollector,
 } from "../../client/islands";
 import { htmlSafeJson } from "./streamQueryInjection";
@@ -25,6 +27,20 @@ export type IslandResolver = (moduleKey: string) => IslandAsset | undefined;
 
 /** The id of the JSON block the loader reads its island table from. */
 export const ISLAND_DATA_ID = "gemi-islands";
+
+/**
+ * The id of the JSON block with the page's i18n for its islands (#1095): the
+ * locale, zone and the dictionaries islands read. Only on a page whose
+ * islands read any of it. Its id is also in `ISLAND_HYDRATE_SOURCE`.
+ */
+export const ISLAND_I18N_DATA_ID = "gemi-island-i18n";
+
+/**
+ * The id of the JSON block with the prefetched queries the page's islands
+ * read on the server (#1155), as `{ path: { variantKey: data } }`. Only on a
+ * page whose islands read one. Its id is also in `ISLAND_HYDRATE_SOURCE`.
+ */
+export const ISLAND_QUERIES_DATA_ID = "gemi-island-queries";
 
 /**
  * `'sha256-…'` for the production island loader, ready to put in a
@@ -104,10 +120,20 @@ export interface DocumentScript {
  * Without a resolver (a test rendering through `app.fetch`), no island table
  * is injected and nothing is logged.
  *
+ * When islands read the page's i18n (`useDictionary`, `useFormatter`), the
+ * locale, zone and the dictionaries they read go next to the table, so they
+ * hydrate with the strings they rendered without fetching them (#1095).
+ * Likewise the prefetched queries islands read (#1155): their data goes in
+ * its own block, so their `useQuery` hydrates without refetching.
+ *
  * A `script` (`.static({ script })`) is inlined at the end of the head as a
  * module script, whatever else the page has. The navigation runtime leaves
  * the head's scripts alone when it swaps a page in, so it runs once per
  * document.
+ *
+ * `inlineScripts`, when given, receives the text of each inline script added
+ * that the browser runs (not the JSON blocks), so a strict CSP can allow them
+ * by hash (#1195).
  */
 export function injectIslands(
   html: string,
@@ -116,6 +142,7 @@ export function injectIslands(
   dev: boolean,
   navigation?: StaticNavigationMarker,
   script?: DocumentScript,
+  inlineScripts?: string[],
 ): string {
   const preloads = new Set<string>();
   let entries: ({ s: string; e: string; l: string } | null)[] = [];
@@ -146,6 +173,8 @@ export function injectIslands(
     ? `<script type="module" ${DOCUMENT_SCRIPT_ATTRIBUTE}="${attr(script.name)}">${script.source}</script>`
     : "";
 
+  if (script) inlineScripts?.push(script.source);
+
   if (!hasIslands && !navigation) {
     return insertBefore(html, "</head>", documentScript, false);
   }
@@ -160,10 +189,21 @@ export function injectIslands(
     [...preloads].map((href) => `<link rel="modulepreload" href="${attr(href)}"/>`).join("") +
     documentScript;
   const source = navigation ? STATIC_NAVIGATION_SOURCE : ISLAND_LOADER_SOURCE;
+  const runtime = dev ? DEV_PREAMBLE + source : source;
+  inlineScripts?.push(runtime);
+  const i18n = hasIslands ? islandI18nPayload(collector) : undefined;
+  const queries = hasIslands ? islandQueriesPayload(collector) : undefined;
   const body =
     (hasIslands
       ? `<script type="application/json" id="${ISLAND_DATA_ID}">${htmlSafeJson({ i: entries })}</script>`
-      : "") + `<script type="module">${dev ? DEV_PREAMBLE + source : source}</script>`;
+      : "") +
+    (i18n
+      ? `<script type="application/json" id="${ISLAND_I18N_DATA_ID}">${htmlSafeJson(i18n)}</script>`
+      : "") +
+    (queries
+      ? `<script type="application/json" id="${ISLAND_QUERIES_DATA_ID}">${htmlSafeJson(queries)}</script>`
+      : "") +
+    `<script type="module">${runtime}</script>`;
 
   return insertBefore(insertBefore(html, "</head>", head, false), "</body>", body, true);
 }

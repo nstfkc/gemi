@@ -4,13 +4,14 @@ import { canonicalize, purposeKey } from "../../../ai/signing";
 import { MemoryNonceStore, type NonceStore } from "../../../ai/store/Nonces";
 import type { FeatureKey } from "../../../client/rpc";
 import { HttpRequest } from "../../../http/HttpRequest";
-import { clientIp } from "../../../http/RateLimitMiddleware";
+import { clientAddress } from "../../../http/RateLimitMiddleware";
 import type { ProgressUpdate } from "../../../http/modelOriginated";
 import { RequestContext } from "../../../http/requestContext";
 import {
   McpCallRefusedError,
   McpToolError,
   type McpCaller,
+  type McpImageContent,
   type McpRegistry,
   type McpRemotePrincipal,
   type McpToolDescriptor,
@@ -18,8 +19,8 @@ import {
 import { bearerToken, type McpCallerResolver, type McpResolveContext } from "./callers";
 import { overBudget } from "./limits";
 import {
+  checkModernHeaders,
   classify,
-  decodeHeaderValue,
   ErrorCode,
   errorResponse,
   isObject,
@@ -28,7 +29,6 @@ import {
   META_CLIENT_CAPABILITIES,
   META_PROTOCOL_VERSION,
   META_SERVER_INFO,
-  MODERN_VERSIONS,
   SUPPORTED_VERSIONS,
   toolJson,
   type JsonRpcId,
@@ -76,6 +76,16 @@ export type McpRemoteHttpConfig = {
    * `enabled`.
    */
   url?: string;
+  /**
+   * Other hosts (`host[:port]`) the endpoint answers on, besides `url`'s.
+   * For a proxy in front that rewrites `Host` — a tunnel run as
+   * `ngrok http 5192 --host-header=localhost:5192`, say — so the app sees
+   * `localhost:5192` while clients address the public name. `url` stays the
+   * public URL: it is what the OAuth metadata, the `resource` and every
+   * endpoint URL advertise. Name only hosts that reach this app; any other
+   * still falls through to the app's own routes (DNS rebinding).
+   */
+  hosts?: readonly string[];
   /**
    * Who may call: tried in order, and at least one is required — the boot is
    * refused without one, since an endpoint that resolves nobody would be
@@ -277,6 +287,8 @@ export class McpHttpServer {
   private readonly resolvers: McpCallerResolver[];
   private readonly context: McpResolveContext;
   private readonly allowedOrigins: Set<string>;
+  /** The hosts the endpoint answers on: `url`'s and `hosts`. */
+  private readonly hosts: Set<string>;
   private readonly rateLimit: { limit: number; window: number } | false;
   private readonly maxBodyBytes: number;
   private readonly serverInfo: { name: string; version: string };
@@ -332,6 +344,15 @@ export class McpHttpServer {
       }),
     );
     this.allowedOrigins.add(this.endpoint.origin);
+    this.hosts = new Set([this.endpoint.host]);
+    for (const host of config.hosts ?? []) {
+      let parsed: URL | null = null;
+      try {
+        parsed = typeof host === "string" && host !== "" && !/[/?#@\\\s]/.test(host) ? new URL(`http://${host}`) : null;
+      } catch {}
+      if (!parsed) throw new Error(`route.mcp.remote.hosts: "${String(host)}" is not a host (host[:port]).`);
+      this.hosts.add(parsed.host);
+    }
     this.rateLimit = config.rateLimit === false ? false : (config.rateLimit ?? DEFAULT_RATE_LIMIT);
     this.maxBodyBytes =
       config.maxBodyBytes ?? Math.ceil(registry.maxFileBytes * 1.4) + 1024 * 1024;
@@ -365,13 +386,13 @@ export class McpHttpServer {
    * Answers a request that is the endpoint's, or one of its resolvers' (OAuth
    * metadata and endpoints), and `null` for anything else.
    *
-   * Only on the configured host. The name a client used is compared, not
+   * Only on the configured hosts. The name a client used is compared, not
    * trusted: a DNS-rebinding page reaches this server under its own host name,
    * and is answered by the app's ordinary routes, never by this.
    */
   async handle(req: Request): Promise<Response | null> {
     const url = new URL(req.url);
-    if (url.host !== this.endpoint.host) return null;
+    if (!this.hosts.has(url.host)) return null;
     if (this.feature !== undefined) {
       // Only for a path the endpoint or its resolvers can own, so the app's
       // own pages never pay for the evaluation (#885).
@@ -513,7 +534,7 @@ export class McpHttpServer {
     const meta = isObject(params._meta) ? params._meta : {};
 
     if (typeof meta[META_PROTOCOL_VERSION] === "string") {
-      this.checkModernHeaders(req, message, meta[META_PROTOCOL_VERSION] as string);
+      checkModernHeaders(req, message, meta[META_PROTOCOL_VERSION] as string);
       if (incoming.kind === "notification") return new Response(null, { status: 202 });
       return await this.respond(message as Call["message"], async (stream, signal) =>
         this.modern({
@@ -682,38 +703,6 @@ export class McpHttpServer {
     return { id, state };
   }
 
-  private checkModernHeaders(req: Request, message: JsonRpcRequest, version: string) {
-    if (!(MODERN_VERSIONS as readonly string[]).includes(version)) {
-      throw new JsonRpcError(
-        ErrorCode.UnsupportedProtocolVersion,
-        "Unsupported protocol version",
-        { supported: SUPPORTED_VERSIONS, requested: version },
-        400,
-      );
-    }
-    const mismatch = (what: string) =>
-      new JsonRpcError(ErrorCode.HeaderMismatch, `Header mismatch: ${what}`, undefined, 400);
-    if (req.headers.get("mcp-protocol-version") !== version) {
-      throw mismatch("MCP-Protocol-Version does not match the protocol version in _meta.");
-    }
-    if (req.headers.get("mcp-method") !== message.method) {
-      throw mismatch("Mcp-Method does not match the method.");
-    }
-    const params = message.params ?? {};
-    const named =
-      message.method === "tools/call" || message.method === "prompts/get"
-        ? params.name
-        : message.method === "resources/read"
-          ? params.uri
-          : undefined;
-    if (named !== undefined) {
-      const header = req.headers.get("mcp-name");
-      if (header === null || decodeHeaderValue(header) !== named) {
-        throw mismatch("Mcp-Name does not match the request's name.");
-      }
-    }
-  }
-
   // --- tools/call ------------------------------------------------------------
 
   private async callTool(call: Call): Promise<unknown> {
@@ -812,11 +801,13 @@ export class McpHttpServer {
     }
 
     const progress = progressSink(call);
+    const images: McpImageContent[] = [];
     let value: unknown;
     try {
       value = await this.registry.execute(caller, name, args, undefined, {
         approved: audit.approved,
         signal: call.signal,
+        images: (image) => images.push(image),
         ...(progress ? { progress } : {}),
       });
     } catch (error) {
@@ -843,8 +834,11 @@ export class McpHttpServer {
     const text = typeof value === "string" ? value : JSON.stringify(value ?? null);
     const structured =
       tool.outputSchema && (call.era.modern || isObject(value)) ? { structuredContent: value } : {};
+    // The images a native tool showed follow its text (#1293). A tool that
+    // answers nothing but images is answered with them alone.
+    const content = [...(images.length > 0 && value === null ? [] : [{ type: "text", text }]), ...images];
     audit.outcome = "ok";
-    return this.toolResult(call, { content: [{ type: "text", text }], ...structured, isError: false });
+    return this.toolResult(call, { content, ...structured, isError: false });
   }
 
   private toolResult(call: Call, result: Record<string, unknown>) {
@@ -1055,7 +1049,7 @@ export class McpHttpServer {
    * the budget keeps a flood of them from becoming one.
    */
   private async failedAttempt(req: Request): Promise<Response | null> {
-    const address = clientIp(new HttpRequest(req, {}, "api", this.endpoint.pathname));
+    const address = clientAddress(new HttpRequest(req, {}, "api", this.endpoint.pathname));
     const retryAfter = await overBudget(`mcp-auth-failed:${address}`, FAILED_AUTH_BUDGET);
     return retryAfter === null ? null : tooManyRequests(retryAfter);
   }

@@ -1,6 +1,6 @@
 {
   "name": "gemi",
-  "version": "0.168.0",
+  "version": "0.260.0",
   "private": false,
   "license": "MIT",
   "author": "Enes Tufekci <enes@gemijs.dev>",
@@ -25,6 +25,7 @@
     "./ai": "./ai/index.ts",
     "./ai/client": "./ai/client/index.ts",
     "./ai/voice": "./ai/voice/index.ts",
+    "./ai/testing": "./ai/testing/index.ts",
     "./testing": "./testing/index.ts",
     "./app": "./app/index.ts",
     "./facades": "./facades/index.ts",
@@ -55,7 +56,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.browser.json && tsc --noEmit -p ide/typescript-plugin/tsconfig.json",
     "build": "NODE_ENV=production bun run build:core && bun run build:bin && bun run build:types && bun run build:client && bun run build:plugin && bun run build:ts-plugin && bun run build:client-types && bun run build:augmentation",
     "build:core": "bun ./scripts/build.ts",
-    "build:bin": "bun build --outdir=./dist/bin --target=bun --external=vite --external=react-dom --external=react/jsx-runtime --external=bun --external=sharp --external=@azure/storage-blob --external=typescript --sourcemap ./bin/gemi.ts ./bin/orm-generator.ts && bun ./scripts/prepare-bin.ts",
+    "build:bin": "bun build --outdir=./dist/bin --target=bun --external=vite --external=react-dom --external=react/jsx-runtime --external=bun --external=sharp --external=@azure/storage-blob --external=@azure/communication-email --external=@azure/identity --external=typescript --sourcemap ./bin/gemi.ts ./bin/orm-generator.ts && bun ./scripts/prepare-bin.ts",
     "build:client": "rm -rf dist/client dist/testing dist/ai/client dist/ai/voice dist/chunks && vite build -c vite.client.config.mts",
     "build:plugin": "vite build -c vite.plugin.config.mts",
     "build:ts-plugin": "bun ./scripts/build-ts-plugin.ts",
@@ -63,10 +64,10 @@
     "build:client-types": "tsc -p tsconfig.browser.json",
     "test": "bun --bun x vitest",
     "test:types": "vitest run --typecheck.only",
-    "test:live": "bun --bun x vitest run ai/live",
+    "test:live": "GEMI_AI_LIVE=1 bun --bun x vitest run ai/live",
     "test:packaging": "bun --bun x vitest run --config vitest.packaging.config.ts",
     "build:publish": "bun scripts/build-publish.ts",
-    "prepublishOnly": "echo 'Do not publish from this directory \u2014 its exports point at TS source. Run: bun run build:publish, then publish from .publish/' && exit 1",
+    "prepublishOnly": "echo 'Do not publish from this directory — its exports point at TS source. Run: bun run build:publish, then publish from .publish/' && exit 1",
     "build:augmentation": "bun ./scripts/wire-augmentation.ts"
   },
   "dependencies": {
@@ -98,24 +99,34 @@
     "@types/react": "^19.0.2",
     "@types/react-dom": "^19.0.2",
     "eslint": "^8.57.0",
+    "happy-dom": "^21.0.4",
     "jsdom": "^30.0.1",
     "oxlint": "^1.39.0",
     "postgres": "^3.4.5",
     "react": "19.2.3",
     "react-dom": "19.2.3",
+    "sharp": "^0.35.5",
     "typescript": "^5.7.3",
     "vitest": "^4.0.0"
   },
   "peerDependencies": {
+    "@azure/communication-email": "^1.1.0",
+    "@azure/identity": "^4.0.0",
     "@azure/storage-blob": "^12.28.0",
     "react": ">=19",
     "react-dom": ">=19",
-    "sharp": "^0.34.2",
+    "sharp": "^0.34.2 || ^0.35.5",
     "typescript": ">=5",
     "vite": "^8.0.0",
     "postgres": "^3.4.0"
   },
   "peerDependenciesMeta": {
+    "@azure/communication-email": {
+      "optional": true
+    },
+    "@azure/identity": {
+      "optional": true
+    },
     "@azure/storage-blob": {
       "optional": true
     },

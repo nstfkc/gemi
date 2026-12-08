@@ -76,12 +76,39 @@ export function addUsage(total: Usage, next: Usage | undefined): Usage {
       merged[key] = (total[key] ?? 0) + (next[key] ?? 0);
     }
   }
+  // A cost unknown on either side makes the sum unknown; a side that was
+  // never priced (absent) adds nothing (#1146).
+  const cost = addCost(total.costUsd, next.costUsd);
+  if (cost !== undefined) merged.costUsd = cost;
   return merged;
+}
+
+/**
+ * `usage` without `costUsd`: what reaches a client frame or a stored message.
+ * The cost is the app's to show or not (#1146), so it stays on the server.
+ */
+export function withoutCost(usage: Usage): Usage;
+export function withoutCost(usage: Usage | undefined): Usage | undefined;
+export function withoutCost(usage: Usage | undefined): Usage | undefined {
+  if (!usage || !("costUsd" in usage)) return usage;
+  const { costUsd: _cost, ...rest } = usage;
+  return rest;
+}
+
+/** Two `Usage.costUsd` values summed: `null` wins, absent adds nothing. */
+export function addCost(
+  total: number | null | undefined,
+  next: number | null | undefined,
+): number | null | undefined {
+  if (total === null || next === null) return null;
+  if (total === undefined && next === undefined) return undefined;
+  return (total ?? 0) + (next ?? 0);
 }
 
 const USAGE_BREAKDOWNS = [
   "reasoningTokens",
   "cachedInputTokens",
+  "cacheWriteInputTokens",
   "imageInputTokens",
   "imageOutputTokens",
   "audioInputTokens",
@@ -247,14 +274,27 @@ export function appendText(message: AgentMessage, type: "text" | "reasoning", de
  * UI renders, and a provider that reports no item id (Azure does not always)
  * should still show its thinking. It just cannot be echoed back, which is the
  * bargain `reasoningItem` already documents.
+ *
+ * `providerMetadata` (#477) arrives on a part's last delta and closes it: a
+ * part that has it is not joined again, so two thinking blocks with no id
+ * (Anthropic's have none) stay two parts, each with its own signature.
  */
-export function appendReasoning(message: AgentMessage, id: string | undefined, delta: string) {
+export function appendReasoning(
+  message: AgentMessage,
+  id: string | undefined,
+  delta: string,
+  providerMetadata?: Record<string, unknown>,
+) {
   const last = message.content[message.content.length - 1];
-  if (last && last.type === "reasoning" && last.id === id) {
+  if (last && last.type === "reasoning" && last.id === id && !last.providerMetadata) {
     last.text = (last.text ?? "") + delta;
+    if (providerMetadata) last.providerMetadata = providerMetadata;
     return;
   }
-  message.content.push(
-    id ? { type: "reasoning", id, text: delta } : { type: "reasoning", text: delta },
-  );
+  message.content.push({
+    type: "reasoning",
+    ...(id ? { id } : {}),
+    text: delta,
+    ...(providerMetadata ? { providerMetadata } : {}),
+  });
 }

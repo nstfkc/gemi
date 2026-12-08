@@ -62,7 +62,23 @@ An attempt whose process died before it finished still counts. With a driver tha
 | `static name` | `string` | `"unset"` | Unique job identifier. Required. |
 | `maxAttempts` | `number` | `3` | Total attempts before dead-lettering. |
 | `backoff` | `number \| number[]` | `0` | Milliseconds before a retry. An array gives one per retry, its last entry repeating. |
-| `worker` | `boolean` | `false` | When `true`, `run` executes in a separate Worker thread (a fresh cloned app instance) instead of the main event loop — use for CPU-bound work you want off the main thread. |
+| `worker` | `boolean` | `false` | When `true`, `run` executes in a pooled Worker thread with its own booted copy of the app, instead of the main event loop — use for CPU-bound work you want off the main thread. |
+| `workerTimeout` | `number` | `600000` | For a `worker` job: milliseconds `run` may take in its thread before the thread is terminated and the attempt fails with `WorkerTimeoutError`. `Infinity` waits for good. |
+
+### Worker-thread jobs — `worker = true`
+
+A job with `worker = true` runs `run` in a Worker thread, which boots its own copy of the application. Use it for CPU-bound work you want off the main event loop.
+
+- **Threads are pooled.** The first worker job starts a thread, which boots the application once and then stays, running one job at a time, for every later worker job. Booting costs what loading the server does (seconds of CPU and a few hundred megabytes for a large app), so it is paid once per thread rather than once per job. The pool grows to `workerThreads` threads (queue config; default the number of cores less one, between 1 and 2) and further worker jobs wait for a free one. Idle threads do not keep the process alive, and `drain` ends them. Under `gemi dev`, a reload ends the previous code's threads (a busy one after its job) and moves its waiting worker jobs to the new pool.
+- **Jobs share the thread's application**, as jobs on the main thread share the server's: `app()`, facades and database connections work as usual. Until gemi 0.241 every job had a fresh thread; now whatever a job leaves behind stays on its thread for the jobs after it: module-level state (caches, counters, globals it changes), a transaction it opened and did not end, and a promise it left rejecting with nobody awaiting it (a floating rejection can crash the thread, failing whichever job runs in it then). Reset what you change, end what you open, and await what you start.
+- **A thread starts no cron schedule and claims no queued jobs**, whatever `GEMI_NO_SCHEDULE` says. It only runs the jobs it is handed.
+- **`workerTimeout`** (default ten minutes; there was no limit before) bounds each job's `run`. Past it, the thread is terminated, the attempt fails with `WorkerTimeoutError` and retries or dead-letters as usual, and the next worker job boots a fresh thread. A new thread's boot is bounded separately by `workerBootTimeout` (queue config, two minutes).
+- **A thread that crashes** (an error thrown outside `run`'s promise, say) fails only the job it was running, and is replaced.
+- **The thread boots from `app/kernel/Kernel.ts`**, as `gemi queue:work` does, so the job needs nothing beyond the kernel the server uses. If the app has an `app/bootstrap.ts` that exports `app` (an `App` from `gemi/app`), the thread uses that instead: from source under `gemi dev`, and from `dist/server/bootstrap.mjs` in production, which `gemi build` emits when `app/bootstrap.ts` exists.
+- **`run` gets its arguments spread**, as for any other job.
+- **A thread that cannot load the application**, or a job name the thread's registry doesn't have, fails the attempt with the error. The job then retries and dead-letters like any other.
+- **`onSuccess`, `onFail` and `onDeadletter` run on the main thread**, with the value `run` returned (which must be structured-cloneable) or its error.
+- `release`, `fail` and batches are not available, because `run` happens in another thread.
 
 ## Dispatching
 
@@ -156,6 +172,8 @@ export default defineQueueConfig({
 | `driver` | `"memory" \| "database" \| QueueDriver \| (app) => QueueDriver` | `"memory"` | Where queued jobs are kept. See [Drivers](#drivers--where-queued-jobs-live). |
 | `visibilityTimeout` | `number` | `300000` | Milliseconds a claimed job is leased for before a driver shared between processes may hand it to another. Running jobs are heartbeated at a third of this. |
 | `pollInterval` | `number` | `1000` | Milliseconds between claims for a driver that cannot announce new work. The memory driver is never polled. Also the delay before retrying a claim that failed — for any driver, doubling per consecutive failure up to a minute. |
+| `workerThreads` | `number` | cores − 1, between 1 and 2 | At most this many threads run `worker = true` jobs in this process. Each holds a booted copy of the app. See [Worker-thread jobs](#worker-thread-jobs--worker--true). |
+| `workerBootTimeout` | `number` | `120000` | Milliseconds a new worker-job thread may take to boot the app before the job it was started for fails. |
 | `unknownJobGrace` | `number` | `3600000` | Milliseconds a job under a name this replica has no class for is left for another replica before it is dead-lettered. Only for a driver other processes share; see [Deploys and unknown job names](#deploys-and-unknown-job-names). The memory driver dead-letters an unknown name at once. |
 
 The slice is wired into the kernel by name:
@@ -296,7 +314,7 @@ export default defineQueueConfig({
 How it works:
 
 - **Claiming.** Each job is a row. Postgres and MySQL claim rows with `SELECT … FOR UPDATE SKIP LOCKED`, so replicas claiming at the same moment take different rows. On MySQL the claim runs at READ COMMITTED on a connection of its own, because MySQL's default REPEATABLE READ locks the gaps a range scan passes over as well as the rows it returns, and claimers then block or deadlock on each other instead of skipping past. The connection's isolation level is put back before it returns to the pool. SQLite runs one write at a time, so a single `UPDATE … RETURNING` claims atomically.
-- **SQLite and a second process.** Bun opens SQLite with a busy timeout of 0, so a write that finds another process holding the file's lock fails at once with `SQLITE_BUSY`. The driver raises that to one second the first time it touches a SQLite connection, so `gemi dev` and a script or seed dispatching into the same file wait for each other instead. The setting belongs to the connection, so with `driver: "database"` it applies to the app's default connection too. A connection you already gave a busy timeout keeps it, and `new DatabaseQueueDriver(connection, { busyTimeout })` picks another value (`0` leaves the connection alone). Bun waits for the lock on the JavaScript thread, so the process serves nothing else while it waits. That is why the default is short. For more than one server, use Postgres or MySQL.
+- **SQLite and a second process.** On a gemi connection to a SQLite file, a write that finds another process holding the file's lock (`gemi dev` and a script or seed dispatching into the same file) waits for it in JS, without blocking the event loop, and is retried for up to 5 seconds before it fails with `SQLITE_BUSY` (see [orm.md](./orm.md#transactions)). SQLite's own `busy_timeout` stays 0 there, because Bun waits for it on the JavaScript thread, and the process would serve nothing else meanwhile. So `new DatabaseQueueDriver(connection, { busyTimeout })` is ignored on such a connection, with a warning. It still applies to a `:memory:` database and to a client you built yourself: the driver raises a busy timeout of 0 to one second the first time it touches it, a client you already gave a busy timeout keeps it, and `busyTimeout: 0` leaves it alone. For more than one server, use Postgres or MySQL.
 - **Leases.** A claim leases the job for `visibilityTimeout` (default five minutes). The queue renews the lease every third of that while the job runs. A job whose process died without finishing becomes claimable again when its lease runs out, and that is the whole of crash recovery. A lower `visibilityTimeout` retries such a job sooner, at the cost of more lease renewals.
 - **Retries.** The attempt count and the last error are stored in the row, so `maxAttempts` and `backoff` hold across restarts. An attempt whose process died counts too.
 - **Dead letters.** A job that used up its attempts stays in the table with `status = 'dead'` and its `last_error`. `app(QueueManager).retryDead(id)` runs it again from attempt 1, with all its `maxAttempts`, and resolves `false` if `id` is not a dead job — one that is waiting, running or gone is left alone. There is no `gemi` command for it yet; a [console command](./commands.md) of your own is a few lines around that call. From a console command the job waits for a server or a worker to claim it, up to `pollInterval`. `driver.prune(olderThanMs)` deletes dead rows older than that, for example from a cron job. Nothing else removes them.
@@ -351,7 +369,7 @@ A deployment that splits web and worker runs the same build with the same config
 - **The driver has to be one every process can reach**, such as `"database"`. With the memory driver a worker is pointless: a dispatch never leaves the process that made it, so a worker never sees a job. `gemi queue:work` refuses to start on the memory driver and exits `1`. A server ignores `GEMI_QUEUE_CLAIM=off` on the memory driver, with a warning at boot, because nothing else could run its jobs.
 - **Each worker claims up to `concurrency` jobs at once**, so total job capacity is workers × `concurrency`. Pick `visibilityTimeout` and `concurrency` for the worker; the web process no longer uses them when it does not claim.
 - **The cron scheduler does not start in a worker**, so adding workers does not add a copy of every cron job. `gemi queue:work` sets `GEMI_NO_SCHEDULE=1` unless the environment already sets it; set `GEMI_NO_SCHEDULE=0` to run the schedule in a worker instead.
-- **`NODE_ENV` is inherited**, as for `gemi run`, not forced to production as for `gemi start`. Set `NODE_ENV=production` in the worker's deployment. A `worker = true` job loads `dist/server/bootstrap.mjs` in production, so the worker needs the same `gemi build` output as the server.
+- **`NODE_ENV` is inherited**, as for `gemi run`, not forced to production as for `gemi start`. Set `NODE_ENV=production` in the worker's deployment. A `worker = true` job's thread boots the application from the same files as the worker (see [Worker-thread jobs](#worker-thread-jobs--worker--true)), so the worker needs the same `gemi build` output and `app/` source as the server.
 
 `SIGTERM` or `SIGINT` drains a worker the way it drains a server (see [Graceful shutdown](./configuration.md#graceful-shutdown)). The worker stops claiming at once and leaves waiting jobs to other workers. It waits up to `GEMI_SHUTDOWN_TIMEOUT` (20 seconds) for the jobs it is running, where a server waits for its requests, and then runs every provider's `shutdown()` within `GEMI_SHUTDOWN_PROVIDER_TIMEOUT` (5 seconds). In that step the queue waits for any job still running and names it. The exit code is `0` if no job was left running and every provider finished in time, and `1` otherwise. `GEMI_SHUTDOWN_DELAY` is not used, because no load balancer routes to a worker. A job cut off by the exit is retried once its lease runs out, as it is for a server.
 
@@ -420,11 +438,70 @@ export class SendPush extends Job {
 ```
 
 - **`throttle`** returns one or more `{ key, limit, window }` budgets. A job that would go over one is put back until that window ends. It does not spend an attempt, so it never reaches the dead-letter queue by waiting. Windows are fixed (they start at the first job admitted after the last one ended), and a job is counted when it is admitted to run, whether it then succeeds or not.
-- **`concurrency`** returns `{ key, limit }`: at most `limit` jobs with that key run at once. A job with no free slot waits, again without spending an attempt. Each slot is a lock leased for `visibilityTimeout` and renewed while the job runs, so a slot held by a process that died frees itself.
+- **`concurrency`** returns `{ key, limit }` (or a list): at most `limit` jobs with that key run at once. A job with no free slot waits its turn without spending an attempt. See [Concurrency limits](#concurrency-limits--concurrency).
 - **`this.release(delayMs)`** inside `run` puts the job back to wait `delayMs` once `run` returns, without counting the attempt and without calling `onSuccess` or `onFail`.
 - **`this.fail(error, { retry: false })`** inside `run` dead-letters the job once `run` returns, whatever `maxAttempts` says. Use it where repeating the work is worse than losing it. Without `retry: false` it fails the attempt like a throw.
 
 `release` and `fail` are not available to `worker = true` jobs, whose `run` happens in another thread.
+
+### Concurrency limits — `concurrency`
+
+`concurrency` caps how many jobs of a key run at once, across every process sharing the queue's storage:
+
+```typescript
+import { Job } from "gemi/services";
+
+export class ImportCatalog extends Job {
+  static name = "ImportCatalog";
+
+  // Called each time the job is about to run, so the limit can come from
+  // config or the database (an admin setting) and changes take effect.
+  async concurrency(orgId: string, importId: string) {
+    return [
+      { key: `import:org:${orgId}`, limit: 1 },
+      { key: "import", limit: await maxRunningImports() },
+    ];
+  }
+
+  async run(orgId: string, importId: string) {
+    // ...
+  }
+}
+```
+
+- **Read at claim time.** `concurrency` may be `async`. It is called every time the job is admitted, with the job's arguments. A throw fails the attempt, as a throw from `run` would.
+- **Several limits.** A list is taken in order and all of it is needed. While a job waits for a later key, it keeps the earlier ones, since it is first in their lines anyway. List the narrowest key first and shared keys last, in the same order in every job, as with any nested locks.
+- **First come, first served.** Each key has a line, ordered by when each job first asked for a slot. A job is admitted only when the jobs holding a slot plus the ones waiting ahead of it are fewer than `limit`. A waiter keeps its place until it runs, however long it waits, so newer jobs never overtake it.
+- **Waiting holds nothing.** A job without a slot goes back to waiting with its attempt taken back. It holds no queue slot, connection or process. When a slot frees (a job finishes, fails, is released or is dead-lettered), the next jobs in line are made due at once. Nothing polls. As a safety net for a process that died before handing its slot on, the first waiters of a line re-check after `visibilityTimeout`, and the rest hourly.
+- **Changing the limit.** A raised limit applies at the key's next admission or release, and within `visibilityTimeout` at the latest. A lowered one lets the running jobs finish. `limit: 0` holds every job of the key until it is raised.
+- **A crashed holder** keeps its slot until its job is claimed again, after its lease runs out, and then runs in that same slot. A slot whose job is gone is dropped the next time anything happens on its line.
+- **Workflows** take the same `concurrency`, and hold their slot for the whole workflow, not per step. See [Workflows: concurrency](./workflows.md#concurrency).
+
+Where the lines live depends on the driver:
+
+- **Database driver:** in the `gemi_job_slots` table, shared by every process on the database. Each admission and release is one short transaction that locks the key's row. Every statement is answered from an index or a primary key (a test checks the `EXPLAIN` of each on SQLite, Postgres and MySQL), and nothing counts the jobs table, so a big queue or a long line costs no more than a short one. Add the model and migrate:
+
+  ```prisma
+  model GemiJobSlot {
+    key        String  @map("slot_key")
+    holder     String
+    jobId      String? @map("job_id")
+    workflowId String? @map("workflow_id")
+    state      String
+    limit      Int     @default(0) @map("slot_limit")
+    queuedAt   BigInt  @map("queued_at")
+    updatedAt  BigInt  @map("updated_at")
+
+    @@id([key, holder])
+    @@index([key, state, queuedAt, holder])
+    @@index([holder])
+    @@map("gemi_job_slots")
+  }
+  ```
+
+  Without Prisma, `await driver.createTable()` creates it. Nothing touches the table until a job or workflow declares `concurrency`. A driver on another jobs table keeps its slots in `<table>_slots`, or in the table named by the `slotTable` option. Keys are at most 191 characters.
+- **Memory driver:** in this process's memory, with the same order and behaviour. Like everything on the memory driver, the lines are per process.
+- **A custom driver** without `acquireSlots` and `releaseSlots` falls back to slot locks in the lock store. There the order isn't kept and waiters poll. A workflow that declares `concurrency` fails on such a driver.
 
 ### Locks — the `Lock` facade
 
@@ -464,7 +541,7 @@ model GemiLock {
 }
 ```
 
-Without Prisma, `await app(QueueManager).locks.store.createTable()` (a `DatabaseLockStore`) creates it. Nothing reads or writes the table until a unique job, a `withoutOverlapping` or `onOneServer` cron job, or the `Lock` facade is used. Rows are kept after release so tokens keep growing; `store.prune(olderThanMs)` deletes idle ones.
+Without Prisma, `await app(QueueManager).locks.store.createTable()` (a `DatabaseLockStore`) creates it. Nothing reads or writes the table until a unique job, a `withoutOverlapping` or `onOneServer` cron job, the `Lock` facade or a [`DatabaseRateLimiter`](./middleware.md#the-database-driver) is used. Rows are kept after release so tokens keep growing; `store.prune(olderThanMs)` deletes idle ones.
 
 The queue slice's `locks` picks another store: `"auto"` (the default: the driver's own), `"memory"`, `"database"` (the default connection), a `LockStore`, or `(app) => LockStore`.
 

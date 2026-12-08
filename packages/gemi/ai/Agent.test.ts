@@ -245,6 +245,31 @@ describe("reasoning parts", () => {
     const result = await greetAgent(provider).stream({ messages: [] }).result();
     expect(partsOf(result.messages, "reasoning")).toEqual([{ type: "reasoning", text: "quiet" }]);
   });
+
+  test("keeps the provider's metadata on the part and the frame, and it closes the part (#477)", async () => {
+    // Anthropic's thinking blocks have no id: what goes back is the block's
+    // signature, which arrives after its text. Two blocks must stay two parts.
+    const meta = (signature: string) => ({ anthropic: { signature } });
+    const provider = fakeProvider([
+      { type: "reasoning-delta", delta: "one" },
+      { type: "reasoning-delta", delta: "", providerMetadata: meta("s1") },
+      { type: "reasoning-delta", delta: "", providerMetadata: { anthropic: { redacted: "r" } } },
+      { type: "text-delta", delta: "done" },
+      finish(),
+    ]);
+    const run = greetAgent(provider).stream({ messages: [] });
+    const { events, done } = collect(run);
+    const result = await run.result();
+    await done;
+    expect(partsOf(result.messages, "reasoning")).toEqual([
+      { type: "reasoning", text: "one", providerMetadata: meta("s1") },
+      { type: "reasoning", text: "", providerMetadata: { anthropic: { redacted: "r" } } },
+    ]);
+    // On the frame too, or a stateless client posts the part back without it.
+    expect(
+      events.filter((e) => e.type === "reasoning-delta").map((e) => (e as any).providerMetadata),
+    ).toEqual([undefined, meta("s1"), { anthropic: { redacted: "r" } }]);
+  });
 });
 
 describe("a plain run", () => {
@@ -2357,14 +2382,14 @@ describe("strict mode follows the schema", () => {
 
   test("a tool whose input holds an s.json() is sent with strict off", async () => {
     const spec = await specFor(
-      s.object({ definition: s.json().describe("A kyte ApplicationDefinition") }),
+      s.object({ definition: s.json().describe("An app's ApplicationDefinition") }),
     );
     expect(spec.strict).toBe(false);
     // The rest of the tool is untouched: the schema still goes out, and the
     // description is what the model reads the format off.
     expect(spec.parameters).toEqual({
       type: "object",
-      properties: { definition: { description: "A kyte ApplicationDefinition" } },
+      properties: { definition: { description: "An app's ApplicationDefinition" } },
       required: ["definition"],
       additionalProperties: false,
     });
@@ -2452,7 +2477,7 @@ describe("strict mode follows the schema", () => {
     const agent = Agent.create({
       name: "ui",
       provider,
-      output: s.object({ definition: s.json().describe("A kyte ApplicationDefinition") }),
+      output: s.object({ definition: s.json().describe("An app's ApplicationDefinition") }),
     });
 
     const events: any[] = [];
@@ -2662,6 +2687,76 @@ describe("a sub-agent that runs to completion", () => {
     // An always-present `nested: []` would be a wire and store change paid for
     // by every app that has no sub-agents.
     expect("nested" in callPartOf(result.messages, "c1")).toBe(false);
+  });
+});
+
+describe("the provider a sub-run calls (#1171)", () => {
+  const delegating = (params: Record<string, unknown> = {}) => {
+    const sub = answeringAgent("researcher", "own");
+    const research = nestingTool("research", async (ctx) => {
+      const run = await ctx.runAgent(sub.agent, { prompt: "how many?", ...params });
+      return { heard: textOf(run.messages[run.messages.length - 1]) };
+    });
+    const own = fakeProvider([finish()]);
+    const lead = Agent.create({ name: "lead", provider: own, tools: [research] });
+    return { sub, lead, own };
+  };
+  const leadScript = (subText: string) => [
+    [toolCall("c1", "research", {}), finish()],
+    [{ type: "text-delta", delta: subText } as ProviderEvent, finish()],
+    [{ type: "text-delta", delta: "done" } as ProviderEvent, finish()],
+  ];
+
+  test("inherits the provider the parent run was given", async () => {
+    const { sub, lead, own } = delegating();
+    const perRun = fakeProvider(...leadScript("recorded"));
+    const result = await lead.stream({ messages: [], provider: perRun }).result();
+
+    // Parent step, sub-run step, parent step: all on the per-run provider.
+    expect(perRun.calls).toHaveLength(3);
+    expect(sub.provider.calls).toHaveLength(0);
+    expect(own.calls).toHaveLength(0);
+    expect(partsOf(result.messages, "tool-result")[0]).toMatchObject({
+      status: "ok",
+      output: { heard: "recorded" },
+    });
+  });
+
+  test("uses the sub-agent's own provider when the parent was given none", async () => {
+    const sub = answeringAgent("researcher", "own");
+    const research = nestingTool("research", async (ctx) => {
+      const run = await ctx.runAgent(sub.agent, { prompt: "how many?" });
+      return { heard: textOf(run.messages[run.messages.length - 1]) };
+    });
+    const parent = fakeProvider(
+      [toolCall("c1", "research", {}), finish()],
+      [{ type: "text-delta", delta: "done" }, finish()],
+    );
+    const lead = Agent.create({ name: "lead", provider: parent, tools: [research] });
+    const result = await lead.stream({ messages: [] }).result();
+
+    expect(parent.calls).toHaveLength(2);
+    expect(sub.provider.calls).toHaveLength(1);
+    expect(partsOf(result.messages, "tool-result")[0]).toMatchObject({
+      output: { heard: "own" },
+    });
+  });
+
+  test("an explicit `provider` wins over the parent's", async () => {
+    const explicit = fakeProvider([{ type: "text-delta", delta: "explicit" }, finish()]);
+    const { sub, lead } = delegating({ provider: explicit });
+    const perRun = fakeProvider(
+      [toolCall("c1", "research", {}), finish()],
+      [{ type: "text-delta", delta: "done" }, finish()],
+    );
+    const result = await lead.stream({ messages: [], provider: perRun }).result();
+
+    expect(explicit.calls).toHaveLength(1);
+    expect(perRun.calls).toHaveLength(2);
+    expect(sub.provider.calls).toHaveLength(0);
+    expect(partsOf(result.messages, "tool-result")[0]).toMatchObject({
+      output: { heard: "explicit" },
+    });
   });
 });
 
@@ -4089,6 +4184,42 @@ function collectWire(run: { frames(from?: number): AsyncIterable<any> }) {
 /** A transcript reduced to what renders, so a live copy and a stored one compare. */
 const shapeOf = (messages: AgentMessage[]) =>
   messages.map((message) => ({ id: message.id, role: message.role, text: textOf(message) }));
+
+describe("a tool-call-discard from the provider (#1169)", () => {
+  test("drops the partial call from the step and from a watching client, and the retried call runs", async () => {
+    grepCalls.length = 0;
+    const provider = fakeProvider(
+      [
+        { type: "tool-call-delta", toolCallId: "lost", name: "grep", argsDelta: '{"pattern":"ne' },
+        { type: "tool-call-discard", toolCallIds: ["lost"] },
+        { type: "tool-call-delta", toolCallId: "c1", name: "grep", argsDelta: '{"pattern":' },
+        toolCall("c1", "grep", { pattern: "needle" }),
+        finish(),
+      ],
+      [{ type: "text-delta", delta: "found it" }, finish()],
+    );
+    const agent = Agent.create({ name: "coder", provider, tools: [grep] });
+    const run = agent.stream({ messages: [], turn: { text: "search" } });
+    const { frames, done } = collectWire(run);
+    const result = await run.result();
+    await done;
+
+    expect(grepCalls).toEqual(["needle"]);
+    const calls = partsOf(result.messages, "tool-call");
+    expect(calls.map((part: any) => part.toolCallId)).toEqual(["c1"]);
+    expect(partsOf(result.messages, "tool-result").map((part: any) => part.toolCallId)).toEqual(["c1"]);
+    expect(frames.map((frame) => frame.event)).toContainEqual({
+      type: "tool-call-discard",
+      messageId: expect.any(String),
+      toolCallIds: ["lost"],
+    });
+    const client = watched(frames, result.messages.slice(0, 1));
+    const ids = client.messages.flatMap((message: AgentMessage) =>
+      message.content.flatMap((part: any) => (part.type === "tool-call" ? [part.toolCallId] : [])),
+    );
+    expect(ids).toEqual(["c1"]);
+  });
+});
 
 describe("a nested transcript, watched live and loaded later (#470)", () => {
   async function run(params: any) {

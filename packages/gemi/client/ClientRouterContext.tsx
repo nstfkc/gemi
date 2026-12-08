@@ -1,4 +1,6 @@
-import { type Action, type History, createBrowserHistory } from "history";
+import type { Action, History } from "history";
+import { createBrowserHistory } from "./browserHistory";
+import { applyDocumentNonce } from "./cspNonce";
 import {
   createContext,
   useContext,
@@ -9,8 +11,7 @@ import {
   type PropsWithChildren,
 } from "react";
 import { Subject } from "../utils/Subject";
-// @ts-ignore
-import { URLPattern } from "urlpattern-polyfill";
+import { urlPattern as createURLPattern } from "./urlPattern";
 import { ProgressManager } from "./ProgressManager";
 import { HttpReload } from "./HttpReload";
 import type { Breadcrumb } from "./useBreadcrumbs";
@@ -19,10 +20,13 @@ import { I18nContext } from "./I18nContext";
 import { PrefetchCache } from "./PrefetchCache";
 import { routeDataUrl } from "./helpers/routeDataUrl";
 import { splitLocalePrefix } from "../i18n/localePrefix";
-import { readSettledRoutePayload } from "./helpers/readRoutePayload";
+import { applyParams } from "../utils/applyParams";
+import { compareRouteSpecificity } from "../utils/routeSpecificity";
+import { isRoutePayloadResponse, readSettledRoutePayload } from "./helpers/readRoutePayload";
 import { loadViewModule } from "./ComponentContext";
 import { otherBuild } from "./chunkLoadRecovery";
 import { ServerDataContext } from "./ServerDataProvider";
+import { currentEntryKey, entryKey, manageScroll, saveScroll } from "./scrollRestoration";
 
 export interface PrefetchTarget {
   /** Concrete pathname, without the locale segment. */
@@ -31,12 +35,6 @@ export interface PrefetchTarget {
   search?: string;
   /** `/tr-TR` style prefix, or empty for the default locale. */
   localeSegment?: string;
-}
-
-declare global {
-  interface Window {
-    scrollHistory: Map<string, number>;
-  }
 }
 
 interface ClientRouterContextValue {
@@ -145,16 +143,24 @@ export const ClientRouterProvider = (
       params,
       search: searchParams,
       state: {},
-      // A 404 document matched no route, so it has no route pathname: the
-      // `404` view reads the path that was requested instead, without its
-      // locale segment, as after a client-side navigation (#952).
-      pathname: is404
-        ? splitLocalePrefix(currentPath || "/", urlLocaleSegment ? [urlLocaleSegment] : [])
-            .pathname
-        : pathname,
+      // The same shapes the history listener below writes on a client
+      // navigation (#1134): `pathname` is the URL that was requested, without
+      // its locale segment, and `routePath` the matched route's template. The
+      // server sends them the other way round (`router.pathname` is the
+      // template, `router.currentPath` the URL).
+      //
+      // A 404 document matched no route, so it has no template, and the `404`
+      // view reads the path that was requested (#952). A payload without
+      // `currentPath` (a hand-built one) resolves the template instead.
+      pathname:
+        currentPath || is404
+          ? splitLocalePrefix(currentPath || "/", urlLocaleSegment ? [urlLocaleSegment] : [])
+              .pathname
+          : applyParams(pathname ?? "/", params ?? {}) || "/",
       hash: "",
       action: null as Action | null,
-      routePath: currentPath,
+      key: typeof window === "undefined" ? undefined : currentEntryKey(),
+      routePath: is404 ? "" : pathname,
       locale,
     });
   });
@@ -174,18 +180,12 @@ export const ClientRouterProvider = (
       routePath = routePath === "" ? "/" : routePath;
       const candidates: string[] = [];
       for (const route of Object.keys(routeManifest)) {
-        const urlPattern = new URLPattern({ pathname: route });
+        const urlPattern = createURLPattern(route);
         if (urlPattern.test({ pathname: routePath })) {
           candidates.push(route);
         }
       }
-      const sortedCandidates = candidates.sort((a, b) => {
-        const x = a.split("/").length + a.split(":").length;
-        const y = b.split("/").length + b.split(":").length;
-        return x - y;
-      });
-
-      return (sortedCandidates ?? [])[0];
+      return candidates.sort(compareRouteSpecificity)[0];
     },
     [routeManifest],
   );
@@ -209,20 +209,19 @@ export const ClientRouterProvider = (
   const getParams = useMemo(
     () => (pathname: string) => {
       const route = findMatchingRouteFromParams(pathname);
-      const urlPattern = new URLPattern({ pathname: route });
+      const urlPattern = createURLPattern(route);
       return urlPattern.exec({ pathname })?.pathname.groups ?? {};
     },
     [findMatchingRouteFromParams],
   );
 
+  useEffect(() => manageScroll(), []);
+
   useEffect(() => {
-    history?.listen(({ location, action }) => {
-      if (!window.scrollHistory) {
-        window.scrollHistory = new Map();
-      }
-      const { hash, pathname, search } = routerSubject.getValue();
-      const key = [pathname, search, hash].join("");
-      window.scrollHistory.set(key, window.scrollY);
+    // Returned, so a re-run (deps changing, StrictMode) does not leave a
+    // second listener announcing every navigation twice.
+    return history?.listen(({ location, action }) => {
+      saveScroll();
       // A whole leading segment only: `/de-DE-shop` is a route, not `de-DE`.
       const { locale: _locale, pathname: _pathname } = splitLocalePrefix(
         location.pathname,
@@ -245,6 +244,7 @@ export const ClientRouterProvider = (
         routePath,
         hash: location.hash,
         locale: _locale,
+        key: entryKey(location),
       });
     });
   }, [
@@ -308,6 +308,7 @@ export const ClientRouterProvider = (
     for (const { content, id } of result) {
       const style = document.createElement("style");
       style.id = id;
+      applyDocumentNonce(style);
       style.textContent = await content;
       document.head.appendChild(style);
     }
@@ -353,6 +354,7 @@ export const ClientRouterProvider = (
         const link = document.createElement("link");
         link.rel = "modulepreload";
         link.href = href;
+        applyDocumentNonce(link);
         document.head.appendChild(link);
       }
     }
@@ -401,7 +403,13 @@ export const ClientRouterProvider = (
       });
       // Another build's data is not kept: the navigation fetches it again and
       // meets the mismatch there (#1056).
-      if (!response.ok || otherBuild(response, buildId)) {
+      if (!isRoutePayloadResponse(response) || otherBuild(response, buildId)) {
+        return null;
+      }
+      // A page that answered "too many requests" or "unavailable" (#1456)
+      // is a moment's answer: the navigation asks again rather than show a
+      // copy warmed earlier.
+      if (response.status === 429 || response.status >= 500) {
         return null;
       }
       // The settled aggregate: every streamed query result merged back into

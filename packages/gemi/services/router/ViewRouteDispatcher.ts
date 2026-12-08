@@ -1,3 +1,6 @@
+// The client router's `URLPattern` on a runtime without one (#1162). The
+// browser loads it on demand instead; see `client/urlPattern.ts`.
+import "urlpattern-polyfill";
 import { HttpRequest } from "../../http";
 import { GEMI_REQUEST_BREAKER_ERROR } from "../../http/Error";
 import { type CarriedContext, ensureSessionId, RequestContext } from "../../http/requestContext";
@@ -15,9 +18,10 @@ import {
 } from "./config";
 import { DEFAULT_THEME_COOKIE, isTheme, themeScriptSource, type ThemeData } from "../../client/theme";
 import { resolvePartialRender } from "./planPartialRender";
-import { matchViewRoute } from "./matchViewRoute";
+import { isViewDataPath, isViewOgPath, matchViewRoute } from "./matchViewRoute";
 import { PARTIAL_RENDER_HEADER, type PartialRenderInfo } from "../../utils/partialRender";
-import { createElement, Fragment } from "react";
+import { cloneElement, createElement, Fragment, type ReactElement } from "react";
+import { documentChildren } from "../../client/documentTree";
 
 import { createFileResponse, type FileOutput, type ViewRoutes } from "../../http/ViewRouter";
 import { createRouteManifest } from "./createRouteManifest";
@@ -58,7 +62,16 @@ import {
   type StaticNavigationMarker,
 } from "./staticDocument";
 import { documentScriptSource } from "./documentScript";
-import { applyStaticCacheControl, staticCookiePolicy } from "./staticCache";
+import {
+  applyStaticCacheControl,
+  dropCookiesFromSharedCacheable,
+  privateWhenNonced,
+  privateWhenSettingCookies,
+  staticCookiePolicy,
+} from "./staticCache";
+import { mergeContextIntoResponse } from "./ApiRouteDispatcher";
+import { cspNonceOf, mintedCspNonce } from "../../http/cspNonce";
+import { applyStrictCsp } from "./contentSecurityPolicy";
 
 /**
  * `satori`, loaded on the first OG-image request rather than on import, for the
@@ -189,7 +202,7 @@ export function assertNoReservedRoutePaths(routePaths: string[]) {
       `View route path${many ? "s" : ""} ${reserved.map((path) => `"${path}"`).join(", ")} ` +
         `use${many ? "" : "s"} the reserved "${RESERVED_ROUTE_PREFIX}" prefix. ` +
         `The client build output is served from there before the router runs, so the route would never match. ` +
-        `Mount it somewhere else.`,
+        `Mount it somewhere else, or set \`assetRoutes: true\` on these views' config (route.view or a route.domains group's view).`,
     );
   }
 }
@@ -218,9 +231,19 @@ export function viewBreakResponse(view: Record<string, any>) {
 /**
  * The same break for a `.json` navigation, from its `payload.api`: the client
  * router reads `data` and `directive` out of the body.
+ *
+ * Never cacheable unless the breaker says otherwise (#1388). A redirect or a
+ * refusal depends on who asks — a signed-out user sent to sign-in, a
+ * non-member sent to their own workspace — and a redirect answers with a 200,
+ * so a CDN that caches by path served one user's directive to everyone after.
+ * The same header the full page load's 307 carries.
  */
 export function viewDataBreakResponse(api: Record<string, any>) {
-  const { status = 400, data, directive, headers } = api;
+  const { status = 400, data, directive, headers: own } = api;
+  const headers = new Headers(own);
+  if (!headers.has("Cache-Control")) {
+    headers.set("Cache-Control", "private, no-cache, no-store, max-age=0, must-revalidate");
+  }
   return new Response(JSON.stringify({ data, directive }), {
     headers,
     status,
@@ -287,11 +310,32 @@ export class ViewRouteDispatcher {
   /** See `ViewRouteConfig.localeRouting`. */
   readonly localeRouting: LocaleRouting;
 
+  /** See `ViewRouteConfig.detectLocale`. */
+  readonly detectLocale: ViewRouteConfig["detectLocale"];
+
   /** See `ViewRouteConfig.theme`. */
   readonly theme: ThemeConfig | false;
 
   /** See `ViewRouteConfig.meta`. */
   readonly defaultMeta: ViewRouteConfig["meta"];
+
+  /** See `ViewRouteConfig.notFound`. */
+  readonly notFound: ViewRouteConfig["notFound"];
+
+  /** See `ViewRouteConfig.publicFiles`. */
+  readonly publicFiles: boolean;
+
+  /** See `ViewRouteConfig.assetRoutes`. */
+  readonly assetRoutes: boolean;
+
+  /** See `ViewRouteConfig.assetCors`. */
+  readonly assetCors: boolean;
+
+  /** See `ViewRouteConfig.translate`. */
+  readonly translate: boolean | undefined;
+
+  /** See `ViewRouteConfig.csp`. */
+  readonly csp: ViewRouteConfig["csp"];
 
   /**
    * `auth` is the app's `auth` config: gemi's `/auth` view routes are mounted
@@ -302,8 +346,22 @@ export class ViewRouteDispatcher {
 
     this.partialRendering = config.partialRendering ?? defaults.partialRendering;
     this.localeRouting = config.localeRouting ?? defaults.localeRouting;
+    this.detectLocale = config.detectLocale;
+    // On locale-routed views the URL, cookie and `Accept-Language` decide.
+    if (this.detectLocale && this.localeRouting !== "off") {
+      throw new Error(
+        '`view.detectLocale` needs `view.localeRouting: "off"`: on locale-routed views the URL, the `i18n-locale` cookie and `Accept-Language` decide the locale. A `route.domains` group that inherits it and keeps locale routing can set `detectLocale: undefined`.',
+      );
+    }
     this.theme = config.theme ?? defaults.theme;
     this.defaultMeta = config.meta;
+    this.notFound = config.notFound;
+    this.publicFiles = config.publicFiles ?? defaults.publicFiles;
+    this.assetRoutes = config.assetRoutes ?? defaults.assetRoutes;
+    this.assetCors = config.assetCors ?? defaults.assetCors;
+
+    this.translate = config.translate;
+    this.csp = config.csp;
 
     this.hooks = {
       onNotFound: config.onNotFound ?? defaults.onNotFound,
@@ -321,7 +379,11 @@ export class ViewRouteDispatcher {
       authViewRequirements(auth).map(({ view, requiredBy }) => [view, requiredBy]),
     );
     this.flatViewRoutes = createFlatViewRoutes(routes);
-    assertNoReservedRoutePaths(Object.keys(this.flatViewRoutes));
+    // A group that owns `/assets` (#1015) is served there whenever the build
+    // has no file, so its routes are reachable.
+    if (!this.assetRoutes) {
+      assertNoReservedRoutePaths(Object.keys(this.flatViewRoutes));
+    }
     this.routeManifest = createRouteManifest(routes);
     this.clientRouteManifest = Object.fromEntries(
       Object.entries(this.routeManifest).filter(([, views]) => views.at(-1) !== "FILE"),
@@ -338,6 +400,15 @@ export class ViewRouteDispatcher {
       const layout = this.flatViewRoutes[path].static?.layout;
       if (layout && !this.flatComponentTree.includes(layout)) {
         this.flatComponentTree.push(layout);
+      }
+    }
+    // The not-found view and its layout (#828): in no route's chain either,
+    // and loaded up front like the rest.
+    if (this.notFound) {
+      for (const view of [this.notFound.view, this.notFound.static?.layout]) {
+        if (view && !this.flatComponentTree.includes(view)) {
+          this.flatComponentTree.push(view);
+        }
       }
     }
     this.root = config.root;
@@ -457,6 +528,7 @@ export class ViewRouteDispatcher {
     viewModules?: Record<string, any>;
     resolveIsland?: IslandResolver;
     buildId?: string;
+    status: number;
   }) {
     const { req, runInRequestScope, staticView, currentViews, data, serverQueries, headers } =
       args;
@@ -486,16 +558,32 @@ export class ViewRouteDispatcher {
     // one here too: the HTML `hydrateRoot` sees is exactly what this produced,
     // `useId` included (hence the prefix), and nothing from the page's context
     // leaks in on the server that the browser would not have.
-    const collector = createStaticRenderCollector(async (element, identifierPrefix) => {
-      const stream = await renderToReadableStream(element, {
-        signal: deadline.signal,
-        identifierPrefix,
-        progressiveChunkSize: Number.MAX_SAFE_INTEGER,
-        onError,
-      });
-      await stream.allReady.catch(() => {});
-      return await new Response(stream).text();
-    });
+    //
+    // The page's locale and zone are the one exception (#1095): an island
+    // gets them, so `useDictionary` resolves in the page's locale, including
+    // one middleware or `view.detectLocale` chose, and the browser is handed
+    // the same in the document. So are the queries the handler prefetched
+    // (#1155): an island reads them, and the ones it read travel with the page.
+    const collector = createStaticRenderCollector(
+      async (element, identifierPrefix) => {
+        const stream = await renderToReadableStream(element, {
+          signal: deadline.signal,
+          identifierPrefix,
+          progressiveChunkSize: Number.MAX_SAFE_INTEGER,
+          onError,
+        });
+        await stream.allReady.catch(() => {});
+        return await new Response(stream).text();
+      },
+      {
+        currentLocale: data?.i18n?.currentLocale,
+        defaultLocale: data?.i18n?.defaultLocale,
+        timeZone: data?.i18n?.timeZone,
+        dir: data?.i18n?.dir,
+      },
+      // An island's `useQuery` reads what the handler prefetched (#1155).
+      serverQueries,
+    );
 
     try {
       // `.static({ script })` (#919): picked after the handler, like `version`.
@@ -557,17 +645,24 @@ export class ViewRouteDispatcher {
       await stream.allReady.catch(() => {});
       const html = spliceIslandSlots(await new Response(stream).text());
 
-      return new Response(
-        injectIslands(
-          html,
-          collector,
-          args.resolveIsland,
-          process.env.NODE_ENV !== "production",
-          navigation,
-          script,
-        ),
-        { status: 200, headers },
+      const inlineScripts: string[] = [];
+      const body = injectIslands(
+        html,
+        collector,
+        args.resolveIsland,
+        process.env.NODE_ENV !== "production",
+        navigation,
+        script,
+        inlineScripts,
       );
+      // One body for every visitor, so its scripts are allowed by hash, not by
+      // a nonce a CDN would replay (#1195). A nonce the app asked for itself
+      // is allowed too; that response is no longer shared-cacheable.
+      applyStrictCsp(headers, this.csp, {
+        nonce: mintedCspNonce(req.rawRequest),
+        inlineScripts,
+      });
+      return new Response(body, { status: args.status, headers });
     } finally {
       clearTimeout(deadlineTimer);
       runInRequestScope(() =>
@@ -612,6 +707,16 @@ export class ViewRouteDispatcher {
      * (403 or 404). Absent, an unmatched request answers 404.
      */
     refusedStatus?: number;
+    /**
+     * The status the route's own view answers with, named by its loader with
+     * `req.ctx().setStatus` (#1456). Absent: 200.
+     */
+    status?: number;
+    /**
+     * The request's CSP nonce (#1195), on every inline script and style of a
+     * hydrated document. Absent for a static one.
+     */
+    cspNonce?: string;
   }) {
     const {
       req,
@@ -636,6 +741,7 @@ export class ViewRouteDispatcher {
       appId,
       features,
       staticView,
+      cspNonce,
     } = props;
 
     // A static view has no script and one body for every visitor, so it must
@@ -857,6 +963,35 @@ export class ViewRouteDispatcher {
           viewModules,
           resolveIsland,
           buildId,
+          status: props.status ?? 200,
+        });
+      }
+
+      // `notFound` (#828): the not-found document is a static one, rendered
+      // with these views' own not-found view where the app's `404` would be.
+      // The client router mounts `"404"` for it, so that is the name it is
+      // given here; `onNotFound`'s props are under it in `pageData`.
+      if (staticView && !currentPathName && this.notFound) {
+        const view = this.notFound.view;
+        if (!viewImportMap[view]) {
+          throw new Error(
+            `The not-found view "${view}" (route.view.notFound) was not found. It is a view path: a file at app/views/${view}.tsx.`,
+          );
+        }
+        return await this.renderStatic({
+          req,
+          runInRequestScope,
+          staticView,
+          currentViews: [view],
+          data: result.data,
+          serverQueries,
+          headers,
+          getStyles,
+          viewImportMap: { ...viewImportMap, "404": viewImportMap[view] },
+          viewModules: viewModules && { ...viewModules, "404": viewModules[view] },
+          resolveIsland,
+          buildId,
+          status: props.refusedStatus ?? 404,
         });
       }
 
@@ -890,16 +1025,20 @@ export class ViewRouteDispatcher {
       // document — the `404` view, the one route class most likely to be hit
       // cold — so it preloads that view's chain, mirroring the `["404"]` the
       // client mounts.
-      const preloadLinks = this.modulePreloadLinks({
-        clientEntry,
-        modulePreloadManifest,
-        views: currentViews ?? ["404"],
-        routeKey: currentPathName ?? "404",
-      });
+      // The links are cached per route; the nonce is per request (#1195).
+      const preloadLinks = withNonce(
+        this.modulePreloadLinks({
+          clientEntry,
+          modulePreloadManifest,
+          views: currentViews ?? ["404"],
+          routeKey: currentPathName ?? "404",
+        }),
+        cspNonce,
+      );
 
       // The `404` document has no route views; it is styled with the `404`
       // view's chain, as it is preloaded above (#951).
-      const styles = await getStyles(currentViews ?? ["404"]);
+      const styles = withNonce(await getStyles(currentViews ?? ["404"]), cspNonce);
 
       // Everything resolved by now ships in the document payload; everything
       // still in flight streams in behind it. The snapshot marks its entries
@@ -944,39 +1083,50 @@ export class ViewRouteDispatcher {
       try {
         const stream = await renderToReadableStream(
           createElement(Fragment, {
-            children: [
+            // Three children whatever the number of links and styles, as the
+            // browser hydrates them, so `useId` agrees (#1200).
+            children: documentChildren(
               // React hoists these into `<head>`, ahead of the inlined
               // stylesheets, so the browser starts the fetches on the shell's
               // first bytes.
-              ...preloadLinks,
-              ...styles,
-              ...(theme
-                ? [
-                    createElement("script", {
-                      key: "theme-script",
-                      dangerouslySetInnerHTML: {
-                        __html: themeScriptSource(
-                          htmlSafeJson({ cookie: theme.cookie, default: theme.default }),
-                        ),
-                      },
-                    }),
-                  ]
-                : []),
+              preloadLinks,
+              [
+                ...styles,
+                ...(theme
+                  ? [
+                      createElement("script", {
+                        key: "theme-script",
+                        nonce: cspNonce,
+                        dangerouslySetInnerHTML: {
+                          __html: themeScriptSource(
+                            htmlSafeJson({ cookie: theme.cookie, default: theme.default }),
+                          ),
+                        },
+                      }),
+                    ]
+                  : []),
+              ],
               createElement(Root, {
                 data: result.data,
                 viewImportMap,
                 viewModules,
                 serverQueries,
                 dictionarySink,
+                cspNonce,
                 key: "root",
               }),
-            ],
+            ),
           }),
           {
             bootstrapScriptContent: bootstrapScriptContent(
               `window.__GEMI_DATA__ = ${htmlSafeJson(result.data)}`,
             ),
             bootstrapModules: reactBootstrapModules,
+            // React's own inline scripts: the bootstrap script, the reveal
+            // scripts of streamed boundaries, its module preloads (#1195).
+            // Scripts only: a style nonce would make React drop the app's
+            // `<style precedence>` rules that carry none.
+            nonce: cspNonce,
             signal: deadline.signal,
             ...(settled ? { progressiveChunkSize: Number.MAX_SAFE_INTEGER } : {}),
             // A query rejecting inside a streamed segment is expected: React
@@ -1022,9 +1172,10 @@ export class ViewRouteDispatcher {
                 }
               }),
           },
-          dictionarySink),
+          dictionarySink,
+          cspNonce),
           {
-            status: !currentPathName ? (props.refusedStatus ?? 404) : 200,
+            status: !currentPathName ? (props.refusedStatus ?? 404) : (props.status ?? 200),
             headers,
           },
         );
@@ -1049,20 +1200,27 @@ export class ViewRouteDispatcher {
             process.env.NODE_ENV === "development"
               ? ["/render-error.js", ...reactBootstrapModules]
               : reactBootstrapModules,
+          nonce: cspNonce,
         });
         // The failed-render body still closes, and the span-ending hook is
         // pinned to the body closing, not the render succeeding — a span that
         // only ends on happy paths leaks for exactly the requests worth
         // seeing. No shell mark: this body is one settled error document.
         return new Response(
-          injectQueryPayloads(stream, serverQueries, {
-            onClose: () =>
-              runInRequestScope(() =>
-                this.completeStream(req, serverQueries.summarize(deadline.signal.aborted)),
-              ),
-          }),
+          injectQueryPayloads(
+            stream,
+            serverQueries,
+            {
+              onClose: () =>
+                runInRequestScope(() =>
+                  this.completeStream(req, serverQueries.summarize(deadline.signal.aborted)),
+                ),
+            },
+            undefined,
+            cspNonce,
+          ),
           {
-            status: !currentPathName ? (props.refusedStatus ?? 404) : 200,
+            status: !currentPathName ? (props.refusedStatus ?? 404) : (props.status ?? 200),
             headers,
           },
         );
@@ -1112,9 +1270,15 @@ export class ViewRouteDispatcher {
 
   async handleViewRequest(req: Request, carried?: CarriedContext | null) {
     const url = new URL(req.url);
-    const isViewDataRequest = url.pathname.endsWith(".json");
-    const isOgRequest = url.pathname.endsWith(".og");
-    const urlPathnameWithLocale = url.pathname.replace(".json", "").replace(".og", "");
+    // A file route declared at the literal path (`/.well-known/x.json`) is
+    // that file, not a view's data URL (#1275). Only the suffix is cut.
+    const isViewDataRequest = isViewDataPath(this.flatViewRoutes, url.pathname);
+    const isOgRequest = isViewOgPath(this.flatViewRoutes, url.pathname);
+    const urlPathnameWithLocale = isViewDataRequest
+      ? url.pathname.slice(0, -".json".length)
+      : isOgRequest
+        ? url.pathname.slice(0, -".og".length)
+        : url.pathname;
 
     const [, maybeLocale, ...rest] = urlPathnameWithLocale.split("/");
     let urlPathname = urlPathnameWithLocale;
@@ -1233,6 +1397,10 @@ export class ViewRouteDispatcher {
     let featureGates: string[] = [];
     // The matched route's `.static()` options, if it has any.
     let staticView: StaticViewOptions | undefined;
+    // Whether the path names a route at all, whatever happens to it later.
+    let matched = false;
+    // A `this.file(...)` route: an asset, not a page.
+    let fileRoute = false;
 
     try {
       let match = matchViewRoute(this.flatViewRoutes, urlPathname);
@@ -1242,6 +1410,7 @@ export class ViewRouteDispatcher {
         match = null;
       }
       if (match) {
+        matched = true;
         currentPathName = match.routePath;
         params = match.params;
         handlers = match.route.exec;
@@ -1250,6 +1419,7 @@ export class ViewRouteDispatcher {
         noStream = middlewares.includes("no-stream");
         noTheme = middlewares.includes(NO_THEME_DIRECTIVE);
         staticView = match.route.static;
+        fileRoute = match.route.segments.at(-1)?.viewPath === "FILE";
 
         // Only navigations skip work. A document request renders the whole
         // tree, and the client has nothing to carry forward yet.
@@ -1340,14 +1510,28 @@ export class ViewRouteDispatcher {
       // its own — no `i18n-locale`, `session_id` or `csrf_token` — unless it
       // asked for one. A per-visitor `Set-Cookie` is what keeps a CDN from
       // caching a page. The handler and middleware still set what they set.
-      const staticCookies = staticCookiePolicy(staticView);
+      //
+      // A path no route matches is already known to render `notFound`, so it
+      // takes that page's policy (#828).
+      //
+      // A file route is an asset, and gets the same treatment as a static
+      // view with no opt-ins (#1094).
+      const staticCookies = staticCookiePolicy(
+        fileRoute
+          ? {}
+          : (staticView ??
+              (currentPathName === null && !isViewDataRequest
+                ? this.notFound?.static
+                : undefined)),
+      );
 
       if (urlLocale) {
         const locale = urlLocale.replaceAll("/", "");
         Lang.setLocale(locale, { cookie: staticCookies.locale });
       } else if (translator.isLocaleAware && !localeRouted) {
         // Out of locale routing: the default locale, not the visitor's, and no
-        // cookie. Middleware may still pick one with `Lang.setLocale`.
+        // cookie, unless `detectLocale` names one below. Middleware may still
+        // pick one with `Lang.setLocale`.
         ctx.setLocale(translator.defaultLocale);
       } else {
         Lang.setLocale(undefined, { cookie: staticCookies.locale });
@@ -1379,6 +1563,22 @@ export class ViewRouteDispatcher {
         // as a blank page. It renders the app's `404` view instead, under the
         // refusal's own status.
         let refusedStatus: number | null = null;
+
+        // These views' own locale (#1092): before middleware and whether or
+        // not a route matched, so the not-found page sees it too. Here rather
+        // than above so a throw reaches `onRequestFail`.
+        if (this.detectLocale && !localeRouted && app(Translator).isLocaleAware) {
+          const { supportedLocales, defaultLocale } = app(Translator);
+          const detected = await this.detectLocale(httpRequest, { supportedLocales, defaultLocale });
+          const locale =
+            typeof detected === "string"
+              ? resolveLocale(detected, supportedLocales, defaultLocale)
+              : null;
+          if (locale) {
+            ctx.setLocale(locale);
+          }
+        }
+
         try {
           await app(MiddlewareRegistry).runMiddleware(middlewares);
         } catch (err) {
@@ -1524,9 +1724,42 @@ export class ViewRouteDispatcher {
 
         // The `404` view has no handler of its own: this is where the app
         // gives it a title and metadata (#954).
+        let notFoundProps: void | Record<string, unknown> = undefined;
         if (currentPathName === null) {
-          await this.hooks.onNotFound(httpRequest, { status: refusedStatus ?? 404 });
+          notFoundProps = await this.hooks.onNotFound(httpRequest, {
+            status: refusedStatus ?? 404,
+          });
+          // Out of locale routing, the not-found page renders in the locale
+          // current now, so `onNotFound` (or a handler before it threw) may
+          // pick it with `Lang.setLocale` (#1099). `detectLocale` runs
+          // before anyone knows the request ends here, so a rule meant only
+          // for the 404 (say, `Accept-Language` where pages ignore it) has
+          // nowhere else to live. Matched pages keep the payload decided
+          // above; on locale-routed views the URL decides.
+          if (isI18nEnabled && !localeRouted && ctx.locale && ctx.locale !== i18n.currentLocale) {
+            const locale = ctx.locale;
+            i18n = {
+              ...i18n,
+              currentLocale: locale,
+              dictionary: {
+                [locale]: hasLegacyDictionaries
+                  ? translator.getPageTranslations(locale, httpRequest.routePath)
+                  : {},
+              },
+            };
+            await preloadDictionaries(locale);
+          }
         }
+
+        // The direction the page's locale is written in, settled once the
+        // locale is. The layout's `htmlAttributes.dir`, `useDirection()` and
+        // the bidi isolation of interpolated values all read it, so the server
+        // and the hydrating browser agree, and `translation.directions`
+        // reaches the browser without shipping the config.
+        i18n = {
+          ...i18n,
+          dir: translator.direction(i18n.currentLocale ?? i18n.defaultLocale),
+        };
 
         // The app's default fills whatever the handlers left unset (#1042).
         if (this.defaultMeta && !ctx.metadata.hasAllDefaultFields) {
@@ -1536,12 +1769,26 @@ export class ViewRouteDispatcher {
               : this.defaultMeta,
           );
         }
+        // And whether these views may be translated (#1087).
+        if (this.translate !== undefined) {
+          ctx.metadata.applyTranslateDefault(this.translate);
+        }
 
         const cookies = ctx.cookies;
         const headers = ctx.headers;
         // A refusal depends on who asked, and turns into the page itself
         // when they may see it, at the same url: nothing may replay it.
         if (refusedStatus !== null) {
+          headers.set("Cache-Control", "no-store");
+        }
+        // The status the route's own page answers with (#1456), named by its
+        // loader or middleware with `req.ctx().setStatus`. Only for the
+        // route's own view: a request that became the `404` view answers that.
+        const pageStatus = currentPathName ? (ctx.status ?? 200) : null;
+        // A 429 or a 503 is a moment's answer: no cache keeps it unless the
+        // loader said how. Before the static view's `cacheControl`, which
+        // leaves a header that is there alone.
+        if (pageStatus !== null && pageStatus >= 300 && !headers.has("Cache-Control")) {
           headers.set("Cache-Control", "no-store");
         }
 
@@ -1576,22 +1823,40 @@ export class ViewRouteDispatcher {
           breadcrumbs[`${key}:${currentPathName}`] = (value as any).breadcrumb;
           viewData[key] = value;
         }
+        // The static not-found document's props (#828). Only there: the app's
+        // hydrated `404` would ship them in its payload to a view that takes none.
+        const notFoundDocument =
+          currentPathName === null && this.notFound && !isViewDataRequest
+            ? this.notFound.static
+            : undefined;
+        if (notFoundDocument && notFoundProps) {
+          viewData["404"] = notFoundProps;
+        }
 
         const fileOutput: FileOutput | undefined = (viewData as any).FILE;
         if (fileOutput) {
-          for (const cookie of cookies) {
-            headers.append("Set-Cookie", cookie.toString());
-          }
-
+          // No `session_id` of gemi's own, as for a static view: the cookies
+          // sent are the ones the handler and middleware set.
           try {
-            await this.onRequestEnd(httpRequest);
+            await this.onRequestEnd(httpRequest, { mintSession: false });
           } catch (err) {
             Log.error(err?.message ?? 'Error in "onRequestEnd" event handler', {
               err: JSON.stringify(err),
             });
           }
 
-          return await createFileResponse(fileOutput, headers);
+          // A handler's own Response carries the context too — `cache:public`,
+          // a `Vary` — with its own headers winning, as on an api route.
+          let response: Response;
+          if (fileOutput instanceof Response) {
+            response = mergeContextIntoResponse(fileOutput, headers, cookies);
+          } else {
+            for (const cookie of cookies) {
+              headers.append("Set-Cookie", cookie.toString());
+            }
+            response = await createFileResponse(fileOutput, headers);
+          }
+          return dropCookiesFromSharedCacheable(response, currentPathName);
         }
 
         if (isViewDataRequest) {
@@ -1604,6 +1869,7 @@ export class ViewRouteDispatcher {
           headers.append("Vary", PARTIAL_RENDER_HEADER);
 
           cookies.forEach((cookie) => headers.append("Set-Cookie", cookie.toString()));
+          privateWhenSettingCookies(headers, currentPathName);
 
           await this.hooks.onRequestEnd(httpRequest);
 
@@ -1640,6 +1906,13 @@ export class ViewRouteDispatcher {
             ),
             {
               headers,
+              // The status the page load answers (#1427): a path no route
+              // has, a missing record or a refusal is not a 200 to whoever
+              // probes the `.json` address. The client router reads an NDJSON
+              // body whatever its status; `is404` is what it renders by.
+              // A loader's own status (#1456) the same way: the client router
+              // renders the route's view by the envelope, not the status.
+              status: pageStatus ?? refusedStatus ?? 404,
             },
           );
         }
@@ -1654,14 +1927,18 @@ export class ViewRouteDispatcher {
         // without the (CDN-hostile) Vary.
         // A static view is one settled body for everyone, like `no-stream` —
         // unless the request became a 404, which renders as usual.
-        if (!noStream && !(staticView && currentPathName)) {
+        //
+        // A missing record turned a static route into the app's hydrated
+        // `404`, which gets the cookies a hydrated page does — or into the
+        // static `notFound` document, which gets that page's (#828).
+        const documentStatic = currentPathName ? staticView : notFoundDocument;
+        const staticDocument = Boolean(documentStatic);
+        const documentCookies = staticCookiePolicy(documentStatic);
+        if (!noStream && !staticDocument) {
           headers.append("Vary", "User-Agent");
         }
 
-        // A missing record turned a static route into the app's hydrated
-        // `404`, which gets the cookies a hydrated page does.
-        const staticDocument = Boolean(staticView && currentPathName);
-        if (!staticDocument || staticCookies.session) {
+        if (!staticDocument || documentCookies.session) {
           ensureSessionId();
         }
 
@@ -1671,7 +1948,7 @@ export class ViewRouteDispatcher {
 
         // const { csrfToken, csrfTokenHMAC } = this.generateCSRFTokenWithHmac();
 
-        if (!staticDocument || staticCookies.csrf) {
+        if (!staticDocument || documentCookies.csrf) {
           const csrfToken = Bun.CSRF.generate(process.env.SECRET);
           headers.append(
             "Set-Cookie",
@@ -1681,7 +1958,7 @@ export class ViewRouteDispatcher {
 
         try {
           await this.onRequestEnd(httpRequest, {
-            mintSession: !staticDocument || staticCookies.session,
+            mintSession: !staticDocument || documentCookies.session,
           });
         } catch (err) {
           Log.error(err?.message ?? 'Error in "onRequestEnd" event handler', {
@@ -1689,8 +1966,28 @@ export class ViewRouteDispatcher {
           });
         }
 
-        if (staticDocument) {
-          applyStaticCacheControl(headers, staticView!);
+        // The `notFound` page's `cacheControl` is for a path no route has
+        // (#828). A route that became a 404 (a refusal, a missing record, a
+        // feature gate) depends on who asked, so a shared cache must not keep it.
+        if (staticDocument && (currentPathName || !matched)) {
+          applyStaticCacheControl(headers, documentStatic!);
+        }
+        // A hydrated page under `cache:public` sets `session_id` and
+        // `csrf_token`, so it is lowered to private (#1098). A static page
+        // that set a cookie is already `private, no-store` above.
+        privateWhenSettingCookies(headers, currentPathName);
+
+        // A hydrated document's inline scripts carry the request's nonce, the
+        // one the app's own CSP header reads with `cspNonce()` (#1195). A
+        // static one has none of its own: its scripts are allowed by hash
+        // (`renderStatic`), so it stays one cacheable body.
+        const cspNonce = staticDocument ? undefined : cspNonceOf(req);
+        if (!staticDocument) {
+          applyStrictCsp(headers, this.csp, { nonce: cspNonce });
+        }
+        // Whoever minted it, a nonce must not reach a shared cache.
+        if (mintedCspNonce(req)) {
+          privateWhenNonced(headers, currentPathName, staticDocument);
         }
 
         return await this.render({
@@ -1716,9 +2013,12 @@ export class ViewRouteDispatcher {
           features: pageData.features,
           isOgRequest,
           // Not when the request became a 404 (a gate or a missing record):
-          // that renders the app's `404` view, which hydrates as usual.
-          staticView: currentPathName ? staticView : undefined,
+          // that renders the app's `404` view, which hydrates as usual —
+          // unless these views have a static `notFound` (#828).
+          staticView: documentStatic,
           refusedStatus: refusedStatus ?? undefined,
+          status: pageStatus ?? undefined,
+          cspNonce,
         });
       } catch (err) {
         if (err.kind === GEMI_REQUEST_BREAKER_ERROR) {
@@ -1757,6 +2057,11 @@ export class ViewRouteDispatcher {
       }
     }, carried);
   }
+}
+
+/** `elements` with the request's CSP nonce, when there is one (#1195). */
+function withNonce(elements: ReactElement[], nonce: string | undefined): ReactElement[] {
+  return nonce ? elements.map((element) => cloneElement(element, { nonce } as never)) : elements;
 }
 
 /** The visitor's stored theme, if the cookie holds one gemi recognises. */

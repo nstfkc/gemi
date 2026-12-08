@@ -12,12 +12,15 @@ import {
   type WithMutationErrorHelpers,
 } from "./MutationError";
 import { realtime } from "./realtime/loader";
+import { reportAuthenticationRefusal } from "./authenticationErrors";
 import { SOCKET_ID_HEADER } from "../services/broadcast/socketHeader";
-import { QueryManagerContext } from "./QueryManagerContext";
+import { QueryConfigContext, QueryManagerContext } from "./QueryManagerContext";
+import { RequestTimeoutError, startRequestTimeout } from "./requestTimeout";
 import type { QueryUpdate } from "./useSetQueryData";
 import { loadLazy } from "./lazyModule";
 import { mutationExtras, preloadMutationExtras } from "./mutationModules";
 import { readResponseBody } from "./helpers/readResponseBody";
+import { INVALIDATE_HEADER, decodeInvalidationKeys } from "../utils/invalidation";
 
 type Methods = {
   POST: {
@@ -73,19 +76,71 @@ type Config<T, E = never> = {
   onCanceled?: () => void;
   concurrency?: MutationConcurrency;
   /**
+   * How long the request may wait for its answer, in ms. Past it the request
+   * is aborted and `onError` gets a `RequestTimeoutError`; it is not sent
+   * again. Defaults to `queryConfig.mutationTimeout`; unset, it waits as long
+   * as the browser does.
+   */
+  timeout?: number;
+  /**
    * Queries the answer is written into on success, before `onSuccess`, with
    * no refetch: `{ path, params?, search?, data? }`. Without `data` the
    * answer is written as is; `data(answer, current)` builds the next value
    * from it and what is cached (#897).
    */
   updates?: ReadonlyArray<QueryUpdate<T>>;
+  /**
+   * The queries a successful answer makes out of date (#1329). Every mounted
+   * `useQuery` reading one refetches; a cached one that is not on screen is
+   * marked stale. A key is a query's path (`"/posts"`, every search variant
+   * of it), one variant (`"/posts?status=open"`), or a prefix ending in `*`
+   * (`"/posts/*"`). `:param` segments are filled from the mutation's params
+   * and the route's.
+   *
+   * The server can name them too, with `Query.invalidate()` in the handler:
+   * both are honoured.
+   */
+  invalidates?: ReadonlyArray<InvalidationKey>;
 };
 
+type GetPaths = {
+  [K in keyof RPC as K extends `GET:${infer P}` ? P : never]: true;
+};
+
+/** A query's path, a `path?search` variant, or a prefix ending in `*`. */
+export type InvalidationKey = keyof GetPaths | (string & {});
+
+// The keys a settled request invalidates: the hook's own `invalidates` when it
+// succeeded, and the ones the server named in the answer either way, since it
+// knows what it wrote.
+function invalidatedKeys(
+  ok: boolean,
+  invalidates: ReadonlyArray<string> | undefined,
+  params: Record<string, any>,
+  header: string | null,
+) {
+  const own = ok
+    ? (invalidates ?? []).map((key) => {
+        const at = key.indexOf("?");
+        const path = at === -1 ? key : key.slice(0, at);
+        return applyParams(path, params) + (at === -1 ? "" : key.slice(at));
+      })
+    : [];
+  return [...own, ...decodeInvalidationKeys(header)];
+}
+
 /**
- * Callbacks for one `trigger` call. They run after the hook's own, and only
- * when the hook's would: in `"latest"` mode a superseded call runs neither.
+ * Options for one `trigger` call. The callbacks run after the hook's own, and
+ * only when the hook's would: in `"latest"` mode a superseded call runs
+ * neither.
+ *
+ * `params` are the route params for this call alone, merged over the hook's
+ * (which are merged over the page's), so a component can post to the item it
+ * picks at click time: `trigger(body, { params: { productId } })` (#1438).
+ * They fill `:param` segments in `invalidates` keys and `updates` paths too.
  */
-export type MutationCallConfig<T, E = never> = {
+export type MutationCallConfig<T, E = never, P = Record<string, any>> = {
+  params?: P;
   onSuccess?: (data: T) => void;
   onError?(error: WithMutationErrorHelpers<MutationError | E>): void;
 };
@@ -129,6 +184,31 @@ type State<T, E = never> = {
   pending: number;
 };
 
+/**
+ * What `useMutation` and its `usePost`/`usePut`/`usePatch`/`useDelete`
+ * wrappers return. Spelled out because, with `P` the route's params, the
+ * inferred type grew past what the compiler will write into a declaration
+ * (TS7056).
+ *
+ * It must declare exactly what the inferred type did in 0.255.0 (#1441):
+ * the wrappers pass the route's own `Data`/`ErrorOf`, never their `T`/`E`
+ * (which `config.updates` can infer to something else), `error` is not
+ * `| null`, and `trigger` resolves `R`, which is `T | undefined` only for
+ * `useMutation`. `useMutation.result.types.test.ts` pins all of it.
+ */
+export type MutationResult<T, E, U, P, R = T> = {
+  data: T;
+  error: WithMutationErrorHelpers<MutationError | E>;
+  loading: boolean;
+  pending: number;
+  formData: FormData;
+  cancel: () => void;
+  trigger: {
+    (input?: U, call?: MutationCallConfig<T, E, P>): Promise<R>;
+    formData(formData: FormData): Promise<T>;
+  };
+};
+
 export function useMutation<
   M extends keyof Methods,
   K extends keyof Methods[M],
@@ -142,12 +222,13 @@ export function useMutation<
     options?: { params?: Partial<ParseParams<K>>, search?: Record<string, string> },
     config?: Partial<Config<T, E>>,
   ]
-) {
+): MutationResult<T, E, U, Partial<ParseParams<K>>, T | undefined> {
   const _params = useParams();
   // A write may have moved the data behind any page warmed ahead of a click,
   // and a prefetched payload is committed wholesale — into the query cache too.
   const { clearPrefetchCache } = useContext(ClientRouterContext);
-  const { getResource } = useContext(QueryManagerContext);
+  const { getResource, allResources } = useContext(QueryManagerContext);
+  const appTimeout = useContext(QueryConfigContext)?.mutationTimeout;
   const [state, setState] = useState<State<T, E>>({
     data: null,
     error: null,
@@ -199,7 +280,7 @@ export function useMutation<
 
   async function trigger(
     input?: U,
-    call: MutationCallConfig<T, E> = {},
+    call: MutationCallConfig<T, E, Partial<ParseParams<K>>> = {},
   ): Promise<T | undefined> {
     const controller = new AbortController();
     abortController.current = controller;
@@ -250,8 +331,11 @@ export function useMutation<
         formData.current = new FormData();
       }
     };
-    const params =
-      "params" in inputs ? { ..._params, ...inputs.params } : _params;
+    const params = {
+      ..._params,
+      ...("params" in inputs ? inputs.params : {}),
+      ...call.params,
+    };
     const search = "search" in inputs ? inputs.search : {};
     const searchParams = new URLSearchParams(search);
     const finalUrl = [applyParams(String(url).replace(`${method}:`, ""), params), searchParams.toString()].filter(Boolean).join("?");
@@ -272,6 +356,8 @@ export function useMutation<
     }
 
     const socketId = realtime.client?.socketId;
+    const timeoutMs = options.timeout ?? appTimeout;
+    const timeout = startRequestTimeout(controller, timeoutMs);
     try {
       const response = await fetch(`/api${finalUrl}`, {
         method,
@@ -286,6 +372,13 @@ export function useMutation<
       });
 
       const data = await readResponseBody(response);
+      timeout.clear();
+      const invalidated = invalidatedKeys(
+        response.ok,
+        options.invalidates,
+        params,
+        response.headers?.get(INVALIDATE_HEADER) ?? null,
+      );
       // `data.error` rather than the envelope around it: `onError` is typed
       // `(error: MutationError) => void`, and the envelope has no `kind` to
       // branch on. A body without one — an app's own `HttpResponse.json` —
@@ -295,7 +388,10 @@ export function useMutation<
         : await withErrorHelpers<MutationError | E>(mutationErrorFromBody(data, response.status));
       // Loaded before the check below, so a request superseded while it waits
       // for the module writes nothing.
-      const extras = response.ok && options.updates ? await loadOrNull() : null;
+      const extras =
+        (response.ok && options.updates) || invalidated.length > 0 ? await loadOrNull() : null;
+      // Before the superseded check: the write happened either way.
+      extras?.invalidateQueries(allResources(), invalidated);
 
       // A superseded request has nothing left to say: a newer submit is what
       // the user is waiting on, and its state is the state on screen.
@@ -314,11 +410,21 @@ export function useMutation<
 
         options.onError(error!);
         call.onError?.(error!);
+        // The caller has its error, unchanged; `onAuthenticationError` hears
+        // about an `authentication` refusal as well (#1119).
+        reportAuthenticationRefusal({
+          source: "mutation",
+          path: finalUrl,
+          status: response.status,
+          body: data,
+          headers: response.headers,
+          error,
+        });
         return;
       }
 
       clearPrefetchCache?.();
-      extras?.applyQueryUpdates(getResource, _params, options.updates, data);
+      extras?.applyQueryUpdates(getResource, { ..._params, ...call.params }, options.updates, data);
       options.onSuccess(data);
       call.onSuccess?.(data);
 
@@ -326,7 +432,12 @@ export function useMutation<
 
       return data as T;
     } catch (thrown) {
-      const error = await withErrorHelpers(thrown as MutationError);
+      timeout.clear();
+      // Aborted by `timeout`, not by `cancel()`: a failure of its own.
+      const failure = timeout.timedOut()
+        ? new RequestTimeoutError(`/api${finalUrl}`, timeoutMs!)
+        : thrown;
+      const error = await withErrorHelpers(failure as MutationError);
       if (isSuperseded()) {
         settle((prev) => prev, true);
         return;
@@ -393,7 +504,7 @@ export function usePost<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-) {
+): MutationResult<Data<"POST", K>, ErrorOf<"POST", K>, Body<"POST", K>, Partial<ParseParams<K>>> {
   return useMutation("POST", url, ...(args as any));
 }
 
@@ -407,7 +518,7 @@ export function usePut<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-) {
+): MutationResult<Data<"PUT", K>, ErrorOf<"PUT", K>, Body<"PUT", K>, Partial<ParseParams<K>>> {
   return useMutation("PUT", url, ...(args as any));
 }
 
@@ -421,7 +532,7 @@ export function usePatch<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-) {
+): MutationResult<Data<"PATCH", K>, ErrorOf<"PATCH", K>, Body<"PATCH", K>, Partial<ParseParams<K>>> {
   return useMutation("PATCH", url, ...(args as any));
 }
 
@@ -435,7 +546,7 @@ export function useDelete<
     options?: { params?: Partial<ParseParams<K>> },
     config?: Partial<Config<T, E>>,
   ]
-) {
+): MutationResult<Data<"DELETE", K>, ErrorOf<"DELETE", K>, Body<"DELETE", K>, Partial<ParseParams<K>>> {
   return useMutation("DELETE", url, ...(args as any));
 }
 
@@ -447,7 +558,7 @@ export function useUpload<
   url: K,
   ...args: [
     options?: { params?: Partial<ParseParams<K>> },
-    config?: Partial<Omit<Config<T, E>, "concurrency">>,
+    config?: Partial<Omit<Config<T, E>, "concurrency" | "timeout">>,
   ]
 ) {
   const [state, setState] = useState<"idle" | "uploading" | "done" | "error">(
@@ -456,7 +567,7 @@ export function useUpload<
   const [progress, setProgress] = useState(0);
   const _params = useParams();
   const { clearPrefetchCache } = useContext(ClientRouterContext);
-  const { getResource } = useContext(QueryManagerContext);
+  const { getResource, allResources } = useContext(QueryManagerContext);
   const abortRef = useRef<VoidFunction | null>(null);
 
   const [inputs = {}, options = defaultOptions] = args ?? [];
@@ -486,12 +597,16 @@ export function useUpload<
   // cancelled upload's `trigger` never settled (issue #671).
   const trigger = async (
     fileList: FileList | null | File,
+    call: { params?: Partial<ParseParams<K>> } = {},
   ): Promise<T | undefined> => {
     if (!fileList) {
       return;
     }
-    const params =
-      "params" in inputs ? { ..._params, ...inputs.params } : _params;
+    const params = {
+      ..._params,
+      ...("params" in inputs ? inputs.params : {}),
+      ...call.params,
+    };
     const finalUrl = applyParams(String(url).replace("POST:", ""), params);
 
     const method = "POST";
@@ -561,6 +676,16 @@ export function useUpload<
         return;
       }
 
+      const invalidated = invalidatedKeys(
+        outcome.status >= 200 && outcome.status <= 299,
+        options.invalidates,
+        params,
+        xhr.getResponseHeader(INVALIDATE_HEADER),
+      );
+      if (invalidated.length > 0) {
+        (await loadOrNull())?.invalidateQueries(allResources(), invalidated);
+      }
+
       if (outcome.status < 200 || outcome.status > 299) {
         let error: MutationError | E = {
           kind: "server_error",
@@ -578,12 +703,26 @@ export function useUpload<
         const failure = await withErrorHelpers(error);
         setState("error");
         options?.onError?.(failure);
+        let body: unknown = null;
+        try {
+          body = JSON.parse(outcome.body);
+        } catch {
+          // Not JSON: not a refusal of gemi's.
+        }
+        reportAuthenticationRefusal({
+          source: "mutation",
+          path: finalUrl,
+          status: outcome.status,
+          body,
+          headers: { get: (name) => xhr.getResponseHeader(name) },
+          error: failure,
+        });
         return;
       }
       const json = JSON.parse(outcome.body);
       clearPrefetchCache?.();
       if (options.updates) {
-        (await loadOrNull())?.applyQueryUpdates(getResource, _params, options.updates, json);
+        (await loadOrNull())?.applyQueryUpdates(getResource, { ..._params, ...call.params }, options.updates, json);
       }
       options?.onSuccess?.(json);
       setState("done");

@@ -29,6 +29,10 @@ export type {
   AttachOptions,
   AgentRequestBody,
   AgentStopBody,
+  ChatBusyPolicy,
+  ChatError,
+  ChatRetry,
+  ChatPendingToolCall,
   ChatStatus,
   SendMessageOptions,
   UseChatParams,
@@ -49,6 +53,7 @@ export type {
   AgentStreamFrame,
   ClientToolResult,
   ClientTurn,
+  TurnEvent,
   FilePart,
   FinishReason,
   // The nested transcript is something a chat UI renders, so it belongs in the
@@ -66,7 +71,9 @@ export type {
   ToolProgress,
   ToolApprovalRecord,
   ToolResultPart,
+  JsonToolShapes,
   ToolShape,
   ToolShapes,
   Usage,
 } from "../types";
+export type { Jsonify } from "../../utils/jsonify";

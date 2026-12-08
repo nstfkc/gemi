@@ -5,7 +5,14 @@
 // `../gemi.d.ts`.
 
 export { useQuery } from "./useQuery";
+export { useCspNonce } from "./cspNonce";
 export type { QueryResult, GemiQueryDefaults } from "./useQuery";
+export { useMultipleQuery } from "./useMultipleQuery";
+export type {
+  MultipleQueryConfig,
+  MultipleQueryEntry,
+  MultipleQueryReturn,
+} from "./useMultipleQuery";
 export { useInfiniteQuery } from "./useInfiniteQuery";
 export type {
   InfiniteQueryConfig,
@@ -13,19 +20,28 @@ export type {
 } from "./useInfiniteQuery";
 export { QueryError } from "./QueryError";
 export { isRetryableQueryError } from "./retryPolicy";
+export { RequestTimeoutError } from "./requestTimeout";
 export type {
   QueryFailure,
   RetryOption,
   RetryDelayOption,
 } from "./retryPolicy";
 export { useMutation, useDelete, usePatch, usePost, usePut, useUpload } from "./useMutation";
-export type { MutationCallConfig, MutationConcurrency } from "./useMutation";
+export type { InvalidationKey, MutationCallConfig, MutationConcurrency, MutationResult } from "./useMutation";
 export { useMutate } from "./useMutate";
+export { useInvalidate } from "./useInvalidate";
 export { fetchBlob, fetchText } from "./fetchFile";
 export type { FetchedBlob, FetchedText, FetchFileOptions, FilePath } from "./fetchFile";
 export { useSetQueryData } from "./useSetQueryData";
 export type { QueryTarget, QueryUpdate } from "./useSetQueryData";
 export { useSubscription } from "./useSubscription";
+export { useWorkflow } from "./useWorkflow";
+export type {
+  EachProgress,
+  UseWorkflowConfig,
+  WorkflowStepStatus,
+  WorkflowUpdate,
+} from "./useWorkflow";
 export { useChannel, useChannelInvalidate } from "./useChannel";
 export type {
   ChannelPattern,
@@ -102,6 +118,10 @@ export type { ExternalLinkProps, LinkProps, PrefetchStrategy } from "./Link";
 export { Redirect } from "./Redirect";
 export { init, create } from "./init";
 export type { InitOptions } from "./init";
+export type {
+  AuthenticationErrorContext,
+  OnAuthenticationError,
+} from "./authenticationErrors";
 export {
   isChunkLoadError,
   recoverFromChunkLoadError,
@@ -130,7 +150,7 @@ export type { ViewProps, LayoutProps, ViewPaths, ApiPaths } from "./types";
 export type { CreateI18nDictionary } from "./I18nContext";
 
 export { Image } from "./Image";
-export { Head } from "./Head";
+export { Head, type HeadThemeColor, type HeadViewport } from "./Head";
 export {
   textDirection,
   type HtmlAttributes,
@@ -155,6 +175,8 @@ export { useDictionary } from "./useDictionary";
 export { defineDictionary, type DictionaryHandle } from "../i18n/defineDictionary";
 export { useLocale } from "./useLocale";
 export { useFormatter } from "./useFormatter";
+export { useDirection } from "./useDirection";
+export { isolate, type TextDirection } from "../i18n/direction";
 export type { Formatter, DateInput } from "../i18n/formatter";
 
 // Open Graph

@@ -29,10 +29,11 @@ import { I18nProvider } from "./I18nContext";
 import { useNavigate } from "./useNavigate";
 import { type PageData, type RouteState, RouteStateProvider } from "./RouteStateContext";
 import { applyParams } from "../utils/applyParams";
-import { Action } from "history";
+import type { Action } from "history";
 import { useRouteData } from "./useRouteData";
-import { updateMeta } from "./Head";
-import { resolveHtmlAttributes, type RootLayoutProps } from "./htmlAttributes";
+import { rememberDocumentLocale, updateMeta } from "./Head";
+import { resolveHtmlAttributes, textDirection, type RootLayoutProps } from "./htmlAttributes";
+import { DocumentDirectionContext } from "./useDirection";
 import { RouteTransitionProvider } from "./RouteTransitionProvider";
 import { ThemeProvider } from "./ThemeProvider";
 import { initialRenderedRoute } from "../utils/partialRender";
@@ -40,40 +41,22 @@ import { mergeCarriedSegments } from "./helpers/mergeCarriedSegments";
 import { routeDataUrl } from "./helpers/routeDataUrl";
 import { loadRoutePayload } from "./helpers/loadRoutePayload";
 import { isExternalRedirect } from "../utils/intendedUrl";
-import { navigationStarted, recoverFromBuildMismatch } from "./chunkLoadRecovery";
+import {
+  resetAuthenticationIncident,
+  setAuthenticationNavigator,
+} from "./authenticationErrors";
+import {
+  isChunkLoadError,
+  navigationStarted,
+  recoverFromBuildMismatch,
+  recoverFromRedirectLoop,
+} from "./chunkLoadRecovery";
+import { restoreScroll } from "./scrollRestoration";
 
 declare global {
   interface Window {
-    scrollHistory: Map<string, number>;
     loaders: Record<string, () => void>;
   }
-}
-
-function restoreScroll(action: Action | null = null, _pathname = "no path") {
-  if (action === null) {
-    return;
-  }
-
-  const { pathname, search, hash } = window.location;
-
-  const key = [pathname, search, hash].join("");
-  const sh = window.scrollHistory;
-
-  const scrollPosition = sh?.get(key);
-
-  if (action !== Action.Pop) {
-    window.scrollTo(0, 0);
-  } else {
-    // In dev mode the effect runs scroll restoration
-    // will be called twice, this if statement prevents
-    // scroll to top
-    if (!scrollPosition) {
-      return;
-    }
-    window.scrollTo(0, scrollPosition ?? 0);
-  }
-
-  sh?.delete(key);
 }
 
 function sameViews(a: string[] = [], b: string[] = []) {
@@ -86,19 +69,51 @@ interface RouteProps {
   action: Action | null;
 }
 
+/**
+ * The error UI of a view that exports no `Error` of its own. Plain markup with
+ * a few inline styles, so it stays readable when the page's stylesheet is the
+ * thing that failed to load. A chunk that would not load (a deploy between page
+ * load and navigation, two releases serving at once) cannot be fixed by
+ * rendering the view again, since the browser keeps the failed import, so then
+ * it offers a full reload of the page instead of a reset.
+ */
 const DefaultQueryErrorFallback = (props: FallbackProps) => {
+  const stale = isChunkLoadError(props.error);
   return (
-    <div role="alert">
-      <p>Something went wrong.</p>
-      <button type="button" onClick={() => props.resetErrorBoundary()}>
-        Try again
+    <div role="alert" style={fallbackStyle}>
+      <p style={{ margin: "0 0 12px" }}>
+        {stale ? "This page didn't finish loading." : "Something went wrong."}
+      </p>
+      <button
+        type="button"
+        style={fallbackButtonStyle}
+        onClick={() => (stale ? window.location.reload() : props.resetErrorBoundary())}
+      >
+        {stale ? "Reload page" : "Try again"}
       </button>
     </div>
   );
 };
 
+const fallbackStyle = {
+  padding: "24px 16px",
+  fontFamily: "system-ui, -apple-system, sans-serif",
+  fontSize: "15px",
+  lineHeight: 1.5,
+} as const;
+
+const fallbackButtonStyle = {
+  font: "inherit",
+  padding: "6px 14px",
+  border: "1px solid currentColor",
+  borderRadius: "6px",
+  background: "transparent",
+  color: "inherit",
+  cursor: "pointer",
+} as const;
+
 const Route = memo((props: PropsWithChildren<RouteProps>) => {
-  const { componentPath, pathname, action, children } = props;
+  const { componentPath, pathname } = props;
   const { viewImportMap, getViewModule } = useContext(ComponentsContext);
   const { clearErrors } = useContext(QueryManagerContext);
   const { data } = useRouteData();
@@ -117,12 +132,6 @@ const Route = memo((props: PropsWithChildren<RouteProps>) => {
 
   const componentData = data?.[pathname]?.[componentPath] ?? {};
   const Component = viewImportMap[componentPath];
-
-  useEffect(() => {
-    if (!children) {
-      restoreScroll(action, componentPath);
-    }
-  }, [action, children, componentPath]);
 
   if (!Component) {
     const NotFound = viewImportMap["404"];
@@ -207,6 +216,14 @@ export const Tree = memo(
   },
 );
 
+/**
+ * How many redirects one navigation follows client-side before gemi stops and
+ * loads the page in full. Each hop is a `history.replaceState`, and a loop of
+ * them (two routes redirecting to each other) used to spin until the browser
+ * threw: Safari allows 100 calls in 10 seconds.
+ */
+const MAX_CLIENT_REDIRECTS = 5;
+
 const Routes = (props: { componentTree: ComponentTree }) => {
   const { componentTree } = props;
   const [isPending, startTransition] = useTransition();
@@ -238,6 +255,7 @@ const Routes = (props: { componentTree: ComponentTree }) => {
     pathname: routerSubject?.getValue().pathname,
     views: routerSubject?.getValue().views,
     action: null,
+    key: routerSubject?.getValue().key,
     hash: routerSubject?.getValue().hash,
     state: routerSubject?.getValue().state,
     routePath: routerSubject?.getValue().routePath,
@@ -250,7 +268,38 @@ const Routes = (props: { componentTree: ComponentTree }) => {
     appId: currentAppId,
   });
 
+  // Stable for the router's lifetime (#1383).
   const { replace } = useNavigate();
+
+  // `onAuthenticationError`'s `redirect()` navigates through the router, and
+  // its sign-in URL carries the page on screen without the locale segment, as
+  // the server's redirect does (#1119).
+  useEffect(
+    () =>
+      setAuthenticationNavigator({
+        replace: (path) => {
+          void replace(path);
+        },
+        current: () => {
+          const state = routerSubject?.getValue();
+          return state ? { pathname: state.pathname, search: state.search ?? "" } : null;
+        },
+      }),
+    [routerSubject, replace],
+  );
+  // Once per navigation, after it has committed: by the history entry, so two
+  // navigations that render the same views each get their scroll (#1215).
+  const { key: navigationKey, action, hash = "" } = routeState;
+  const shallow = Boolean(routeState.state?.shallow);
+  useEffect(() => {
+    if (navigationKey === undefined) return;
+    restoreScroll({ key: navigationKey, action, hash, shallow });
+  }, [navigationKey, action, hash, shallow]);
+
+  // A new page is a new incident.
+  useEffect(() => {
+    resetAuthenticationIncident();
+  }, [routeState.pathname, routeState.search]);
 
   // Adopt what the document was rendered with. Without this the initial payload
   // only ever reaches a component that mounts on the first render, and one that
@@ -281,9 +330,46 @@ const Routes = (props: { componentTree: ComponentTree }) => {
     committedViewsRef.current = routeState.views;
   }, [routeState.views]);
 
+  // What the subscriber below calls, read at call time. The subscription
+  // itself depends on nothing that changes between navigations (#1383): one
+  // that is torn down and re-made in a navigation's commit misses whatever a
+  // view's effect sends in that commit — the effects run child-first, between
+  // the unsubscribe and the new subscribe, and `Subject` does not replay.
+  const subscriberDepsRef = useRef({
+    fetchRouteCSS,
+    preloadRouteModules,
+    takePrefetched,
+    hydrate,
+    buildId,
+  });
+  useInsertionEffect(() => {
+    subscriberDepsRef.current = {
+      fetchRouteCSS,
+      preloadRouteModules,
+      takePrefetched,
+      hydrate,
+      buildId,
+    };
+  });
+
+  // The URLs the current navigation has been redirected through, starting with
+  // the one it set out for. `followingRedirectRef` is set just before the
+  // router follows a redirect, whose `replace` reaches the subscriber below
+  // synchronously, so that navigation carries the chain on; any other
+  // navigation starts a new one.
+  const redirectChainRef = useRef<string[]>([]);
+  const followingRedirectRef = useRef(false);
+
   useEffect(() => {
     return routerSubject?.subscribe(async (routerState) => {
+      const { fetchRouteCSS, preloadRouteModules, takePrefetched, hydrate, buildId } =
+        subscriberDepsRef.current;
       const { pathname, search, state, views } = routerState;
+      const here = currentUrl();
+      redirectChainRef.current = followingRedirectRef.current
+        ? [...redirectChainRef.current, here]
+        : [here];
+      followingRedirectRef.current = false;
       // A full load an earlier navigation started and the page is still here
       // for was cancelled ("Stay" on a dirty editor's prompt): this navigation
       // gets its own recovery rather than being discarded behind it.
@@ -335,7 +421,7 @@ const Routes = (props: { componentTree: ComponentTree }) => {
       //
       // The rejection is handled by the route's `lazy()`, which reaches the
       // same import, and by the chunk recovery inside `loadViewModule`; left
-      // unhandled here it was only noise in an error reporter (folio#2117).
+      // unhandled here it was only noise in an error reporter .
       for (const component of views) {
         loadViewModule(component).catch(() => {});
       }
@@ -376,18 +462,43 @@ const Routes = (props: { componentTree: ComponentTree }) => {
           appId,
           features,
         } = payload;
-        updateMeta(meta, i18n?.currentLocale ?? i18n?.defaultLocale);
+        updateMeta(meta, i18n?.currentLocale ?? i18n?.defaultLocale, i18n?.dir);
         if (directive?.kind === "Redirect") {
           // An absolute URL (`Redirect.external`, an off-origin sign-in page)
           // is not a route: the router would prefix a locale and look it up.
           if (isExternalRedirect(directive?.path)) {
             window.location.replace(directive.path);
           } else if (directive?.path) {
+            const chain = redirectChainRef.current;
+            const target = new URL(directive.path, window.location.href);
+            // Back to a URL this navigation already passed through, or more
+            // hops than any sane redirect chain takes: a loop. Following it
+            // would replace the history entry forever, so the page is loaded
+            // in full instead, once; the server answers a document request
+            // afresh. Refused (it already did that inside the cooldown), the
+            // current page stays on screen.
+            if (
+              chain.includes(target.pathname + target.search) ||
+              chain.length > MAX_CLIENT_REDIRECTS
+            ) {
+              console.error(
+                `gemi: stopped following client redirects that loop: ${[...chain, target.pathname + target.search].join(" -> ")}`,
+              );
+              if (!recoverFromRedirectLoop(target.href)) {
+                setIsFetching(false);
+              }
+              return;
+            }
             // `directive.path` is a concrete url the server built, not a route
             // pattern, so there is nothing to substitute. It used to need an
             // empty `params` and an `as unknown` to get past the signature —
             // the framework's own copy of the bug apps hit.
-            replace(directive.path);
+            followingRedirectRef.current = true;
+            void replace(directive.path);
+            // Only the navigation `replace` started synchronously may carry the
+            // chain; one that did not happen (same URL, an absolute path) must
+            // not hand it to the next, unrelated navigation.
+            followingRedirectRef.current = false;
           }
 
           return;
@@ -453,7 +564,7 @@ const Routes = (props: { componentTree: ComponentTree }) => {
       }
       setIsFetching(false);
     });
-  }, [routerSubject, fetchRouteCSS, preloadRouteModules, takePrefetched, replace, hydrate, buildId]);
+  }, [routerSubject, replace]);
 
   return (
     <RouteTransitionProvider
@@ -474,6 +585,10 @@ const Routes = (props: { componentTree: ComponentTree }) => {
     </RouteTransitionProvider>
   );
 };
+
+function currentUrl() {
+  return window.location.pathname + window.location.search;
+}
 
 export const ClientRouter = (props: {
   viewImportMap?: Record<string, ReturnType<typeof lazy>>;
@@ -496,10 +611,12 @@ export const ClientRouter = (props: {
     i18n,
     meta,
   } = useContext(ServerDataContext);
-  const htmlAttributes = resolveHtmlAttributes(
-    meta?.htmlAttributes,
-    i18n.currentLocale ?? i18n.defaultLocale,
-  );
+  const locale = i18n.currentLocale ?? i18n.defaultLocale;
+  const localeDir = i18n.dir ?? textDirection(locale);
+  const htmlAttributes = resolveHtmlAttributes(meta?.htmlAttributes, locale, localeDir);
+  const documentDirection =
+    htmlAttributes.dir === "auto" ? localeDir : htmlAttributes.dir;
+  rememberDocumentLocale(locale, Boolean(meta?.htmlAttributes));
 
   return (
     <ThemeProvider>
@@ -522,9 +639,11 @@ export const ClientRouter = (props: {
               urlLocaleSegment={router.urlLocaleSegment}
             >
               <StrictMode>
-                <RootLayout locale={i18n.currentLocale} htmlAttributes={htmlAttributes}>
-                  <Routes componentTree={componentTree} />
-                </RootLayout>
+                <DocumentDirectionContext.Provider value={documentDirection}>
+                  <RootLayout locale={i18n.currentLocale} htmlAttributes={htmlAttributes}>
+                    <Routes componentTree={componentTree} />
+                  </RootLayout>
+                </DocumentDirectionContext.Provider>
               </StrictMode>
             </ClientRouterProvider>
           </ComponentsProvider>

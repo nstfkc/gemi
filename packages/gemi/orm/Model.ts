@@ -5,8 +5,10 @@ import { app } from "../foundation/app";
 import { type BindContext, createBindContext } from "./compile/fragment";
 import {
   currentConnectionName,
+  currentSettings,
   currentTransaction,
   isSystemScope,
+  noteFailedStatement,
   runAsSystem,
   runWithTrashed,
   trashedMode,
@@ -166,6 +168,8 @@ function transact<T>(
   return withTransaction(connection.sql, fn, {
     slowTransactionThreshold: connection.config.slowTransactionThreshold,
     connection: connection.name,
+    // Queued per pool on SQLite (#1362).
+    dialect: connection.dialect,
   });
 }
 
@@ -809,9 +813,15 @@ export abstract class Model {
     args: any = {},
     options?: ExecOptions,
   ): Promise<unknown> {
-    return runOnConnection(this.$connection ?? currentConnectionName(), () =>
-      this.$execute(op, args, options),
-    );
+    const name = this.$connection ?? currentConnectionName();
+    // Outside a transaction, inside `DB.withSettings` (#1158): the call gets a
+    // transaction of its own, which starts by applying the settings.
+    if (currentTransaction() === undefined && currentSettings()) {
+      return transact(app(DatabaseManager).connection(name), () =>
+        runOnConnection(name, () => this.$execute(op, args, options)),
+      );
+    }
+    return runOnConnection(name, () => this.$execute(op, args, options));
   }
 
   private static async $execute(
@@ -1801,6 +1811,7 @@ async function execute(
   try {
     return await conn.unsafe(text, values);
   } catch (error) {
+    noteFailedStatement(conn);
     const violation = dialect.constraintViolation(error);
     if (!violation) throw error;
 

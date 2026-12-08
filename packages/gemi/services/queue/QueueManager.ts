@@ -18,83 +18,13 @@ import type { ClaimOptions, ClaimedJob, EnqueueBatch, QueueDriver } from "./Queu
 import type { BatchCallbacks, BatchStatus, JobCall } from "./batch";
 import { withDefaults } from "../../support/withDefaults";
 import { backoffFor } from "./backoff";
+import { type SlotLimit, slotLimits } from "./slots";
 import type { WorkflowClass } from "./workflow/Workflow";
 import { WorkflowRuntime } from "./workflow/WorkflowRuntime";
+import { adoptPool, isJobThread, WorkerPool } from "./WorkerPool";
 
 export { backoffFor };
-
-/**
- * The thread a `worker = true` job runs in.
- *
- * The `await` on `dispatchJob` is load-bearing and its absence was a hang.
- * `postMessage` structured-clones its argument and a Promise is not cloneable,
- * so an un-awaited `dispatchJob` posted the pending promise, threw
- * `DataCloneError` inside this handler, and posted nothing at all. `runInWorker`
- * then never settled: `run` below never returned, its concurrency slot was
- * never decremented, and neither the retry path nor `onDeadletter` ever fired —
- * after `concurrency` such jobs the queue sits at its limit forever, with no
- * error anywhere. Any job whose `run` is `async` hit it, which is every job
- * that touches IO; a queued listener hits it unconditionally, because the
- * synthetic job's `run` awaits `handle`.
- *
- * The await earns two more things. A rejecting job now reaches the `catch` and
- * comes back as `{error}`, where the queue's ordinary retry-then-dead-letter
- * path can have it, instead of being lost with the promise. And `destroy()` now
- * runs after the job rather than under it, so the cloned kernel — its database
- * connections included — outlives the work it was cloned for.
- */
-function createWorker() {
-  const APP_DIR = process.env.APP_DIR;
-  const ROOT_DIR = process.env.ROOT_DIR;
-
-  const appPath =
-    process.env.NODE_ENV === "production"
-      ? `${ROOT_DIR}/dist/server/bootstrap.mjs`
-      : `${APP_DIR}/bootstrap.ts`;
-
-  const file = new File(
-    [
-      `
-      import { app } from "${appPath}"
-      self.onmessage = async (event) => {
-        const clone = app.clone()
-        let result = null;
-        let error = null;
-        try {
-          result = await clone.dispatchJob(event.data.jobName, event.data.args)
-        } catch (err) {
-          error = err
-        }
-        clone.destroy()
-        if(error) {
-          self.postMessage({error});
-        } else {
-          self.postMessage({result});
-        }
-      };
-    `,
-    ],
-    "worker.ts",
-  );
-  const url = URL.createObjectURL(file);
-  return new Worker(url);
-}
-
-// TODO: terminate worker after the job is done
-async function runInWorker(jobName: string, args: string) {
-  const worker = createWorker();
-  worker.postMessage({ jobName, args });
-  return await new Promise((resolve, reject) => {
-    worker.onmessage = (e) => {
-      const data = e.data;
-      if ("error" in data) {
-        reject(data.error);
-      } else {
-        resolve(data.result);
-      }
-    };
-  });
-}
+export { workerEntry } from "./WorkerPool";
 
 /**
  * The async context every job runs in: the one this module was evaluated in,
@@ -210,6 +140,7 @@ export class QueueManager {
   private readonly releasedNames = new Set<string>();
   private lockManager: LockManager | undefined;
   private workflowRuntime: WorkflowRuntime | undefined;
+  private pool: WorkerPool | undefined;
 
   /**
    * `application` is entered around every job, so `app()` inside one resolves
@@ -298,6 +229,11 @@ export class QueueManager {
     return this.workflowRuntime;
   }
 
+  /** @internal The application this queue belongs to, when it was built with one. */
+  get boundApplication(): Application | undefined {
+    return this.application;
+  }
+
   /**
    * The tick job, beside the app's own, once there is a workflow to tick.
    * Not in `registeredJobs`, which reports what the app handed over.
@@ -379,11 +315,24 @@ export class QueueManager {
     return [...this.config.jobs];
   }
 
+  /**
+   * Runs a job's `run` here and now, with no queue around it: what a
+   * `worker = true` job's thread calls. Throws for a name nothing is
+   * registered under, which in a thread means it booted a different build of
+   * the application; returning `undefined` there reported success for work
+   * that never ran.
+   */
   dispatchJob(jobName: string, args: string) {
-    if (this.jobs[jobName]) {
-      const job = new this.jobs[jobName]();
-      return job.run(JSON.parse(args));
+    const Class = this.jobs[jobName];
+    if (!Class) {
+      throw new Error(
+        `No job is registered under the name "${jobName}" in this thread, so it ` +
+          `did not run. The thread boots the application from app/kernel/Kernel.ts ` +
+          `(or app/bootstrap.ts); check that the job is discovered there.`,
+      );
     }
+    // Spread, as `run` is called everywhere else (#1318).
+    return new Class().run(...(JSON.parse(args) as unknown[]));
   }
 
   /**
@@ -913,6 +862,12 @@ export class QueueManager {
     })();
     await Promise.race([settled, deadline]);
     clearTimeout(timer);
+    // The job threads go with the loop, unless a job still runs in one. A
+    // later `start()` boots new ones when a worker job next runs.
+    if (this.inFlight.size === 0 && this.pool) {
+      this.pool.close();
+      this.pool = undefined;
+    }
 
     return {
       unfinished: [...this.inFlight.values()].map((e) => ({ ...e.job })),
@@ -922,6 +877,21 @@ export class QueueManager {
   /** `drain(0)`: stop claiming, and report what is running without waiting. */
   stop(): Promise<DrainResult> {
     return this.drain(0);
+  }
+
+  /**
+   * The threads `worker = true` jobs run in, made at the first such job and
+   * kept: see `WorkerPool`.
+   */
+  get workerPool(): WorkerPool {
+    if (!this.pool) {
+      this.pool = new WorkerPool({
+        size: this.config.workerThreads,
+        bootTimeoutMs: this.config.workerBootTimeout,
+      });
+      adoptPool(this.pool);
+    }
+    return this.pool;
   }
 
   /** How many jobs this process is running right now. */
@@ -1282,22 +1252,34 @@ export class QueueManager {
     // Per-key limits (#661), before the job runs. A job over a limit goes
     // back without spending an attempt: it is waiting for capacity, not
     // failing.
-    const admitted = await this.admit(job, args, claimed);
-    if (!admitted) return;
-
     let error: Error | undefined;
-    let result: unknown;
+    let admitted: { done(): Promise<void> } | undefined;
     try {
-      result = await (job.worker
-        ? runInWorker(claimed.name, claimed.args)
-        : job.run(...args));
+      admitted = await this.admit(job, args, claimed);
     } catch (err) {
+      // A `concurrency` or `throttle` that threw fails the attempt like `run`
+      // would; the job never started.
       error = err as Error;
-    } finally {
-      await admitted.done();
+    }
+    if (!admitted && error === undefined) return;
+
+    let result: unknown;
+    if (admitted) {
+      try {
+        result = await (job.worker
+          ? this.workerPool.run(claimed.name, claimed.args, job.workerTimeout)
+          : job.run(...args));
+      } catch (err) {
+        error = err as Error;
+      } finally {
+        await admitted.done();
+      }
     }
 
     const outcome = job.$outcome;
+    // Parked by a workflow's tick to wait for its slots: the driver has put
+    // the claim back already.
+    if (error === undefined && outcome?.kind === "parked") return;
     if (error === undefined && outcome?.kind === "release") {
       // `this.release(delay)`: back to waiting, the attempt taken back.
       await this.driver.release(claimed, { retryInMs: Math.max(0, outcome.delayMs) });
@@ -1352,64 +1334,114 @@ export class QueueManager {
   }
 
   /**
-   * Takes a slot under the job's `concurrency` key and a hit under each of
-   * its `throttle` keys, all in the queue's lock store, so the limits hold
-   * across every process sharing it. Resolves to what to undo after the run,
-   * or `undefined` when the job was released to wait for capacity.
+   * Takes the job's `concurrency` slots and a hit under each of its
+   * `throttle` keys, so the limits hold across every process sharing the
+   * queue's storage. Resolves to what to undo after the run, or `undefined`
+   * when the job was put back to wait for capacity.
    *
-   * Concurrency is `limit` slot locks per key, each leased for the
-   * visibility timeout and renewed while the job runs, so a slot held by a
-   * dead process frees itself like the job's own lease. Throttles are fixed
-   * windows counted when a job is admitted, whether it then succeeds or not.
+   * Slots are the driver's lines (#1319, `slots.ts`): first come first
+   * served, and a job without a slot is parked by the driver, holding
+   * nothing, until one frees. A driver without them falls back to `limit`
+   * slot locks per key in the lock store, leased for the visibility timeout
+   * and renewed while the job runs, with a waiter put back to poll.
+   * Throttles are fixed windows counted when a job is admitted, whether it
+   * then succeeds or not.
    */
   private async admit(
     job: Job,
     args: unknown[],
     claimed: ClaimedJob,
   ): Promise<{ done(): Promise<void> } | undefined> {
-    const concurrency = job.concurrency(...args);
+    const limits = slotLimits(await job.concurrency(...args), claimed.name);
     const throttles = [job.throttle(...args) ?? []].flat();
-    if (!concurrency && throttles.length === 0) return { done: async () => {} };
+    if (limits.length === 0 && throttles.length === 0) return { done: async () => {} };
 
-    const locks = this.locks;
-    let slot: HeldLock | undefined;
-    if (concurrency && concurrency.limit > 0) {
-      const ttl = this.config.visibilityTimeout;
-      for (let i = 0; i < concurrency.limit && !slot; i++) {
-        slot =
-          (await locks.acquire(`gemi:concurrency:${concurrency.key}:${i}`, {
-            ttl,
-            renew: true,
-          })) ?? undefined;
-      }
-      if (!slot) {
-        await this.driver.release(claimed, {
+    const driver = this.driver;
+    let free = async () => {};
+    if (limits.length > 0 && driver.acquireSlots && driver.releaseSlots) {
+      const granted = await driver.acquireSlots({
+        holder: claimed.id,
+        job: claimed,
+        slots: limits,
+        recheckMs: this.slotRecheck(),
+      });
+      if (!granted) return undefined;
+      free = () => driver.releaseSlots!(claimed.id);
+    } else if (limits.length > 0) {
+      const held = await this.lockSlots(limits);
+      if (!held) {
+        await driver.release(claimed, {
           retryInMs: Math.round(this.config.pollInterval * (1 + Math.random())),
         });
         return undefined;
       }
+      free = async () => {
+        await Promise.all(held.map((slot) => slot.release()));
+      };
     }
 
+    const locks = this.locks;
     const counted: string[] = [];
-    for (const throttle of throttles) {
-      const name = `gemi:throttle:${throttle.key}`;
-      const hit = await locks.store.hit(name, throttle.limit, throttle.window);
-      if (!hit.allowed) {
-        await Promise.all(counted.map((counted) => locks.store.refund(counted)));
-        await slot?.release();
-        await this.driver.release(claimed, { retryInMs: Math.max(1, hit.resetInMs) });
-        return undefined;
+    try {
+      for (const throttle of throttles) {
+        const name = `gemi:throttle:${throttle.key}`;
+        const hit = await locks.store.hit(name, throttle.limit, throttle.window);
+        if (!hit.allowed) {
+          await Promise.all(counted.map((counted) => locks.store.refund(counted)));
+          await free();
+          await driver.release(claimed, { retryInMs: Math.max(1, hit.resetInMs) });
+          return undefined;
+        }
+        counted.push(name);
       }
-      counted.push(name);
+    } catch (error) {
+      // The slots were taken for a run that is not going to happen.
+      await free().catch(() => {});
+      throw error;
     }
 
     return {
       done: async () => {
-        await slot?.release().catch((error) => {
+        await free().catch((error) => {
           console.error(`[gemi] Could not free a concurrency slot of ${claimed.name}.`, error);
         });
       },
     };
+  }
+
+  /**
+   * When a job or workflow parked for a slot is claimed again to re-check
+   * (see `SlotRequest.recheckMs`): after the visibility timeout for the first
+   * waiters of a line, by when a holder whose process died has had its job
+   * reclaimed, and hourly for the rest. Neither is how a waiter normally
+   * moves up; a freed slot wakes it at once.
+   */
+  /** @internal */
+  slotRecheck() {
+    return { near: Math.max(1000, this.config.visibilityTimeout), far: 60 * 60_000 };
+  }
+
+  /**
+   * The fallback for a driver without `acquireSlots`: one of `limit` slot
+   * locks per key, all keys or none. No order, and a waiter polls.
+   */
+  private async lockSlots(limits: SlotLimit[]): Promise<HeldLock[] | undefined> {
+    const ttl = this.config.visibilityTimeout;
+    const held: HeldLock[] = [];
+    for (const { key, limit } of limits) {
+      let slot: HeldLock | undefined;
+      for (let i = 0; i < limit && !slot; i++) {
+        slot =
+          (await this.locks.acquire(`gemi:concurrency:${key}:${i}`, { ttl, renew: true })) ??
+          undefined;
+      }
+      if (!slot) {
+        await Promise.all(held.map((other) => other.release()));
+        return undefined;
+      }
+      held.push(slot);
+    }
+    return held;
   }
 }
 
@@ -1436,14 +1468,15 @@ function isProduction() {
  * `GEMI_QUEUE_CLAIM=off` hands its jobs to workers. `ROOT_DIR` is set only by
  * a starting server or worker, so a console command, a seed
  * or a migration — which boot the same providers — is not one, and neither is
- * a `worker` job's thread, which clones the application and exits after it.
+ * a `worker` job's thread, which boots the application to run jobs it is
+ * handed, never to claim them (#1325).
  *
  * A worker claims whatever `GEMI_QUEUE_CLAIM` says, because the variable is
  * for the web process, and a deploy that sets it once for every container
  * would otherwise leave nothing claiming at all.
  */
 export function claimsInThisProcess() {
-  if (!isMainThread) return false;
+  if (!isMainThread || isJobThread()) return false;
   if (isQueueWorker()) return true;
   return process.env.ROOT_DIR !== undefined && !claimingTurnedOff();
 }

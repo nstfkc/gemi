@@ -2,7 +2,12 @@ import type { SQL, TransactionSQL } from "bun";
 
 import type { DatabaseConnection } from "../../database/Connection";
 import type { Dialect } from "../../database/dialect";
-import { commitDependsOn, currentConnectionName, currentTransaction } from "../../orm/context";
+import {
+  commitDependsOn,
+  currentConnectionName,
+  currentTransaction,
+  queuedOnSqlite,
+} from "../../orm/context";
 import type { ChangeFeedDriver, ChangeFeedRead } from "./ChangeFeedDriver";
 import { defaultPostgresListener, type PostgresListenerFactory } from "./postgresListen";
 
@@ -62,7 +67,6 @@ export class DatabaseChangeFeedDriver implements ChangeFeedDriver {
   private readonly url: string | undefined;
   private readonly retain: number;
   private readonly listener: PostgresListenerFactory;
-  private sqliteTurn: Promise<unknown> = Promise.resolve();
 
   constructor(connection: Connection, options: DatabaseChangeFeedDriverOptions = {}) {
     if (connection.dialect !== "postgres" && connection.dialect !== "sqlite") {
@@ -117,12 +121,11 @@ export class DatabaseChangeFeedDriver implements ChangeFeedDriver {
     if (!tx) {
       const publish = () => this.sql.begin((own) => this.append(own, channel, data));
       if (this.dialect !== "sqlite") return publish();
-      // Bun gives SQLite one connection, and a second `begin` while one is
-      // open fails ("cannot start a transaction within a transaction"), so
-      // this process's publishes take turns.
-      const turn = this.sqliteTurn.then(publish);
-      this.sqliteTurn = turn.catch(() => {});
-      return turn;
+      // Bun gives a SQLite client one connection, and a second `begin` while
+      // one is open fails ("cannot start a transaction within a transaction"),
+      // so publishes take turns in the connection's transaction queue, with
+      // every other transaction on it (#1362).
+      return queuedOnSqlite(this.sql, publish);
     }
     const written = this.append(tx, channel, data);
     // A failed statement aborts a Postgres transaction, and a COMMIT after
@@ -157,7 +160,11 @@ export class DatabaseChangeFeedDriver implements ChangeFeedDriver {
   async heads(channels: readonly string[]): Promise<Map<string, number>> {
     const heads = new Map(channels.map((channel) => [channel, 0]));
     if (channels.length === 0) return heads;
-    const q = this.sql;
+    // Inside an ORM transaction on this connection, read on it: the caller
+    // already holds one pooled connection, and waiting for a second one while
+    // holding it can exhaust the pool (#1249). It also sees the transaction's
+    // own publishes.
+    const q = this.transaction() ?? this.sql;
     const rows: { channel: string; seq: number | string }[] = await q`
       SELECT channel, seq FROM ${q.unsafe(`"${this.headsTable}"`)}
       WHERE channel IN ${q([...channels])}
@@ -222,9 +229,9 @@ export class DatabaseChangeFeedDriver implements ChangeFeedDriver {
   }
 
   /**
-   * The ORM transaction a publish should be written on: one open on this
-   * driver's own connection, matched by name as the queue's database driver
-   * matches it. Never on SQLite, where Bun has one connection and a read on
+   * The ORM transaction a publish should be written on, and `heads` read on:
+   * one open on this driver's own connection, matched by name as the queue's
+   * database driver matches it. Never on SQLite, where Bun has one connection and a read on
    * the pool runs inside the open transaction: a subscriber would deliver an
    * entry that may still roll back, and whose seq would then be reused. There
    * the manager publishes after the commit instead.

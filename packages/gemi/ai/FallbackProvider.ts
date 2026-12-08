@@ -15,7 +15,7 @@ import {
 } from "./CircuitStore";
 import { httpErrorDetail } from "./providers/errors";
 import { addUsage, emptyUsage, isContentEvent } from "./runtime";
-import type { AgentError, Usage } from "./types";
+import type { AgentError, ProviderErrorDetail, Usage } from "./types";
 
 /**
  * An ordered chain of providers (#666): the primary, then the fallbacks.
@@ -44,10 +44,13 @@ import type { AgentError, Usage } from "./types";
 export type FallbackEntry = {
   provider: AgentProvider;
   /**
-   * How long this leg has to produce its FIRST event, in milliseconds. Past
-   * that it is abandoned (its request aborted) and the next leg is tried. Once
-   * any event has arrived, this deadline is off and the leg's own request
-   * timeout applies — a slow answer that has started is not a dead one.
+   * How long this leg has to produce its first CONTENT event (text,
+   * reasoning, a tool call, structured output), in milliseconds, counted from
+   * the leg's start. Past that it is abandoned (its request aborted) and the
+   * next leg is tried. A `retry` event does not stop or restart it: a leg
+   * whose provider is retrying a 429 has not answered yet. Once content has
+   * arrived, this deadline is off and the leg's own request timeout applies —
+   * a slow answer that has started is not a dead one.
    *
    * Omitted: no deadline of the chain's own.
    */
@@ -67,14 +70,14 @@ export type FallbackEntry = {
   circuitKey?: string;
 };
 
-/** What `fallbackOn` is told besides the normalized error. */
-export type FallbackFailure = {
+/**
+ * What `fallbackOn` is told besides the normalized error, with the provider's
+ * own error `providerType` / `providerCode` / `providerParam` (#1302).
+ */
+export type FallbackFailure = ProviderErrorDetail & {
   /** The leg's position in the chain this provider was built with (after `from()`). */
   index: number;
   model: string;
-  /** The HTTP status of the failed response, when there was one. */
-  status?: number;
-  requestId?: string;
   /** True when the leg produced nothing within its `timeoutMs`. */
   timedOut: boolean;
 };
@@ -274,6 +277,29 @@ export class FallbackProvider extends AgentProvider {
     return this.entries[0]!.provider.upload(file);
   }
 
+  /** From the first leg, which is the only one `upload` sends a file to. */
+  override deleteFile(fileId: string): Promise<void> {
+    const first = this.entries[0]!.provider;
+    if (!first.deleteFile) {
+      return Promise.reject(
+        new Error(`${first.constructor.name} cannot delete provider files: it does not implement deleteFile().`),
+      );
+    }
+    return first.deleteFile(fileId);
+  }
+
+  /**
+   * The factor of the leg that serves `model`: the one named so, else one
+   * whose model the reported id starts with (a dated id); none when no leg
+   * does.
+   */
+  cacheWriteFactor(model: string): number | undefined {
+    const leg =
+      this.entries.find((entry) => entry.provider.model === model) ??
+      this.entries.find((entry) => model.startsWith(entry.provider.model));
+    return leg?.provider.cacheWriteFactor?.(model);
+  }
+
   normalizeError(error: unknown): AgentError {
     return this.entries[0]!.provider.normalizeError(error);
   }
@@ -286,6 +312,9 @@ export class FallbackProvider extends AgentProvider {
     // What the abandoned legs billed. Added to the closing `finish`, so the
     // run's usage is what the call cost rather than what the winning leg cost.
     let billed: Usage | undefined;
+    // The same, by model, for `usage` events (#1353): a stop prices each leg
+    // at its own model.
+    const billedByModel: Record<string, Usage> = {};
     const outer = params.signal;
 
     let attempt = 0;
@@ -318,15 +347,35 @@ export class FallbackProvider extends AgentProvider {
       let finished = false;
       let usage: Usage | undefined;
       let responseModel: string | undefined;
-      let failure: { error: AgentError; status?: number; requestId?: string } | undefined;
+      let failure: ({ error: AgentError } & ProviderErrorDetail) | undefined;
       let timedOut = false;
       let iterator: AsyncIterator<ProviderEvent> | undefined;
       let done = false;
+      // This leg's last `usage` event: its cost when it is left without a
+      // `finish` (timed out, fell back from).
+      let legSoFar: Usage | undefined;
+      /** A leg's `usage` event as the whole call's: the abandoned legs' cost added, by model. */
+      const progress = (event: Extract<ProviderEvent, { type: "usage" }>): ProviderEvent => {
+        legSoFar = event.usage;
+        const own = event.model ?? model;
+        if (!billed) return { ...event, model: own };
+        const byModel = { ...billedByModel };
+        byModel[own] = addUsage(addUsage(emptyUsage(), byModel[own] ?? emptyUsage()), event.usage);
+        return { type: "usage", usage: addUsage(addUsage(emptyUsage(), billed), event.usage), byModel };
+      };
 
-      const closing = (event: Extract<ProviderEvent, { type: "finish" }>) => {
-        const merged = billed ? addUsage(addUsage(emptyUsage(), billed), event.usage) : event.usage;
+      /** The leg's closing `finish` as the whole call's: the abandoned legs' cost added, by model. */
+      const closing = (event: Extract<ProviderEvent, { type: "finish" }>): Extract<ProviderEvent, { type: "finish" }> => {
+        if (!billed) return event;
+        const own = event.model ?? model;
+        const byModel = { ...billedByModel };
+        byModel[own] = addUsage(addUsage(emptyUsage(), byModel[own] ?? emptyUsage()), event.usage);
+        const merged = addUsage(addUsage(emptyUsage(), billed), event.usage);
         billed = undefined;
-        return { ...event, usage: merged };
+        for (const key of Object.keys(billedByModel)) delete billedByModel[key];
+        // Only a split worth telling: a leg that spent nothing adds nothing.
+        const spent = Object.entries(byModel).filter(([key, part]) => key === own || part.totalTokens > 0);
+        return spent.length > 1 ? { ...event, usage: merged, byModel: Object.fromEntries(spent) } : { ...event, usage: merged };
       };
 
       try {
@@ -338,24 +387,27 @@ export class FallbackProvider extends AgentProvider {
           })
           [Symbol.asyncIterator]();
 
-        let first = true;
+        // One deadline from the leg's start to its first content event, not one
+        // per event: a `retry` (or a held error) is not an answer, and the
+        // provider's own retry going silent after it is exactly the hung leg
+        // this deadline exists for.
+        const deadlineAt = entry.timeoutMs !== undefined ? Date.now() + entry.timeoutMs : undefined;
         for (;;) {
           const next =
-            first && entry.timeoutMs !== undefined
-              ? await withDeadline(iterator.next(), entry.timeoutMs)
+            !committed && deadlineAt !== undefined
+              ? await withDeadline(iterator.next(), Math.max(0, deadlineAt - Date.now()))
               : await iterator.next();
           if (next === TIMED_OUT) {
             timedOut = true;
             failure = {
               error: {
                 code: "provider_error",
-                message: `${model} sent nothing within ${entry.timeoutMs}ms.`,
+                message: `${model} did not start answering within ${entry.timeoutMs}ms.`,
                 retryable: true,
               },
             };
             break;
           }
-          first = false;
           if (next.done) {
             done = true;
             break;
@@ -363,6 +415,19 @@ export class FallbackProvider extends AgentProvider {
           const event = next.value;
 
           if (event.type === "finish" && event.model) responseModel = event.model;
+
+          // Passed on as it happens, committed or not: it only says this leg
+          // is waiting to ask again (#1192), and holding it back until the leg
+          // commits would deliver it after the wait it announces.
+          if (event.type === "retry") {
+            yield event;
+            continue;
+          }
+          // So is the call's usage so far, with the abandoned legs' added.
+          if (event.type === "usage") {
+            yield progress(event);
+            continue;
+          }
 
           if (committed) {
             if (event.type === "finish") {
@@ -385,11 +450,7 @@ export class FallbackProvider extends AgentProvider {
           }
 
           if (event.type === "error") {
-            failure = {
-              error: event.error,
-              ...(event.status !== undefined ? { status: event.status } : {}),
-              ...(event.requestId !== undefined ? { requestId: event.requestId } : {}),
-            };
+            failure = { error: event.error, ...httpErrorDetail(event) };
           } else if (event.type === "finish") {
             usage = addUsage(usage ?? emptyUsage(), event.usage);
             if (event.reason === "error" && !failure) {
@@ -444,7 +505,12 @@ export class FallbackProvider extends AgentProvider {
         if (!finished && billed) {
           // The leg ended without a closing frame; the abandoned legs' cost
           // still has to be told to someone.
-          yield { type: "finish", reason: failure ? "error" : "stop", usage: billed };
+          yield {
+            type: "finish",
+            reason: failure ? "error" : "stop",
+            usage: billed,
+            byModel: { ...billedByModel },
+          };
           billed = undefined;
         }
         this.report({
@@ -488,8 +554,7 @@ export class FallbackProvider extends AgentProvider {
           index,
           model,
           timedOut,
-          ...(failure.status !== undefined ? { status: failure.status } : {}),
-          ...(failure.requestId !== undefined ? { requestId: failure.requestId } : {}),
+          ...httpErrorDetail(failure),
         });
 
       // A leg's failure counts against it only when the chain moves on from
@@ -507,7 +572,12 @@ export class FallbackProvider extends AgentProvider {
       });
 
       if (fallback) {
-        if (usage) billed = addUsage(billed ?? emptyUsage(), usage);
+        const spent = usage ?? legSoFar;
+        if (spent) {
+          billed = addUsage(billed ?? emptyUsage(), spent);
+          const key = responseModel ?? model;
+          billedByModel[key] = addUsage(billedByModel[key] ?? emptyUsage(), spent);
+        }
         continue;
       }
 
@@ -526,8 +596,7 @@ export class FallbackProvider extends AgentProvider {
         yield {
           type: "error",
           error: failure.error,
-          ...(failure.status !== undefined ? { status: failure.status } : {}),
-          ...(failure.requestId !== undefined ? { requestId: failure.requestId } : {}),
+          ...httpErrorDetail(failure),
         };
       }
       yield closing({
@@ -602,6 +671,9 @@ function intersect(all: ProviderCapabilities[]): ProviderCapabilities {
     fileInput: all.every((c) => c.fileInput),
     parallelToolCalls: all.every((c) => c.parallelToolCalls),
     toolSearch: all.every((c) => c.toolSearch),
+    supportsForcedToolChoice: all.every((c) => c.supportsForcedToolChoice !== false),
+    trailingContext: all.every((c) => c.trailingContext === true),
+    allowedTools: all.every((c) => c.allowedTools === true),
   };
 }
 

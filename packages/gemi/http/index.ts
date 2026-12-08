@@ -40,6 +40,17 @@ export {
   type McpToolOutput,
   McpToolDeclaration,
 } from "./McpRouter";
+export {
+  McpEndpoint,
+  McpEndpointError,
+  McpEndpointRoute,
+  type McpEndpointCall,
+  type McpEndpointCaller,
+  type McpEndpointTool,
+  type McpEndpointResource,
+  type McpServerIcon,
+  type McpServerInfo,
+} from "./McpEndpoint";
 export type { McpGrant, ProgressUpdate } from "./modelOriginated";
 export {
   createFileResponse,
@@ -71,6 +82,7 @@ export {
 } from "./range";
 export { ValidationError } from "./Router";
 export { HttpRequest } from "./HttpRequest";
+export { cspNonce } from "./cspNonce";
 export {
   MissingRequestStateError,
   RequestState,
@@ -99,9 +111,11 @@ export { AuthenticationMiddleware } from "./AuthenticationMiddlware";
 export { SameSiteBounceMiddleware, SAME_SITE_BOUNCE_PARAM } from "./SameSiteBounceMiddleware";
 export { CacheMiddleware } from "./CacheMiddleware";
 export { CorsMiddleware } from "./CorsMiddleware";
+export type { CorsPolicy } from "./corsPolicy";
 export {
   RateLimitMiddleware,
   RateLimitExceededError,
+  clientAddress,
   clientIp,
   type RateLimitMiddlewareConfig,
 } from "./RateLimitMiddleware";
@@ -170,4 +184,4 @@ export {
   type RobotsRule,
   type RobotsStatus,
 } from "./sitemap/index";
-export type { AlternateLink } from "./Metadata";
+export type { AlternateLink, MetaAlternate, MetaTag, TypedAlternateLink } from "./Metadata";

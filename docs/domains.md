@@ -4,7 +4,7 @@ By default, gemi routes on the path only: every host reaching the server is serv
 
 - **Fixed subdomains** with their own routers. For example, `admin.example.com` can run a different api and different views from `example.com`.
 - **A param subdomain**, such as `acme.example.com`. It runs the same app on every tenant's host, and the handler reads the tenant from `req.domain.params`.
-- **Custom domains.** A resolver maps a host the app does not own, such as `app.acme.com`, onto a tenant. That host is then served exactly as `acme.example.com` would be. A catch-all group can serve the hosts the resolver does not know.
+- **Custom domains.** A resolver maps a host the app does not own, such as `app.acme.com`, onto a tenant. That host is then served exactly as `acme.example.com` would be, or by a group with routers of its own. A catch-all group can serve the hosts the resolver does not know.
 - **An endpoint for on-demand TLS.** A proxy such as Caddy asks it before issuing a certificate for a new custom domain.
 
 Route keys stay path-only, and routers do not change. Each host group simply has its own root routers.
@@ -52,27 +52,40 @@ export default defineRouteConfig({
 | Field | Type | Purpose |
 | --- | --- | --- |
 | `root` | `string` | The apex the subdomains hang off. Compared against the request's hostname, so the port does not matter. |
-| `trustProxy` | `boolean \| { hostHeader?, clientIpHeader?, secret? }` (default `false`) | Read the host from a header the proxy in front sets. `true` reads `X-Forwarded-Host`. Only set it behind a proxy that overwrites that header, or a client picks its own host. `clientIpHeader` also reads the client's IP address from the proxy. See [Behind a proxy](#behind-a-proxy). |
+| `trustProxy` | `boolean \| { hostHeader?, clientIpHeader?, secret? } \| Array<{ hostHeader?, clientIpHeader?, secret }>` (default `false`) | Read the host from a header the proxy in front sets. `true` reads `X-Forwarded-Host`. Only set it behind a proxy that overwrites that header, or a client picks its own host. `clientIpHeader` also reads the client's IP address from the proxy. A list trusts [several proxies](#several-proxies), each with its own secret. See [Behind a proxy](#behind-a-proxy). |
 | `groups[].subdomain` | `string` | A fixed subdomain (`"admin"`, `"eu.admin"`), or one `:param` label (`":tenant"`). |
+| `groups[].name` | `string` | Instead of `subdomain`: a group no host under `root` matches, reached only through `custom.resolve`. One identifier, e.g. `"shop-home"`. See [A custom host with routers of its own](#a-custom-host-with-routers-of-its-own). |
 | `groups[].api` / `groups[].view` | route config | The group's own `rootRouter`, plus hooks if needed. Hooks default to the root's. Leave either out and the group serves the root one for that side. |
+| `groups[].view.notFound` | `{ view, static }` | The group's own not-found page, a static document with its own layout, instead of the app's hydrated `404` view. See [A static not-found page of its own](./routing.md#a-static-not-found-page-of-its-own). |
+| `groups[].view.detectLocale` | `(req, { supportedLocales, defaultLocale }) => string \| null` | With `localeRouting: "off"`: the locale of each request of the group, matched or not, e.g. from `?locale=`, so its not-found page reads `useDictionary` in it too. No cookie. See [Picking the locale of a group out of locale routing](./i18n.md#picking-the-locale-of-a-group-out-of-locale-routing). |
+| `groups[].view.publicFiles` | `boolean` (default `true`) | `false`: the files copied out of `public/` are not served on the group's hosts, and their paths reach the group's routes. See [Static files on a group's hosts](#static-files-on-a-groups-hosts). |
+| `groups[].view.assetRoutes` | `boolean` (default `false`) | `true`: the group's routes may answer under `/assets` where the build has no file. See [Static files on a group's hosts](#static-files-on-a-groups-hosts). |
+| `groups[].view.assetCors` | `boolean` (default `false`) | `true`: the build's files under `/assets` are sent with `Access-Control-Allow-Origin: *` on the group's hosts, so the group's views can hydrate in a sandboxed frame. See [Embedding in a sandboxed frame](./static-views-and-islands.md#embedding-in-a-sandboxed-frame). |
+| `groups[].view.translate` | `boolean` | `true` lets browsers and Google Search translate the group's pages: `<Head />` leaves out `<meta name="google" content="notranslate">`. See [Translation](./views-and-layouts.md#translation). |
 | `groups[].exists` | `(params, req) => boolean \| Promise<boolean>` | For the param group only. A `false` answers `404` before any route runs. |
-| `custom.group` | `string` | The `subdomain` of the group a resolved custom host is served as. |
-| `custom.resolve` | `(host) => params \| null` | Maps a host outside `root` to that group's params, or returns `null` for a host the app does not know. |
+| `custom.group` | `string` | The `subdomain` (or `name`) of the group a resolved custom host is served as, unless `resolve` names another. |
+| `custom.resolve` | `(host) => params \| { group, params } \| null` | Maps a host outside `root` to that group's params, or returns `null` for a host the app does not know. Return `{ group, params }` to serve the host as another declared group. |
 | `custom.cacheTtlMs` | `number` (default `60000`) | How long a `resolve` answer is reused. Both hits and misses are cached. `0` disables the cache. |
 | `custom.fallback` | `{ api?, view? }` | Serves every host `resolve` returned `null` for, instead of a `404`. |
 | `ask` | `{ secret: string }` | Turns on the on-demand TLS endpoint below. Left out, that path is not served at all. |
+| `devHosts` | `string[] \| true` (default `[]`) | Extra hosts `gemi dev` answers, besides `root` and its subdomains, e.g. the custom domains you point at `127.0.0.1` locally. A leading `.` admits the domain and its subdomains. `gemi start` ignores it. See [Development](#development). |
 
 A malformed config fails the boot. That covers a `root` that is not a bare hostname — a scheme, a port or a
-path in it would match no request at all — a subdomain declared twice, two param subdomains, a `custom.group`
-that names no group, a negative `cacheTtlMs`, an `ask.secret` under 16 characters, `ask` on an app whose
+path in it would match no request at all — a subdomain or group name declared twice, a group with both or
+neither of `subdomain` and `name`, a `name` that is not one identifier, `exists` on a named group, two param
+subdomains, a `custom.group` that names no group, a negative `cacheTtlMs`, an `ask.secret` under 16 characters, `ask` on an app whose
 param group has no `exists`, a `trustProxy` header that is not a header name, a `trustProxy.secret.value`
-under 16 characters or unset, and a `trustProxy.clientIpHeader` without a `secret`.
+under 16 characters or unset, and a `trustProxy.clientIpHeader` without a `secret`. In the list form it
+also covers an empty list, an entry without a `secret`, an entry with neither `hostHeader` nor
+`clientIpHeader`, and two entries with the same secret value. The error names the entry, e.g.
+`route.domains.trustProxy[1].secret.value`. A `devHosts` entry that is not a bare hostname (with an
+optional leading `.`) fails the boot too: no scheme, port, path or `*`.
 
 ## How a host is matched
 
 1. `root` itself is served by the root routers.
 2. A subdomain of `root` is tried against the fixed subdomains first, as an exact match that may span several labels. After that it is tried against the param subdomain, which matches exactly **one** label and must pass `exists`.
-3. Any other host goes to `custom.resolve`. A hit is served as `custom.group` with the params it returned. A miss goes to `custom.fallback` if there is one.
+3. Any other host goes to `custom.resolve`. A hit is served as `custom.group` with the params it returned, or as the group it named with `{ group, params }`. A miss goes to `custom.fallback` if there is one.
 4. Whatever is left gets a `404` with the body `Unknown host`. The same happens to a subdomain of `root` that nothing matches: `a.b.example.com`, or an `exists` that said no.
 
 > **Note:** with `route.domains` declared, **every** request needs a known host, including a load
@@ -80,6 +93,66 @@ under 16 characters or unset, and a `trustProxy.clientIpHeader` without a `secre
 > route](./configuration.md#health-checks), `/__gemi__/health`, is answered before host matching,
 > so point probes at it. For your own health route, use the root host or answer it from a global
 > middleware, which also runs before host matching.
+
+### A custom host with routers of its own
+
+`custom.group` serves every resolved custom host with the same routers. Sometimes one host outside `root` needs routes of its own. A typical case is a second zone for your tenants, such as `*.shop.example`, whose apex `shop.example` is your own landing page and a shared catalog. Its `/search` and `/mcp` are not a store called "search", and adding them to the tenants' group would change what every tenant host answers.
+
+Declare a group with a `name` instead of a `subdomain`, and have `custom.resolve` return `{ group, params }` for that host:
+
+```typescript
+domains: {
+  root: "example.com",
+  groups: [
+    { subdomain: ":shop", exists: async ({ shop }) => /* … */ true },
+    // No subdomain: `shop-home.example.com` does not reach it, only `custom.resolve` does.
+    {
+      name: "shop-home",
+      api: { rootRouter: ShopHomeApiRouter },
+      view: { rootRouter: ShopHomeViewRouter },
+    },
+  ],
+  custom: {
+    group: ":shop",
+    resolve: async (host) => {
+      if (host === "shop.example") return { group: "shop-home", params: {} };
+      if (host.endsWith(".shop.example")) return { shop: host.slice(0, -".shop.example".length) };
+      const org = await Organization.findFirst({ where: { customDomain: host } });
+      return org ? { shop: org.slug } : null;
+    },
+  },
+},
+```
+
+- A plain params object is still served as `custom.group`, so existing resolvers keep working. The long form is recognised by `params` being an object, so a param that happens to be called `group` is never mistaken for it.
+- `req.domain.group` and `useDomain().group` read the group's `name` (`"shop-home"`). `custom` is `true`, as for any host outside `root`.
+- Everything a group brings applies per group: its routes, hooks, not-found page and static-file settings.
+- The answer is cached for `cacheTtlMs` with its group, and `forget(host)` drops both.
+- Naming a group no one declared, or the root's (`""`) or the fallback's (`"*"`), throws on that request, and the error is not cached. The boot cannot check what a function will return, so test your resolver's hosts.
+- The [TLS ask endpoint](#on-demand-tls-for-custom-domains) approves a host whichever group it resolves to.
+
+A named group can also be `custom.group` itself, which gives an app a domain family that only `custom.resolve` reaches. Without one, a `:param` group with `exists: () => false` was the workaround.
+
+### Api routes at the root of a group
+
+A group's api lives under `/api`, and every other path goes to its views. When a host must answer a method-scoped address at its root, say `POST /mcp` for an MCP client and `GET /search` for a catalog search, give the group's `api` an `unprefixedRouter` ([API routes outside `/api`](./routing.md#api-routes-outside-api)):
+
+```typescript
+class ShopHomeRootApi extends ApiRouter {
+  routes = {
+    "/mcp": this.mcp(ShopHomeMcp).middleware(["rate-limit:120"]), // POST /mcp; GET and DELETE 405
+    "/search": this.get(SearchController, "index").middleware(["rate-limit:60"]), // GET /search
+  };
+}
+
+{
+  name: "shop-home",
+  api: { rootRouter: ShopHomeApiRouter, unprefixedRouter: ShopHomeRootApi },
+  view: { rootRouter: ShopHomeViewRouter },
+}
+```
+
+The group's `/api` routes, its views at every other path and the tenant hosts of `:shop` are unchanged. A group that brings its own `api` does not inherit the root `route.api`'s `unprefixedRouter`; a group that shares the root's api serves it too.
 
 ## Reading the domain in a handler
 
@@ -232,8 +305,51 @@ On a request that carries the secret, the first comma-separated entry of `client
 
 - **It requires `secret`.** A host the client forges is one it could have sent anyway, but a forged address chooses its own rate-limit bucket. A `clientIpHeader` without a `secret` fails the boot.
 - Without the secret, or with a wrong one, the header is ignored and the address is whatever `GEMI_TRUST_PROXY` settled on. The same applies when the header is missing or is not an IPv4 or IPv6 address. A value with a port (`203.0.113.9:443`, `[2001:db8::1]:443`) is read without it. Requests that reach the app directly keep working as before.
-- An app that does not declare `route.domains` gets the same through the environment: see [`GEMI_CLIENT_IP_HEADER`](./configuration.md#a-trusted-client-ip-header-gemi_client_ip_header).
+- An app that does not declare `route.domains` gets the same through the environment: see [`GEMI_CLIENT_IP_HEADER`](./configuration.md#a-trusted-client-ip-header-gemi_client_ip_header). With `route.domains`, that is the fallback for a request `trustProxy` names no client for. To trust two proxies, prefer a [list](#several-proxies), which keeps both in one place.
 - It must be a header name, and it must differ from `hostHeader` and `secret.header`. The proxy has to **set** the header, not append to it, so a value the visitor sent cannot get through.
+
+### Several proxies
+
+`trustProxy` also takes a list, for an app that more than one proxy reaches. Each entry is a proxy that proves itself with a secret of its own. On each request, **the first entry whose secret header is present and matches wins**: its `hostHeader` and `clientIpHeader` are read, and the entries after it are not consulted.
+
+A shop served through a Cloudflare Worker that calls Azure Front Door, next to a panel that Front Door serves directly:
+
+```text
+buyer -> Worker (X-Original-Host, X-Client-IP, X-Proxy-Secret) -> Front Door (X-Azure-ClientIP, X-Azure-FDID) -> app
+user  -> Front Door (X-Azure-ClientIP, X-Azure-FDID) -> app
+```
+
+```ts
+domains: {
+  root: "example.com",
+  trustProxy: [
+    // The Worker. Listed first: its requests carry Front Door's FDID too, and
+    // Front Door's X-Azure-ClientIP for them is the Worker's address.
+    {
+      hostHeader: "x-original-host",
+      clientIpHeader: "x-client-ip",
+      secret: { header: "x-proxy-secret", value: process.env.SHOP_PROXY_SECRET! },
+    },
+    // Front Door on its own. It reaches the app with the origin's own host in
+    // `Host` and passes the client's host in X-Forwarded-Host.
+    {
+      hostHeader: "x-forwarded-host",
+      clientIpHeader: "x-azure-clientip",
+      secret: { header: "x-azure-fdid", value: process.env.FRONT_DOOR_ID! },
+    },
+  ],
+  // …
+}
+```
+
+- **Order matters.** Put the proxy furthest from the app first. A request that came through the Worker also carries Front Door's secret, so with Front Door listed first every buyer would get the Worker's address.
+- **`secret` is required on every entry.** An entry without one would match every request and shadow the rest. Each entry needs a secret value of its own; two entries may share a secret header if their values differ.
+- **Each entry names its own `hostHeader`.** An entry without one only proves the client's address and never moves the host, not even to `X-Forwarded-Host`: the request is routed by its own `Host`. (The single-object form keeps its `X-Forwarded-Host` default.) Behind a proxy that reaches the app on the origin's own host, as Front Door does, name the header that carries the client's host, or every request lands on the origin's hostname.
+- **A later entry is not a fallback for an earlier one.** When the winning entry has no `clientIpHeader`, or its header is missing or not an address, the next entry's header is not read: for a request through the Worker, Front Door's header names the Worker. The address is then what [`GEMI_CLIENT_IP_HEADER`](./configuration.md#a-trusted-client-ip-header-gemi_client_ip_header) gives, if set, or else what `GEMI_TRUST_PROXY` settled on.
+- **A request no secret matches** is routed by its own `Host`, and its address is what `GEMI_CLIENT_IP_HEADER` gives, if set, or else what `GEMI_TRUST_PROXY` settled on. A forged `X-Proxy-Secret` sent through Front Door therefore falls through to Front Door's entry.
+- **Every entry's secret header is withheld** from what a `proxy()` route forwards upstream, on every request, whether or not it matched.
+
+The single-object form behaves exactly as before. A one-entry list is the same as the object, except that the list entry requires `secret` and has no default `hostHeader`.
 
 ## On-demand TLS for custom domains
 
@@ -277,9 +393,99 @@ A host served only by `custom.fallback` is never approved, by design. Under on-d
 
 `custom.resolve` answers are cached for `cacheTtlMs`, and the cache evicts least-recently-used, so a burst of unknown hosts cannot flush your real customers out of it. Concurrent requests for the same cold host share one `resolve` call. `DomainResolver.forget(host)` drops one answer early — call it when a customer changes their domain, rather than waiting out the TTL.
 
+## Static files on a group's hosts
+
+Two kinds of path are answered before host matching, the same on every host:
+the files the build copied out of `public/` (a `public/robots.txt` is
+`/robots.txt` everywhere), and `/assets/*`, the client build's output, where
+the router refuses routes at boot. A group whose hosts serve other content (a
+storefront next to the app's panel) can take either over in its `view`:
+
+```typescript
+// app/config/route.ts
+domains: {
+  root: "example.com",
+  groups: [
+    {
+      subdomain: ":shop",
+      view: {
+        rootRouter: ShopViewRouter,
+        // `/robots.txt`, `/favicon.ico`, ... come from ShopViewRouter, not `public/`.
+        publicFiles: false,
+        // `/assets/products/42.jpg` can be a route of ShopViewRouter.
+        assetRoutes: true,
+      },
+    },
+  ],
+  custom: { group: ":shop", resolve: resolveShop },
+},
+```
+
+```typescript
+// app/http/routes/shop.ts
+export default class ShopViewRouter extends ViewRouter {
+  routes = {
+    "/robots.txt": this.file(ShopSeoController, "robots").middleware(["no-locale"]),
+    "/assets/:path*": this.file(ShopMediaController, "legacy"),
+    // ...
+  };
+}
+```
+
+- `publicFiles: false` hands every path that names a file in `public/` to the
+  group's routes; a path with no route there gets the group's 404. The root,
+  and every group that does not set it, keep serving the files.
+  `/.well-known/*` is served on every host either way.
+- `assetRoutes: true` lets the group's routers declare routes under
+  `/assets`. The build's files are still served first, on every host, so the
+  group's own pages load their chunks, islands and fonts; only a path the
+  build has no file for reaches the routes. A missing `/assets/*.js` (or
+  `.mjs`) keeps gemi's [reload stub](./configuration.md) for a chunk of
+  another release, so a route there is never reached.
+- `assetCors: true` sends the build's files under `/assets` with
+  `Access-Control-Allow-Origin: *` on the group's hosts, for views embedded in
+  a sandboxed frame or loaded from another origin. A route under `/assets`
+  keeps its own headers. See
+  [Embedding in a sandboxed frame](./static-views-and-islands.md#embedding-in-a-sandboxed-frame).
+- All three are view config, so a group inherits the root `view`'s value unless it
+  sets its own, and a group that brings no `view` serves what the root does.
+  A custom domain is served as its `custom.group`.
+- Other paths, `/image/*` for one, were never reserved: a group's routes
+  answer them as they answer any path.
+- The host is resolved for a static file request only when some group sets
+  one of these options differently from the root, and only for a path that needs
+  it. The resolution is reused by the route that answers.
+
 ## Development
 
-`*.localhost` resolves to the loopback address in Chrome and Firefox, so with `root: "localhost"`, `acme.localhost:5173` and `admin.localhost:5173` work with no setup. For a custom domain, add an `/etc/hosts` entry (`127.0.0.1 app.acme.test`). The dev server lets the root, its subdomains and, when `custom` is set, any host through Vite's host check.
+`*.localhost` resolves to the loopback address in Chrome and Firefox, so with `root: "localhost"`, `acme.localhost:5173` and `admin.localhost:5173` work with no setup.
+
+The dev server answers only the hosts it knows. Vite checks the `Host` of every request before the app sees it, and answers `403` to any other: that check is what stops a web page you visit from reading your app's source through DNS rebinding. It lets through:
+
+- `root` and its subdomains;
+- `localhost`, `*.localhost` and IP addresses (Vite admits these itself);
+- the hosts in `devHosts`.
+
+Custom domains are not let through on their own, even with `custom` set: the dev server cannot tell a customer's domain from a rebinding host, and with `custom.fallback` every host would resolve. To try a custom domain locally, point it at loopback in `/etc/hosts` and list it in `devHosts`:
+
+```
+# /etc/hosts
+127.0.0.1 app.acme.test
+```
+
+```typescript
+domains: {
+  root: process.env.ROOT_DOMAIN ?? "localhost",
+  groups: [{ subdomain: ":tenant", exists: async ({ tenant }) => /* … */ true }],
+  custom: { group: ":tenant", resolve: async (host) => /* … */ null },
+  // Only `gemi dev` reads it. ".acme.test" would admit acme.test and every subdomain.
+  devHosts: ["app.acme.test"],
+},
+```
+
+`http://app.acme.test:5173` then reaches the app, and `custom.resolve` maps it as it would in production; a host your dev data does not know still gets `custom.fallback` or a `404`. Restart `gemi dev` after changing `devHosts`: the dev server keeps its Vite across reloads.
+
+`devHosts: true` turns the check off, so the dev server answers any host, and gemi warns at boot. Prefer listing the hosts. A tunnel (ngrok, Cloudflare Tunnel) that keeps its own hostname in `Host` needs that hostname listed too, e.g. `"my-app.ngrok-free.app"`.
 
 Browsers differ on accepting a cookie scoped to `localhost` itself. To test a shared session across subdomains, use a root that resolves to loopback with its subdomains, such as `lvh.me`. That works over plain http because the session cookie is marked `Secure` by the request's scheme, not by whether the host is named `localhost`.
 

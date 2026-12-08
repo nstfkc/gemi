@@ -1,10 +1,14 @@
 import type { SQL, TransactionSQL } from "bun";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { SLOW_TRANSACTION_THRESHOLD } from "../database/config";
+import { slowTransactionThreshold } from "../database/config";
 import {
   CrossConnectionTransactionError,
   DEFAULT_CONNECTION,
 } from "../database/Connection";
+import { queuedOnSqlite } from "../database/sqliteQueue";
+
+export { slowTransactionThreshold };
+export { queuedOnSqlite, TransactionQueueDeadlockError } from "../database/sqliteQueue";
 
 /**
  * The ambient transaction: the ORM's own `AsyncLocalStorage`, holding nothing
@@ -105,6 +109,20 @@ export interface OrmScope {
    */
   commitDependsOn?: Promise<unknown>[];
   /**
+   * Set when a statement the ORM or `DB` ran on `tx` failed. Shared by the
+   * outermost transaction and its savepoints, like `afterCommit`.
+   *
+   * On Postgres a failed statement aborts the transaction, and a caller that
+   * catches the error and returns normally used to get a resolved
+   * `Model.transaction` whose `COMMIT` had quietly been a rollback: nothing
+   * written, and the after-commit work ran anyway. Bun 1.4.3 and later reject
+   * that `COMMIT` with `ERR_POSTGRES_COMMIT_ROLLED_BACK`; earlier versions
+   * resolve. So when this is set, `withTransaction` asks the transaction one
+   * `select 1` before it commits, which fails on an aborted transaction on
+   * every Bun version, and costs nothing on the path where nothing failed.
+   */
+  statementFailed?: { value: boolean };
+  /**
    * Models whose soft-delete scope (`static $softDeletes`) is lifted or
    * inverted for this async subtree, by name — set only by
    * `Model.withTrashed(fn)` / `Model.onlyTrashed(fn)`.
@@ -115,6 +133,21 @@ export interface OrmScope {
    * block cannot leak its entry back into the enclosing one.
    */
   trashed?: ReadonlyMap<string, TrashedMode>;
+  /**
+   * Postgres session settings for this subtree (#1158), set by
+   * `DB.withSettings`: applied with `set_config(name, value, true)` at the
+   * start of every transaction opened here, and of the implicit transaction a
+   * single ORM call or `DB.query` gets when none is open. A fresh object per
+   * scope, never mutated.
+   */
+  settings?: Readonly<Record<string, string>>;
+  /**
+   * What has been applied on `tx` so far, by name. Created by the outermost
+   * `withTransaction` and shared by reference with its savepoints, so a
+   * `withSettings` block entered inside the transaction applies only what is
+   * new and resets it on the way out.
+   */
+  appliedSettings?: Map<string, string>;
 }
 
 /**
@@ -149,6 +182,39 @@ type AfterCommitCallback = () => void | Promise<void>;
 export const ormContext = new AsyncLocalStorage<OrmScope>();
 
 /**
+ * The ambient scope, without its transaction once that transaction has
+ * finished (#1376).
+ *
+ * Work a transaction starts and doesn't wait for (a `setTimeout`, an
+ * un-awaited call, an emitter callback) inherits its scope, handle included.
+ * Run after the commit or rollback, that work would otherwise take a
+ * savepoint on a finished transaction, or write on its handle. Without the
+ * transaction it is outside one, as it is: its `transaction()` opens one of
+ * its own, and its statements run on the pool. While the transaction is
+ * still open it stays inside it (nested calls the transaction awaits look
+ * the same). `deferUntilCommit` reads the raw scope: it goes by how the
+ * transaction ended.
+ *
+ * "Finished" starts when the transaction's callback is done with it, before
+ * `COMMIT` or `ROLLBACK` is sent: during that round-trip the handle takes
+ * statements outside any transaction.
+ */
+function liveScope(): OrmScope | undefined {
+  const store = ormContext.getStore();
+  if (store?.tx === undefined || store.afterCommit === undefined) return store;
+  if (!finishedLists.has(store.afterCommit)) return store;
+  return {
+    ...store,
+    tx: undefined,
+    depth: 0,
+    afterCommit: undefined,
+    commitDependsOn: undefined,
+    statementFailed: undefined,
+    appliedSettings: undefined,
+  };
+}
+
+/**
  * The open transaction, or `undefined` outside one. This is what `Model.$exec`
  * consults to decide which connection a statement runs on.
  *
@@ -160,7 +226,7 @@ export const ormContext = new AsyncLocalStorage<OrmScope>();
  * callback takes no argument.
  */
 export function currentTransaction(): TransactionSQL | undefined {
-  return ormContext.getStore()?.tx;
+  return liveScope()?.tx;
 }
 
 /**
@@ -171,7 +237,7 @@ export function currentTransaction(): TransactionSQL | undefined {
  * which is not the same distinction and is nobody else's business.
  */
 export function currentConnectionName(): string {
-  return ormContext.getStore()?.connection ?? DEFAULT_CONNECTION;
+  return liveScope()?.connection ?? DEFAULT_CONNECTION;
 }
 
 /**
@@ -191,7 +257,7 @@ export function runOnConnection<T>(
   name: string,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const current = ormContext.getStore();
+  const current = liveScope();
   if (currentConnectionName() === name) return fn();
 
   // ENTERING A CONNECTION IS WHERE THE CROSS-CONNECTION CHECK BELONGS, not at
@@ -232,7 +298,7 @@ export function runOnConnection<T>(
  * resolves to the ambient name, which is the transaction's own.
  */
 export function assertConnectionUsable(name: string): void {
-  const store = ormContext.getStore();
+  const store = liveScope();
   if (store?.tx === undefined) return;
 
   const open = store.connection ?? DEFAULT_CONNECTION;
@@ -261,6 +327,7 @@ export function assertConnectionUsable(name: string): void {
  * they run in registration order, one at a time, after the commit round-trip.
  */
 export function deferUntilCommit(callback: AfterCommitCallback): boolean {
+  // The raw scope: a settled transaction's list says what to do with it.
   const store = ormContext.getStore();
   if (store?.tx === undefined || store.afterCommit === undefined) return false;
 
@@ -269,7 +336,11 @@ export function deferUntilCommit(callback: AfterCommitCallback): boolean {
   // transaction settled, through a scope that still carries its handle and its
   // list. Pushing then would queue onto a list already drained (or discarded),
   // and the work would silently never run. A committed list answers "run it
-  // now"; a rolled-back one keeps the promise that nothing runs.
+  // now"; a rolled-back one keeps the promise that nothing runs: the callback
+  // may announce the transaction's own writes (#875). During COMMIT the
+  // outcome isn't known yet, so it is queued and runs if the commit does.
+  // Detached work that opened a transaction of its own (#1376) is on that
+  // one's list instead.
   const settled = settledLists.get(store.afterCommit);
   if (settled === "committed") return false;
   if (settled === "rolled_back") return true;
@@ -277,6 +348,12 @@ export function deferUntilCommit(callback: AfterCommitCallback): boolean {
   store.afterCommit.push(callback);
   return true;
 }
+
+/**
+ * The after-commit lists of outermost transactions whose callback is done
+ * (committing, rolled back or settled): what `liveScope` drops.
+ */
+const finishedLists = new WeakSet<AfterCommitCallback[]>();
 
 /**
  * How each outermost transaction's after-commit list ended, once it has. Keyed
@@ -329,6 +406,17 @@ export function afterCommit(
 }
 
 /**
+ * Record that a statement run on `handle` failed, when `handle` is the open
+ * transaction's. See `OrmScope.statementFailed`. @internal
+ */
+export function noteFailedStatement(handle: unknown): void {
+  const store = liveScope();
+  if (store?.tx !== undefined && store.tx === handle && store.statementFailed) {
+    store.statementFailed.value = true;
+  }
+}
+
+/**
  * Make the open transaction's commit depend on `write`, a statement issued on
  * its handle: the transaction does not commit until `write` settles, and
  * rolls back — rejecting with `TransactionDependencyError` — if it rejected.
@@ -346,7 +434,7 @@ export function afterCommit(
  * `deferUntilCommit`.
  */
 export function commitDependsOn(write: Promise<unknown>): boolean {
-  const store = ormContext.getStore();
+  const store = liveScope();
   if (store?.tx === undefined || store.commitDependsOn === undefined) {
     return false;
   }
@@ -394,13 +482,13 @@ async function awaitDependencies(
 
 /** How deeply nested the current transaction is; `null` outside one. */
 export function transactionDepth(): number | null {
-  const store = ormContext.getStore();
+  const store = liveScope();
   return store?.tx === undefined ? null : store.depth;
 }
 
 /** Whether policies are suspended for the current async scope. */
 export function isSystemScope(): boolean {
-  return ormContext.getStore()?.system === true;
+  return liveScope()?.system === true;
 }
 
 /**
@@ -417,7 +505,7 @@ export function isSystemScope(): boolean {
  * handle.
  */
 export function runAsSystem<T>(fn: () => Promise<T>): Promise<T> {
-  const current = ormContext.getStore();
+  const current = liveScope();
   return ormContext.run({ ...current, depth: current?.depth ?? 0, system: true }, fn);
 }
 
@@ -426,7 +514,7 @@ export function runAsSystem<T>(fn: () => Promise<T>): Promise<T> {
  * for the default (hidden). See `OrmScope.trashed`.
  */
 export function trashedMode(model: string): TrashedMode | undefined {
-  return ormContext.getStore()?.trashed?.get(model);
+  return liveScope()?.trashed?.get(model);
 }
 
 /**
@@ -439,7 +527,7 @@ export function runWithTrashed<T>(
   mode: TrashedMode,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const current = ormContext.getStore();
+  const current = liveScope();
   const trashed = new Map(current?.trashed);
   trashed.set(model, mode);
   return ormContext.run(
@@ -450,7 +538,7 @@ export function runWithTrashed<T>(
 
 /** The explicitly-set actor, or `undefined` when none was. */
 export function currentActor(): { user: unknown } | undefined {
-  return ormContext.getStore()?.actor;
+  return liveScope()?.actor;
 }
 
 /**
@@ -480,7 +568,7 @@ export function currentActor(): { user: unknown } | undefined {
  * `asSystem` inside `asUser` — suspends policies, which is what it should do.
  */
 export function runAsUser<T>(user: unknown, fn: () => Promise<T>): Promise<T> {
-  const current = ormContext.getStore();
+  const current = liveScope();
   return ormContext.run(
     {
       ...current,
@@ -492,40 +580,6 @@ export function runAsUser<T>(user: unknown, fn: () => Promise<T>): Promise<T> {
   );
 }
 
-/**
- * The warning threshold in milliseconds, or `null` when the warning is off.
- *
- * `configured` is `database.slowTransactionThreshold` — see `DatabaseConfig`.
- * It arrives as a value rather than being read from here so that this file
- * keeps knowing nothing about the container: `withTransaction` is reachable
- * with a bare pool, and its tests use one.
- *
- * Exported for its own tests. The behaviour worth pinning is the fallback —
- * that a malformed threshold lands on the default rather than disabling — and
- * that cannot be observed through `withTransaction`: "no warning fired" is what
- * a disabled warning looks like too, so a behavioural test of it passes just as
- * happily when the fallback is gone. Asserting the number directly is the only
- * form of that test that can fail.
- */
-export function slowTransactionThreshold(
-  configured?: number | false,
-): number | null {
-  // Read per call, never cached at module scope. `scripts/build.ts` rewrites
-  // `process.env.NODE_ENV` to `Bun.env.NODE_ENV` precisely so mode stays a
-  // runtime question in the built framework; caching it here would undo that.
-  if (process.env.NODE_ENV !== "development") return null;
-
-  // The one way to switch it off, and it has to be spelled. Everything else
-  // falls back, so the warning is never lost to a mistyped value — only to an
-  // explicit `false`.
-  if (configured === false) return null;
-
-  if (configured === undefined) return SLOW_TRANSACTION_THRESHOLD;
-  if (!Number.isFinite(configured) || configured <= 0) {
-    return SLOW_TRANSACTION_THRESHOLD;
-  }
-  return configured;
-}
 
 /**
  * Warn, in development only, about a transaction that has been open too long.
@@ -695,9 +749,24 @@ async function drainAfterCommit(
 export function withTransaction<T>(
   pool: SQL,
   fn: (tx: TransactionSQL) => Promise<T>,
-  options?: { slowTransactionThreshold?: number | false; connection?: string },
+  options?: {
+    slowTransactionThreshold?: number | false;
+    connection?: string;
+    /**
+     * Leave the scope's `settings` (#1158) to `fn`, which applies them with
+     * `applyTransactionSettings()` after statements that have to come first
+     * (`SET TRANSACTION READ ONLY`).
+     */
+    deferSettings?: boolean;
+    /**
+     * The connection's dialect. On `"sqlite"` an outermost transaction
+     * queues behind the one already open on the same pool (#1362); see
+     * `queuedOnSqlite`.
+     */
+    dialect?: string;
+  },
 ): Promise<T> {
-  const current = ormContext.getStore();
+  const current = liveScope();
 
   // THE SINGLE-CONNECTION ASSUMPTION, WHICH IS NOW CHECKED RATHER THAN PINNED.
   //
@@ -773,6 +842,22 @@ export function withTransaction<T>(
       }) as Promise<T>;
   }
 
+  if (options?.dialect === "sqlite") {
+    return queuedOnSqlite(pool, (release) => openTransaction(pool, fn, options, current, name, release), options);
+  }
+  return openTransaction(pool, fn, options, current, name);
+}
+
+
+/** The outermost half of `withTransaction`: `BEGIN` on `pool`, `fn`, `COMMIT`, then the after-commit list. */
+function openTransaction<T>(
+  pool: SQL,
+  fn: (tx: TransactionSQL) => Promise<T>,
+  options: { slowTransactionThreshold?: number | false; deferSettings?: boolean } | undefined,
+  current: OrmScope | undefined,
+  name: string,
+  release?: () => void,
+): Promise<T> {
   // Only the outermost scope is watched. A savepoint reserves no connection of
   // its own — its lifetime is bounded by the transaction it sits in, which is
   // already being timed — so warning per depth would report one slow block as
@@ -785,8 +870,12 @@ export function withTransaction<T>(
   // Built out here rather than inside the `begin` callback, because the drain
   // below needs it *after* that callback's scope is gone, and reading it off
   // the store then is exactly what is no longer possible.
-  const deferred: AfterCommitCallback[] = [];
+  // A queued SQLite transaction lets the next one go first thing after its
+  // commit, before the app's callbacks (`queuedOnSqlite`).
+  const deferred: AfterCommitCallback[] = release ? [release] : [];
   const dependencies: Promise<unknown>[] = [];
+  const applied = new Map<string, string>();
+  const statementFailed = { value: false };
 
   // The `try` covers a *synchronous* throw from `begin` — a closed pool, say.
   // `.finally` alone would not: it is only attached once `begin` has returned a
@@ -822,11 +911,26 @@ export function withTransaction<T>(
               // rather than appending to the array it is being run out of.
               afterCommit: deferred,
               commitDependsOn: dependencies,
+              appliedSettings: applied,
+              statementFailed,
             },
             async () => {
-              const result = await fn(tx);
-              await awaitDependencies(dependencies, 0);
-              return result;
+              if (!options?.deferSettings) {
+                await applySettings(tx, current?.settings, applied);
+              }
+              try {
+                const result = await fn(tx);
+                await awaitDependencies(dependencies, 0);
+                // Throws "current transaction is aborted" when a failed statement
+                // was swallowed on Postgres, so `begin` rolls back and rejects
+                // instead of resolving over a `COMMIT` that rolled back.
+                if (statementFailed.value) await tx.unsafe("select 1");
+                return result;
+              } finally {
+                // Done with it, before Bun sends COMMIT or ROLLBACK: work
+                // that runs from now on is outside it (#1376).
+                finishedLists.add(deferred);
+              }
             },
           ),
         )
@@ -858,4 +962,128 @@ export function withTransaction<T>(
     stopWatching();
     throw error;
   }
+}
+
+// --- session settings (#1158) ---------------------------------------------
+
+/** A custom Postgres setting's name: at least two dot-separated parts. */
+const SETTING_NAME = /^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)+$/;
+
+/** The value a setting can be given. `null` sets it to the empty string. */
+export type SessionSettingValue = string | number | boolean | bigint | null;
+
+/**
+ * A `withSettings` block tried to give a setting another value than the
+ * block around it gave it (#1158). Refused rather than applied, because a
+ * nested change would outlive the inner block: `SET LOCAL` survives
+ * `RELEASE SAVEPOINT`, so the rest of the outer block would run as the inner
+ * tenant.
+ */
+export class SessionSettingConflictError extends Error {
+  constructor(
+    readonly setting: string,
+    readonly outer: string,
+    readonly inner: string,
+  ) {
+    super(
+      `DB.withSettings: "${setting}" is already "${outer}" in an enclosing withSettings block, and a nested block can't change it to "${inner}". Open a separate block outside the first one.`,
+    );
+    this.name = "SessionSettingConflictError";
+  }
+}
+
+/** The settings of the ambient scope, or `undefined` when there are none. */
+export function currentSettings(): Readonly<Record<string, string>> | undefined {
+  const settings = liveScope()?.settings;
+  return settings && Object.keys(settings).length > 0 ? settings : undefined;
+}
+
+/**
+ * `set_config(name, value, true)` on `tx` for every setting not applied yet,
+ * in one statement.
+ */
+async function applySettings(
+  tx: TransactionSQL,
+  settings: Readonly<Record<string, string>> | undefined,
+  applied: Map<string, string>,
+): Promise<string[]> {
+  if (!settings) return [];
+  const pending = Object.entries(settings).filter(([name, value]) => applied.get(name) !== value);
+  if (pending.length === 0) return [];
+  const calls = pending.map((_, at) => `set_config($${at * 2 + 1}, $${at * 2 + 2}, true)`);
+  await tx.unsafe(
+    `select ${calls.join(", ")}`,
+    pending.flatMap(([name, value]) => [name, value]),
+  );
+  for (const [name, value] of pending) applied.set(name, value);
+  return pending.map(([name]) => name);
+}
+
+/**
+ * Apply the ambient scope's settings on the open transaction, for a caller
+ * that opened it with `deferSettings` (`DB.readOnly`). @internal
+ */
+export async function applyTransactionSettings(): Promise<void> {
+  const store = liveScope();
+  if (store?.tx && store.appliedSettings) {
+    await applySettings(store.tx, store.settings, store.appliedSettings);
+  }
+}
+
+/**
+ * Runs `fn` with Postgres session settings (#1158): every transaction opened
+ * inside starts with `set_config(name, value, true)` for each, and so does the
+ * implicit transaction a single ORM call or `DB.query` outside a transaction
+ * is given. Inside an open transaction they are applied at once, and the ones
+ * this block added are reset to `''` when it returns.
+ *
+ * Blocks nest: an inner block adds settings, and giving one the outer block
+ * set another value throws `SessionSettingConflictError`.
+ */
+export async function runWithSettings<T>(
+  settings: Record<string, SessionSettingValue>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const current = liveScope();
+  const outer = current?.settings ?? {};
+  const merged: Record<string, string> = { ...outer };
+  for (const [name, raw] of Object.entries(settings)) {
+    if (!SETTING_NAME.test(name)) {
+      throw new Error(
+        `DB.withSettings: "${name}" is not a custom setting name. Use a prefix and a dot, like "app.tenant_id".`,
+      );
+    }
+    const value = raw === null ? "" : String(raw);
+    if (Object.hasOwn(outer, name) && outer[name] !== value) {
+      throw new SessionSettingConflictError(name, outer[name]!, value);
+    }
+    merged[name] = value;
+  }
+  const scope: OrmScope = { ...current, depth: current?.depth ?? 0, settings: merged };
+
+  const tx = current?.tx;
+  const applied = current?.appliedSettings;
+  if (!tx || !applied) return ormContext.run(scope, fn);
+
+  return ormContext.run(scope, async () => {
+    const added = await applySettings(tx, merged, applied);
+    const reset = async () => {
+      if (added.length === 0) return;
+      const calls = added.map((_, at) => `set_config($${at + 1}, '', true)`);
+      await tx.unsafe(`select ${calls.join(", ")}`, added);
+      for (const name of added) applied.delete(name);
+    };
+    let result: T;
+    try {
+      result = await fn();
+    } catch (error) {
+      // The transaction may already be failing (an aborted transaction
+      // refuses every statement): the rollback resets them anyway, and the
+      // caller sees the original error.
+      await reset().catch(() => {});
+      throw error;
+    }
+    await reset();
+    return result;
+  });
 }

@@ -196,7 +196,7 @@ Set `voice` on the controller and mount the route:
 import { AgentController, AzureOpenAIProvider, VoiceHangup } from "gemi/ai";
 import type { VoiceConfig } from "gemi/ai";
 
-type PageBody = { pageId: string; selectedNode?: string };
+type PageBody = { pageId: string; selectedNode?: string; tone?: "formal" | "casual" };
 
 export class PageBuilderController extends AgentController<typeof siteAgent, PageBody> {
   agent = siteAgent;
@@ -266,9 +266,15 @@ The app's `body` keys must not be named `sdp`, `threadId` or `pushToTalk`. The r
 
 ### What the bridge does
 
-- **One turn at a time.** A request that arrives while a turn is running is queued (up to `limits.maxQueued`, default 3) and answered at once with `status: "queued"`, so the voice can say "after this one". When the queue is full, the answer is `status: "busy"`. A run already going on the thread, such as a typed message, is waited for, and looked for again right before `startTurn`. Two limits remain. `liveRuns` is per process, so a run on another instance isn't seen. And a typed message that starts in the instant between that last look and `startTurn` is superseded, as one typed message supersedes another. `stop_work` before a request has started means it never starts.
+- **One turn at a time.** A request that arrives while a turn is running is queued (up to `limits.maxQueued`, default 3) and answered at once with `status: "queued"`, so the voice can say "after this one". When the queue is full, the answer is `status: "busy"`. A run already going on the thread, such as a typed message, is waited for, and looked for again right before `startTurn`. Two limits remain. `liveRuns` is per process, so a run on another instance isn't seen, unless the controller has a [run relay](./ai-server-turns.md#more-than-one-instance). And a typed message that starts in the instant between that last look and `startTurn` is superseded, as one typed message supersedes another. `stop_work` before a request has started means it never starts.
 - **The user is captured once.** Delegated turns run as the user `start` saw, for the whole call. A sign-out or revoked access mid-call is seen only when `authorizeRequest` refuses a turn.
 - **Outcomes.** When a turn ends, the delegate call's output is `{ status: "done", text }`, `{ status: "needs_input", questions }`, `{ status: "failed", message }`, `{ status: "stopped" }` or `{ status: "refused", message }` (an `AgentTurnError` from `startTurn`). Then the voice is asked to respond, so it speaks the outcome. For a request that was answered `queued`, the outcome arrives as a note instead. If a response is still in flight, the bridge waits for it to finish before asking for another.
+- **A request's own body.** Every delegated turn gets the session's `body` (what `useVoiceSession` sent, or the latest `setBody`). To add fields from what was said, as a typed message's client body can (a `tone` hint, the item the request is about), return `turnBody({ body, text, session })` from `start`. It is called before each spoken request's `startTurn` with a copy of the latest session body, the request's text and the session (`{ sessionId, threadId, callId, body, user }`). What it answers is that turn's body only: the session body doesn't change, and the next request starts from it again. The answer goes through `startTurn` like any body, so `authorizeRequest` still checks it, and `instructions()`, `trailingContext`, `context()` and the tools see it. It is not called for `answer_question`'s answers. If it throws, or answers something that isn't an object, the turn runs on the session body, and the call's first failure is logged.
+
+  ```typescript
+  turnBody: ({ body, text }) => ({ ...body, tone: /\bformal\b/i.test(text) ? "formal" : "casual" }),
+  ```
+
 - **Progress.** While a turn runs, each tool call (and a string, or a `message` / `label` / `title` that a tool yields) becomes a quiet `system` note in the voice conversation, at most one per `limits.progressIntervalMs` (default 4 s). Pass `progress(event)` to summarise the run's events yourself.
 - **Barge-in** stays native: server VAD cancels the spoken response but never the work. Only `stop_work` stops a turn.
 - **Questions.** A turn that ends `awaiting-input` hands its pending calls to the voice. `answer_question` answers a `question` call with the spoken answer. It approves an `approval` call only when `approve: true`, and otherwise denies it with the answer as the reason. It denies a `client` call, since it can't run in a voice call.
@@ -355,11 +361,62 @@ start: async ({ body, user }) => ({
 
 ### More than one instance
 
-A session's record (`callId`, `threadId`, owner, `body`, end) lives in `voiceStore`, a `VoiceSessionStore` with `create`, `get` and `update`. The default `MemoryVoiceSessionStore` is per process. With more than one instance, assign a shared store:
+A session's record (`callId`, `threadId`, owner, `body`, end) lives in `voiceStore`, a `VoiceSessionStore` with `create`, `get` and `update`. The default `MemoryVoiceSessionStore` is per process. With more than one instance, assign `DatabaseVoiceSessionStore`, which keeps the sessions in a table of the app's database:
+
+```ts
+import { AgentController, DatabaseVoiceSessionStore } from "gemi/ai";
+import { DatabaseManager } from "gemi/database";
+import { app } from "gemi/foundation";
+
+// Once, at module scope: a controller is constructed per request.
+export const voiceStore = new DatabaseVoiceSessionStore(app(DatabaseManager).connection());
+
+export class ChatController extends AgentController {
+  voiceStore = voiceStore;
+}
+```
+
+Then:
 
 - A `PATCH` on another instance writes the store, and the bridge reads the latest `body` before every delegated turn. `contextNote` fires only on the instance that holds the bridge.
+- A chat on another instance sees the delegated turns live only with a [run relay](./ai-server-turns.md#more-than-one-instance), which also orders them against typed messages sent there.
 - A `DELETE` on another instance hangs the call up at the vendor. The holder's sideband sees the call end and runs `onEnd` (`call_ended`).
-- A sideband that drops is re-opened by `callId` (see above). The bridge itself lives in the process that started it: on shutdown, call `VoiceBridge.endAll("Voice paused. Tap the microphone to resume.")`.
+- A sideband that drops is re-opened by `callId` (see above). The bridge itself lives in the process that started it: on shutdown, call `VoiceBridge.endAll("Voice paused. Tap the microphone to resume.")`. To say the line in each caller's language, pass a function instead: it gets `{ sessionId, threadId, callId, body, user }` for each call and answers its line (or nothing, for none).
+
+```ts
+await VoiceBridge.endAll(({ body }) =>
+  body.locale === "de" ? "Sprache pausiert." : "Voice paused. Tap the microphone to resume.",
+);
+```
+
+`DatabaseVoiceSessionStore` is written for SQLite, Postgres and MySQL 8 or MariaDB 10.6+, in raw SQL like the other database stores. The table is yours to create. With Prisma, add this model and run `prisma migrate dev`:
+
+```prisma
+model GemiVoiceSession {
+  id        String  @id
+  callId    String  @map("call_id")
+  threadId  String  @map("thread_id")
+  owner     String?
+  body      String
+  startedAt BigInt  @map("started_at")
+  endedAt   BigInt? @map("ended_at")
+  endReason String? @map("end_reason")
+
+  @@index([endedAt, startedAt])
+  @@map("gemi_voice_sessions")
+}
+```
+
+On MySQL, add `@db.LongText` to `body`. Without Prisma, `await voiceStore.createTable()` creates the same table and index if they do not exist.
+
+| Option | Default | |
+|---|---|---|
+| `table` | `gemi_voice_sessions` | The table's name, a plain identifier. |
+| `retainEndedMs` | 1 day | Ended sessions are deleted this long after they ended. |
+| `retainUnendedMs` | 1 day | Sessions never marked ended (their process died first) are deleted this long after they started. |
+| `sweepEveryMs` | 10 minutes | `create` deletes old sessions at most this often per process. `0` turns that off; call `voiceStore.sweepEnded()` from a `CronJob` instead. |
+
+`update` writes only the columns it is given, in one statement, so a `PATCH`'s `body` and the bridge's end, written at the same time on two instances, don't overwrite each other.
 
 ### Without the route
 
@@ -397,7 +454,7 @@ export function VoiceButton({ threadId, pageId }: { threadId: string; pageId: st
 | `captions` | The last 20 lines, the user's and the voice's: `{ id, role, text, final }` |
 | `error` | Why the call couldn't start or ended early. `code` is `microphone_denied`, `unsupported`, or the route's error code (`out_of_credits`, `voice_unavailable`…), and `status` is the route's HTTP status. |
 | `start()` | Asks for the microphone and starts the call. Call it from a click: browsers allow the microphone and audio playback only after a user gesture. |
-| `end()` | Hangs up through the route. Unmounting does too. |
+| `end()` | Hangs up through the route. Unmounting does too. While the call is still `connecting`, it cancels the start: the status is `ended` at once, the microphone and the connection are released, and a call the route already created is hung up through it. `onEnd` runs once, and no `error` is set. |
 | `mute(on?)`, `muted` | Turns the microphone track off. |
 | `setPushToTalk(on)`, `press()`, `release()` | Push-to-talk turns voice activity detection off. `press` opens the microphone, and `release` commits the turn and asks for an answer. The `pushToTalk` option starts the call that way. |
 | `setBody(body)` | `PATCH`es the session's body, such as the selection, for the next delegated request. |
@@ -447,7 +504,7 @@ export async function voiceToken(req: HttpRequest) {
       type: "transcription",
       languages: ["en", "tr"],
       prompt: "Voice commands for a website builder.",
-      keywords: ["hero", "navbar", "fager"],
+      keywords: ["hero", "navbar", "footer"],
       delay: "low",
     },
   });

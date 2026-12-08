@@ -1,6 +1,16 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { Log } from "../facades/Log";
 import { RequestContext } from "../http/requestContext";
-import type { AgentProvider, ProviderToolNamespace, ProviderToolSpec } from "./AgentProvider";
+import { RequestState } from "../http/requestState";
+import type {
+  AgentProvider,
+  ProviderEvent,
+  ProviderRetryInfo,
+  ProviderToolChoice,
+  ProviderToolNamespace,
+  ProviderToolSpec,
+} from "./AgentProvider";
 import type { GeneratedImage, GenerateImageParams, ImageInput, ImageModel } from "./ImageModel";
 import {
   generateWithin,
@@ -14,18 +24,27 @@ import {
   appendText,
   bestEffortParse,
   emptyUsage,
+  addCost,
   outputFormat,
   parseOutput,
   raceAbort,
   resolveRope,
   RunAborted,
+  withoutCost,
 } from "./runtime";
-import { openMeter, recordUsage, type UsageMeter, type UsageTotals } from "./usageMeter";
+import { eventWithCost, openMeter, recordStopped, type UsageMeter, type UsageTotals } from "./usageMeter";
 import { supportsStrict } from "./Schema";
 import { applyRedaction, rememberUnredacted, ToolError } from "./redact";
 import type { ErrorRedactor } from "./redact";
 import type { Infer, JSONSchema, Schema } from "./Schema";
-import { isJobHandle, type JobHandle, type RunJobs, type ToolJobs, toolJobs } from "./jobs/AgentJob";
+import {
+  type AgentInbox,
+  isJobHandle,
+  type JobHandle,
+  type RunJobs,
+  type ToolJobs,
+  toolJobs,
+} from "./jobs/AgentJob";
 import type { AgentJobsOptions } from "./jobs/contextBlock";
 import { DEFAULT_MEMORY_MAX_TOKENS } from "./memory/contextBlock";
 import {
@@ -47,6 +66,7 @@ import {
   type ToolMemory,
 } from "./memory/runMemory";
 import {
+  canonicalize,
   executionReceiptId,
   spendNestedRun,
   spendPendingCall,
@@ -69,11 +89,7 @@ import { httpErrorDetail } from "./providers/errors";
 import { defaultNonceStore, type NonceStore } from "./store/Nonces";
 import type { ReceiptClaim, ReceiptStore } from "./store/Receipts";
 import { sseKeepalive } from "./store/sse";
-import {
-  injectedMessageIds,
-  windowMessages,
-  type ContextWindowOptions,
-} from "./contextWindow";
+import { injectedMessageIds, windowMessages, type ContextWindowOptions } from "./contextWindow";
 import {
   compactWindow,
   defaultSummaryStore,
@@ -93,14 +109,27 @@ import type {
   FinishReason,
   NestedRun,
   PendingToolCall,
+  ProviderErrorDetail,
   ToolApprovalRecord,
+  ToolArgumentsTooLong,
   ToolCallPart,
+  ToolDenial,
   ToolSearchRecord,
   ToolResultPart,
   ToolShapes,
+  TurnEvent,
   Usage,
 } from "./types";
 import { modelOutputOf } from "./toolModelOutput";
+import {
+  assertUsageLimits,
+  RunUsageLimiter,
+  usageLimitMessage,
+  UsageLimitStoreError,
+  type AgentUsageLimits,
+  type UsageCounts,
+  type UsageLimitHit,
+} from "./usageLimits";
 
 // --- tools ---------------------------------------------------------------
 
@@ -514,6 +543,10 @@ export type ToolEditImageParams = ToolGenerateImageParams & {
  * exactly as it would from the model's arguments. This list narrows which of
  * the caller's own files a tool reaches for; it grants nothing.
  *
+ * A message that joined the turn while it ran (`AgentMessage.joined`) is part
+ * of it: a tool called after one gets the files of the turn's message and of
+ * every message that joined it before the call, in order.
+ *
  * Inside a sub-run the turn is the sub-run's own: the message its parent's
  * tool started it with, which has files only if that tool put them there. The
  * parent's upload is not inherited — the tool that called `runAgent` read its
@@ -521,7 +554,8 @@ export type ToolEditImageParams = ToolGenerateImageParams & {
  */
 export interface ToolTurn {
   /**
-   * The `attachmentId`s on that user message's file parts, in order, without
+   * The `attachmentId`s on that user message's file parts (and those of the
+   * messages that joined the turn), in order, without
    * duplicates, and only ids of gemi's own shape. Frozen, and computed once
    * before the body runs.
    */
@@ -584,6 +618,18 @@ export interface RunAgentParams<Ctx = AgentContext> {
    */
   maxOutputTokens?: number;
   temperature?: number;
+  /**
+   * The provider for this sub-run's model calls (#1171). Omitted, the sub-run
+   * uses the provider the parent run was given (`stream({ provider })`) when
+   * it was given one, and its own agent's otherwise.
+   *
+   * Inherited because a per-run provider is usually about the run rather than
+   * the agent: a recorder that replays a test's model calls, or a route to a
+   * different deployment, should reach every sub-run too. Pass one to tell
+   * sub-runs apart (e.g. `recorder.child(key)` for parallel sub-runs) or to
+   * keep a sub-agent on its own: `provider: subAgent.provider`.
+   */
+  provider?: AgentProvider;
 }
 
 /**
@@ -721,11 +767,16 @@ export type ToolApproval<Input, Ctx = AgentContext> =
 /**
  * A tool's `approvalPreview` (#1060): what the user is shown before they
  * approve a call. See `ToolDefinition.approvalPreview`.
+ *
+ * `Preview` is inferred from the return type (#1100), from the `Promise<…>`
+ * when there is one. A function declared as returning `A | Promise<B>` infers
+ * `B` and then fails against `A`: return one type, sync or async, or pass
+ * `Preview` explicitly.
  */
-export type ToolApprovalPreview<Input, Ctx = AgentContext> = (
+export type ToolApprovalPreview<Input, Ctx = AgentContext, Preview = unknown> = (
   input: Input,
   ctx: ToolApprovalContext<Ctx>,
-) => unknown;
+) => Preview | Promise<Preview>;
 
 /**
  * A tool's `toModel` (#1061): the projection of a successful output that the
@@ -737,8 +788,10 @@ export type ToolToModel<Output> = (output: Output) => unknown;
  * What an `endsRun` function is given beside the call's output: the call's
  * input, and the same run facts `requiresApproval`'s function gets.
  */
-export interface ToolEndsRunContext<Input = unknown, Ctx = AgentContext>
-  extends ToolApprovalContext<Ctx> {
+export interface ToolEndsRunContext<
+  Input = unknown,
+  Ctx = AgentContext,
+> extends ToolApprovalContext<Ctx> {
   /** The call's input, as the tool's `execute` received it. */
   input: Input;
 }
@@ -849,12 +902,18 @@ export type ToolDefinition<
   Output,
   Progress = never,
   Ctx = AgentContext,
+  Preview = never,
 > =
   | (ToolDefinitionBase<Name, Input, Output, Ctx> & {
       answeredBy?: "server";
       execute: ToolExecute<Input, Output, Progress, Ctx>;
       /** Ask the user first: always, never, or per call. See `ToolApproval`. */
       requiresApproval?: ToolApproval<Input, Ctx>;
+      /**
+       * Whether a refused approval of this tool is remembered for the rest of
+       * the run (#1260). Overrides the agent's `rememberDenials`; see there.
+       */
+      rememberDenials?: RememberDenials;
       /**
        * Computes what the user is shown before they approve a call (#1060): a
        * dry run, such as the SQL a write would run and how many rows it
@@ -872,8 +931,18 @@ export type ToolDefinition<
        * between the preview and the click. A preview that throws, or runs
        * past the tool's `timeoutMs`, is logged and the call is asked without
        * one. Return `undefined` for no preview.
+       *
+       * What it returns types the pending call's `preview` (#1100): narrow a
+       * `PendingToolCall` on `name` and `preview` is this tool's, with no cast.
+       * (`Preview` is inferred from the false branch below. The true branch is
+       * for type arguments written out without it: `Preview` is then its
+       * default `never`, and the function may still return anything.)
        */
-      approvalPreview?: ToolApprovalPreview<Input, Ctx>;
+      approvalPreview?: ToolApprovalPreview<
+        Input,
+        Ctx,
+        [Preview] extends [never] ? unknown : Preview
+      >;
       /**
        * What the model reads instead of the full output (#1061). The client,
        * the store and `onMessage` still get `output` whole; the model gets
@@ -919,6 +988,7 @@ export type ToolDefinition<
       execute?: never;
       /** Meaningless here: the client answering *is* the approval. */
       requiresApproval?: never;
+      rememberDenials?: never;
       approvalPreview?: never;
       /** Server tools only: a client's answer is what the model reads. */
       toModel?: never;
@@ -950,6 +1020,13 @@ declare const TOOL_CONTEXT: unique symbol;
  * `AgentContext` unless the tool says otherwise, with `withContext<Ctx>().tool`
  * or an annotated `execute(input, ctx: ToolContext<Ctx>)`. An agent holding
  * the tool has to supply it. See `ContextOf`.
+ *
+ * `Preview` is inferred the way `Progress` is (#1100): from what
+ * `approvalPreview` returns (awaited), and `AgentTool.create` makes it `never`
+ * for a tool without one. It is what types a pending call's `preview` in the
+ * browser. The class's own default is `unknown`, so a tool type written out
+ * by hand with five arguments (`AgentTool<string, any, any, any, any>`)
+ * still holds a tool that has a preview.
  */
 export class AgentTool<
   Name extends string = string,
@@ -957,6 +1034,7 @@ export class AgentTool<
   Output = unknown,
   Progress = never,
   Ctx = AgentContext,
+  Preview = unknown,
 > {
   readonly name: Name;
   readonly description: string;
@@ -977,7 +1055,9 @@ export class AgentTool<
     ctx: ToolApprovalContext<Ctx>,
   ) => boolean | Promise<boolean>;
   /** See `ToolDefinition.approvalPreview`. */
-  readonly approvalPreview?: ToolApprovalPreview<Input, Ctx>;
+  readonly approvalPreview?: ToolApprovalPreview<Input, Ctx, Preview>;
+  /** See `ToolDefinition.rememberDenials`. `undefined` defers to the agent. */
+  readonly rememberDenials?: RememberDenials;
   readonly deferred: boolean;
   readonly answeredBy: "server" | "client";
   /** See `ToolDefinition.endsRun`. `undefined` for a tool that never ends the run. */
@@ -1004,7 +1084,7 @@ export class AgentTool<
    */
   declare readonly [TOOL_CONTEXT]?: (context: Ctx) => void;
 
-  private constructor(params: ToolDefinition<Name, Input, Output, Progress, Ctx>) {
+  private constructor(params: ToolDefinition<Name, Input, Output, Progress, Ctx, Preview>) {
     this.name = params.name;
     this.description = params.description;
     this.inputSchema = params.inputSchema;
@@ -1014,7 +1094,11 @@ export class AgentTool<
     if (typeof params.requiresApproval === "function") {
       this.approvalPredicate = params.requiresApproval;
     }
-    if (params.approvalPreview) this.approvalPreview = params.approvalPreview;
+    if (params.approvalPreview) {
+      // Its return type only differs for `Preview` left at `never` (see
+      // `ToolDefinition.approvalPreview`).
+      this.approvalPreview = params.approvalPreview as ToolApprovalPreview<Input, Ctx, Preview>;
+    }
     this.deferred = params.deferred === true;
     this.answeredBy = params.answeredBy === "client" ? "client" : "server";
     this.execute = params.execute ?? undefined;
@@ -1022,15 +1106,23 @@ export class AgentTool<
     this.async = params.async;
     if (params.endsRun) this.endsRun = params.endsRun;
     if (params.toModel) this.toModel = params.toModel;
+    if (params.rememberDenials !== undefined) this.rememberDenials = params.rememberDenials;
   }
 
   /**
    * `const` on the params is what preserves `name` as a literal, which is what
    * lets the browser discriminate a tool part by name.
    */
-  static create<const Name extends string, Input, Output, Progress = never, Ctx = AgentContext>(
-    params: ToolDefinition<Name, Input, Output, Progress, Ctx>,
-  ): AgentTool<Name, Input, Output, Progress, Ctx> {
+  static create<
+    const Name extends string,
+    Input,
+    Output,
+    Progress = never,
+    Ctx = AgentContext,
+    Preview = never,
+  >(
+    params: ToolDefinition<Name, Input, Output, Progress, Ctx, Preview>,
+  ): AgentTool<Name, Input, Output, Progress, Ctx, Preview> {
     // Only the input: it is the one schema the provider is shown. The
     // `outputSchema` validates what `execute` or the browser hands back and is
     // never sent, so any shape is fine there.
@@ -1092,6 +1184,7 @@ export class AgentTool<
         `The tool "${params.name}" is answered by the client and cannot set \`endsRun\`: its answer arrives on a later turn.`,
       );
     }
+    assertRememberDenials(params.rememberDenials, `The tool "${params.name}"`);
     if (params.async && params.answeredBy === "client") {
       throw new Error(
         `The tool "${params.name}" is answered by the client and cannot be \`async\`: background jobs are for tools the server runs.`,
@@ -1112,8 +1205,8 @@ export class AgentTool<
     name: Name;
     description: string;
     outputSchema: Schema<Output>;
-  }): AgentTool<Name, { question: string }, Output, never, Ctx> {
-    return AgentTool.create<Name, { question: string }, Output, never, Ctx>({
+  }): AgentTool<Name, { question: string }, Output, never, Ctx, never> {
+    return AgentTool.create<Name, { question: string }, Output, never, Ctx, never>({
       name: params.name,
       description: params.description,
       inputSchema: questionSchema,
@@ -1156,7 +1249,7 @@ const questionSchema = {
   },
 } as unknown as Schema<{ question: string }>;
 
-export type AnyAgentTool = AgentTool<string, any, any, any, any>;
+export type AnyAgentTool = AgentTool<string, any, any, any, any, any>;
 
 /**
  * A group of tools the model can search as a unit.
@@ -1247,8 +1340,8 @@ export type ToolShapesOf<T extends readonly ToolEntry[]> =
 type NamedTools<K> = K extends AnyAgentTool ? (string extends K["name"] ? never : K) : never;
 
 type ShapesOf<U extends AnyAgentTool> = {
-  [K in U as K["name"]]: K extends AgentTool<any, infer I, infer O, infer P, any>
-    ? { input: I; output: O; progress: P }
+  [K in U as K["name"]]: K extends AgentTool<any, infer I, infer O, infer P, any, infer V>
+    ? { input: I; output: O; progress: P; preview: V }
     : never;
 };
 
@@ -1450,6 +1543,54 @@ export interface CreateAgentParams<
    *  agent that loops is a bug to show, not an exception to swallow. */
   maxSteps?: number;
   /**
+   * How the tool calls of one step run (#1161). `"parallel"` (the default)
+   * starts them all at once. `"sequential"` runs them one at a time in the
+   * order the model made them: the next starts once the previous has settled
+   * (ok, error or timed out), so a call can rely on what the calls before it
+   * in the same step did. The model can still make several calls in a step.
+   *
+   * Only execution is ordered. Input checks, approvals and usage limits are
+   * decided for every call of the step first, as before, and a call that
+   * waits for an approval or the client does not hold back the ones after it.
+   * `AgentStreamParams.toolExecution` overrides it for one run.
+   */
+  toolExecution?: ToolExecution;
+  /**
+   * Remembers an approval the user refused for the rest of the run (#1260).
+   * A later call in the same run that matches it is refused at once, with a
+   * `denied` result with `cause: "denied-earlier"` and the earlier refusal's
+   * `reason`, and the user is not asked again.
+   *
+   * `true` matches a call of the same tool with the same input (compared as
+   * the tool's schema parsed it, whatever the key order); `"name"` matches
+   * any call of the same tool. `false`, the default, asks every time, as
+   * before. A tool's own `rememberDenials` wins over this.
+   *
+   * A run is one turn: the refusal arrives on the turn that answers the
+   * approval and is remembered until that turn's run ends. The next message
+   * from the user starts a new run that asks again. Whatever the setting,
+   * the run lists its refusals on `AgentRun.denials` and
+   * `AgentHookContext.denials`.
+   */
+  rememberDenials?: RememberDenials;
+  /**
+   * What happens when the provider cuts a tool call whose arguments went past
+   * its `maxToolArgumentChars` (#1259), once its own retries are spent.
+   *
+   * `"fail"` (the default) fails the run, as before: `result().error` has
+   * `toolArgumentsTooLong` and `result({ throwOnError: true })` rejects with
+   * a `ToolArgumentsTooLongError`.
+   *
+   * `{ toolError: n }` sends the cut call back to the model, up to `n` times
+   * in a run: the call gets an `invalid_tool_input` error result that tells
+   * the model to split the work over smaller calls, its cut arguments are
+   * replaced by `{}`, the step's other finished calls run, and the run goes
+   * on. The cut after the `n`th fails the run as `"fail"` does. While the
+   * budget lasts, the provider does not ask a cut call again first (no quick
+   * or patient retries, #1291): asked the same, it comes out as long again.
+   */
+  onToolArgumentsTooLong?: "fail" | { toolError: number };
+  /**
    * How far `ctx.runAgent` may nest below this agent. Default 3.
    *
    * It is a limit on the *tree*, taken from the run at the root, so raising it
@@ -1546,6 +1687,18 @@ export interface CreateAgentParams<
    */
   contextWindow?: ContextWindowOptions;
   /**
+   * The provider's `prompt_cache_key` (#1223): requests with the same key and
+   * the same prompt prefix are routed to the same cache, so a run's first
+   * step can hit what another run of this agent just warmed. Default: the
+   * agent's name and a short hash of its own `instructions` and the run's
+   * tools (`defaultPromptCacheKey`), so it stays the same when a turn adds
+   * instructions (`AgentController.instructions()`, a memory block) or a
+   * step narrows the tools (`prepareStep`), and the calls of all its runs
+   * share a key. A string is sent as is (at most 64 characters); `false`
+   * sends none.
+   */
+  promptCacheKey?: string | false;
+  /**
    * Called before every model call of a run of this agent, with the messages
    * about to be sent (after `contextWindow`), and may answer other ones, or
    * other instructions, for that call alone. See `PrepareStep`.
@@ -1568,6 +1721,30 @@ export interface CreateAgentParams<
    */
   memory?: M;
 }
+
+/** See `CreateAgentParams.rememberDenials`. */
+export type RememberDenials = boolean | "name";
+
+function assertRememberDenials(value: unknown, owner: string): void {
+  if (value !== undefined && typeof value !== "boolean" && value !== "name") {
+    throw new Error(
+      `${owner} has a rememberDenials of ${JSON.stringify(value)}: it has to be true, false or "name".`,
+    );
+  }
+}
+
+function assertOnToolArgumentsTooLong(value: unknown, owner: string): void {
+  if (value === undefined || value === "fail") return;
+  const toolError = (value as { toolError?: unknown } | null)?.toolError;
+  if (typeof toolError !== "number" || !Number.isInteger(toolError) || toolError < 1) {
+    throw new Error(
+      `${owner} has an onToolArgumentsTooLong of ${JSON.stringify(value)}: it has to be "fail" or { toolError: n } with n a whole number above 0.`,
+    );
+  }
+}
+
+/** See `CreateAgentParams.toolExecution`. */
+export type ToolExecution = "parallel" | "sequential";
 
 /**
  * What `prepareStep` is told before a model call.
@@ -1594,6 +1771,15 @@ export type PrepareStepContext<Ctx = AgentContext> = {
   reasoning: ReasoningEffort | undefined;
   /** The output ceiling this call would send, chosen the same way. */
   maxOutputTokens: number | undefined;
+  /**
+   * The tool names this call would offer, when an earlier hook narrowed them
+   * with `activeTools`. `undefined`: every tool the run offers.
+   */
+  activeTools: readonly string[] | undefined;
+  /** The `toolChoice` an earlier hook answered. `undefined`: the model chooses. */
+  toolChoice: ProviderToolChoice | undefined;
+  /** The trailing context this call would send (`AgentStreamParams.trailingContext`, or an earlier hook's). */
+  trailingContext: string | undefined;
   /**
    * The app's own fields from the turn's request body, as tools get them in
    * `ToolContext.body`. CLIENT-CONTROLLED: read the user from `context`.
@@ -1643,6 +1829,56 @@ export type PrepareStepResult = {
   reasoning?: ReasoningEffort;
   /** The output ceiling for this call alone. See `CreateAgentParams.maxOutputTokens`. */
   maxOutputTokens?: number;
+  /**
+   * The tools this call alone offers (#1010): names of the run's tools, run
+   * tools or namespaces (a namespace name offers all of it), like
+   * `AgentStreamParams.activeTools` but for one model call. The rest aren't
+   * sent, and a call the model makes to one anyway is answered as a call to a
+   * tool that doesn't exist. Skills and memory tools are always kept. A name
+   * the run doesn't offer fails the run. The next step offers the run's tools
+   * again.
+   *
+   * A provider that declares `capabilities.allowedTools` (the built-in
+   * OpenAI and Azure OpenAI providers on gpt-5 models) is sent the run's full
+   * tool list and told which of them this call may use (#1345), so the
+   * prompt cache keeps the prefix. Elsewhere only the narrowed list is sent,
+   * and a step with a different list misses the cache: answer `toolChoice:
+   * "none"` (no tool on this call) or have the tool refuse in `execute` there
+   * instead.
+   */
+  activeTools?: readonly string[];
+  /**
+   * The trailing context for this call alone (#1345), in place of the run's
+   * (`AgentStreamParams.trailingContext`). `""` sends none. The next step
+   * goes back to the run's.
+   */
+  trailingContext?: string;
+  /**
+   * Whether the model must call a tool on this call alone (#1010):
+   * `"auto"` (it chooses, the default), `"required"` (some tool), `"none"`
+   * (text only; the tools are still sent, so the prompt prefix is the same),
+   * or `{ name }` (that tool, which must be offered on this call). The next
+   * step goes back to the model's choice.
+   *
+   * On a provider that cannot force a tool (`capabilities.
+   * supportsForcedToolChoice` is `false`), a forced choice is emulated
+   * (#1261): the call is sent a line naming the tool (or "one of your
+   * tools") after the conversation, with the trailing context, so the
+   * system prompt stays the same; and a step that answers without any tool call is
+   * asked once more with the same choice and line, as the next step (a hook
+   * that answers a `toolChoice` of its own for that step wins). If that
+   * answer has no tool call either, the run ends as it would have.
+   */
+  toolChoice?: ProviderToolChoice;
+  /**
+   * Whether a step that ends with text and no tool call goes on to the next
+   * step instead of ending the run (#1450), still within `maxSteps`; the next
+   * `prepareStep` sees the text in `history`. Left out, such a step ends the
+   * run as before. Usually paired with `toolChoice: "none"`, for a step that
+   * says something before the run goes on calling tools. A step cut short
+   * (`length`, a content filter) still ends the run.
+   */
+  continueAfterText?: boolean;
 };
 
 /**
@@ -1681,13 +1917,20 @@ export function toolCallInputOf(result: ToolResultPart): unknown {
 
 export const DEFAULT_MAX_RUN_DURATION_MS = 10 * 60 * 1000;
 
+/** What `AgentStreamParams.onProviderRetry` is called with. */
+export type AgentProviderRetry = ProviderRetryInfo & {
+  runId: string;
+  agent: string;
+  /** The run's model call this was, from 1. */
+  step: number;
+};
+
 /**
  * One call per client turn — a first message and an answer to a pending
  * approval take the same path, because they are the same thing: the next turn
  * of a conversation.
  */
-export type AgentStreamParams<Ctx = AgentContext> = AgentStreamParamsBase<Ctx> &
-  ContextParam<Ctx>;
+export type AgentStreamParams<Ctx = AgentContext> = AgentStreamParamsBase<Ctx> & ContextParam<Ctx>;
 
 interface AgentStreamParamsBase<Ctx = AgentContext> {
   /** Prior turns. The controller loads these from its store, or takes what the
@@ -1697,6 +1940,26 @@ interface AgentStreamParamsBase<Ctx = AgentContext> {
   turn?: ClientTurn;
   /** Aborted by an explicit `stop`, not by a disconnect. */
   signal?: AbortSignal;
+  /**
+   * Leave the open tool calls of other turns open (#1355): a run started
+   * beside others on one thread (`ifBusy: "parallel"`) does not refuse the
+   * questions another turn is still waiting on when it brings a message of
+   * its own. Without it a new message refuses every open call, as a person
+   * who moves on from a question refuses it. A request that only answers
+   * calls never refuses another turn's, with or without this, nor the
+   * other questions of its own turn (#1380). The controller sets it for a
+   * parallel run and for every server turn (`startTurn`, #1371).
+   */
+  keepOtherTurnsOpen?: boolean;
+  /**
+   * Messages for the run while it works (#1222): before each model call the
+   * run takes what is in it and adds each as a user message to the history
+   * (reported to `onMessage`, and put on the stream as a `message` frame),
+   * so the model reads it on that call. A background job hands its
+   * `job.inbox` (`AgentJobs.message`). What arrives after the last model
+   * call is left in the inbox. Not handed down to a sub-run.
+   */
+  inbox?: AgentInbox;
   runId?: string;
   threadId?: string;
   /** Appended to the agent's own `instructions` for this request only. */
@@ -1717,6 +1980,52 @@ interface AgentStreamParamsBase<Ctx = AgentContext> {
    */
   skills?: readonly SkillDefinition[];
   /**
+   * Tools for this run only (#1123), beside the agent's own: tools (or
+   * namespaces of them) built for this caller, from its data or its settings.
+   * Lowered exactly like the agent's tools, after them and before its skills
+   * and memory tools, with their `inputSchema` functions resolved per run.
+   *
+   * Nothing outlives the run, and a sub-run started with `ctx.runAgent` gets
+   * its own agent's tools, not these. A name already used by one of the
+   * agent's tools, skills or namespaces (or twice here) throws from `stream`.
+   * A turn that answers a pending call of one of these tools (an approval, a
+   * client tool) has to be given the tool again, or the answer is refused.
+   * The client sees their parts by name, untyped by the agent's tool shapes.
+   * `AgentController` sets this from its `runTools()` method.
+   */
+  tools?: readonly ToolEntry[];
+  /**
+   * Which tools the model is offered in this run (#1123): names of the
+   * agent's tools, of this run's `tools`, or of a namespace of either, which
+   * offers the whole namespace. Tools left out are not sent to the provider,
+   * and a call the model makes to one anyway is answered like a call to a tool
+   * that does not exist. Skills and the memory tools are not filtered: they
+   * have their own per-run switches (`skills`, `memory`).
+   *
+   * A call left pending by an earlier turn (an approval, a client tool) is
+   * still answered on this one even when its tool is not offered, so turning
+   * a tool off never strands a question the user can see.
+   *
+   * Omitted, every tool is offered, as before. An unknown name throws from
+   * `stream`. Changing the list between turns changes the request's tool
+   * list, which the provider's prompt cache keys on: keep it stable where you
+   * can. `AgentController` sets this from its `runTools()` method.
+   */
+  activeTools?: readonly string[];
+  /**
+   * Text for the model sent after the conversation on every model call of
+   * this run (#1345): the current screen, the time, a small note on the
+   * app's state. Never stored, never counted by `contextWindow`, and not
+   * part of the cached prefix, so it can change on every turn (or every
+   * step, through `PrepareStepResult.trailingContext`) without a cache miss
+   * or a change of `instructions`. A provider that declares
+   * `capabilities.trailingContext` places it itself (the built-in ones:
+   * after the last message, with the cache breakpoint before it); for any
+   * other it is sent as a last user message. Not handed down to a sub-run.
+   * `AgentController` sets this from its `trailingContext()` method.
+   */
+  trailingContext?: string;
+  /**
    * The app's own fields from the turn's request body, handed to every tool of
    * this run as `ctx.body`.
    *
@@ -1728,6 +2037,20 @@ interface AgentStreamParamsBase<Ctx = AgentContext> {
   /** Per-request model choice, e.g. letting a user pick. */
   provider?: AgentProvider;
   maxSteps?: number;
+  /** Overrides the agent's `toolExecution` for this run. Not handed down to a
+   *  sub-run, which uses its own agent's. */
+  toolExecution?: ToolExecution;
+  /**
+   * Budgets on what this run may spend (#1124): its own (`run`), and shared
+   * ones for keys the app chooses (`scopes`, kept in `store`), on tokens,
+   * model calls and tool calls, plus `onUsage` to hear what was spent.
+   * Checked before each model call and each tool call; a run that reaches a
+   * limit ends with `finishReason: "error"` and the error code
+   * `"usage_limit"`, and `result().error.usageLimit` says which. See
+   * `AgentUsageLimits`. Not handed down to a sub-run, whose tokens count
+   * here anyway. `AgentController` sets this from its `usageLimits()`.
+   */
+  usageLimits?: AgentUsageLimits;
   reasoning?: ReasoningEffort;
   /** Overrides the agent's own for this run. A generation whose size varies by
    *  request — a page with ten components against one with two — is the case
@@ -1743,6 +2066,9 @@ interface AgentStreamParamsBase<Ctx = AgentContext> {
    * uses its own agent's.
    */
   contextWindow?: ContextWindowOptions | false;
+  /** Overrides the agent's `promptCacheKey` for this run. Not handed down to a
+   *  sub-run, which uses its own agent's. */
+  promptCacheKey?: string | false;
   /**
    * Runs after the agent's own `prepareStep`, on what that answered. Not
    * handed down to a sub-run. `AgentController` sets this from its
@@ -1778,6 +2104,33 @@ interface AgentStreamParamsBase<Ctx = AgentContext> {
    * turn while the run is still going.
    */
   onTurn?: (message: AgentMessage) => void | Promise<void>;
+  /**
+   * Fires for each failed attempt of a model call that the provider is about
+   * to ask again (#1192), before the backoff wait: `info` is the attempt, the
+   * normalized error, HTTP status and request id, the wait and the time spent
+   * so far (see `ProviderRetryInfo`), plus the run's `runId`, the agent's name
+   * and the `step`. For logging each attempt with the run's own context, or
+   * telling the user the call is being retried. The client gets a `retry`
+   * frame with the code only.
+   *
+   * Not awaited, and a hook that throws or rejects is logged and ignored: it
+   * must not slow down or fail the call it observes. Handed down unchanged to
+   * a sub-run, whose calls report their own `runId` and `agent`.
+   */
+  onProviderRetry?: (info: AgentProviderRetry) => void | Promise<void>;
+  /**
+   * The turn is an event server code reports, not a person's words (#1181):
+   * the run's user message is the event's `text` (if any) with
+   * `message.event` set, and the model reads it wrapped in
+   * `<event name="…">`. `AgentController.startTurn({ event })` sets it.
+   */
+  event?: TurnEvent & { text?: string };
+  /**
+   * Put the turn's user message on the stream (a `message` frame), for a
+   * turn no client typed: one server code started, which no watching client
+   * holds a copy of. `AgentController` sets it for `startTurn`.
+   */
+  echoTurn?: boolean;
   /**
    * What a client is told about a failure: the run's `error` frame, and the
    * result of a tool that threw (which the model reads too). Default
@@ -1910,7 +2263,9 @@ export type NestedContext = {
  * The same `code`, `message` and `retryable` as the `error` frame the run put
  * on its stream, plus what only the server should have: the HTTP `status` and
  * the provider's `requestId` when the failure was a response from the
- * provider. Neither is ever written to a frame. A frame is built from this
+ * provider, and the provider's own error `providerType`, `providerCode` and
+ * `providerParam` when its error body had them (#1302, see
+ * `ProviderErrorDetail`). None of them is ever written to a frame. A frame is built from this
  * through one method (`redact`), which copies the `AgentError` fields by name,
  * so a field added here stays server-side unless someone puts it there on
  * purpose, and redacts the message (#446, see `redactError`).
@@ -1919,11 +2274,20 @@ export type NestedContext = {
  * 'temperature' ..."), which is what a log needs and why this is kept off the
  * wire in any form richer than the frame already is.
  */
-export type AgentRunFailure = AgentError & {
-  /** The provider's HTTP status, when the failure was a non-2xx response. */
-  status?: number;
-  /** The provider's request id (`x-request-id`), when it sent one. */
-  requestId?: string;
+export type AgentRunFailure = AgentError &
+  ProviderErrorDetail & {
+  /**
+   * The limit a `usage_limit` failure reached (#1124): `"run"` or the
+   * scope's key, which of `tokens`, `steps` and `toolCalls`, the limit and
+   * what had been used. Server-side only, like `status`.
+   */
+  usageLimit?: UsageLimitHit;
+  /**
+   * The tool call the provider cut at `maxToolArgumentChars` (#1259), when
+   * that is why the run failed. Server-side only, like `status`. See
+   * `ToolArgumentsTooLongError` and `CreateAgentParams.onToolArgumentsTooLong`.
+   */
+  toolArgumentsTooLong?: ToolArgumentsTooLong;
 };
 
 export type AgentRunResult<T extends ToolShapes, O> = {
@@ -1977,6 +2341,10 @@ export class AgentRunError extends Error {
   readonly retryable: boolean;
   readonly status?: number;
   readonly requestId?: string;
+  /** The provider's own error `type`, `code` and `param` (#1302). */
+  readonly providerType?: string;
+  readonly providerCode?: string;
+  readonly providerParam?: string;
   readonly toolCallId?: string;
   readonly runId: string;
   readonly result: AgentRunResult<ToolShapes, unknown>;
@@ -1997,9 +2365,43 @@ export class AgentRunError extends Error {
     this.retryable = result.error.retryable;
     this.status = result.error.status;
     this.requestId = result.error.requestId;
+    this.providerType = result.error.providerType;
+    this.providerCode = result.error.providerCode;
+    this.providerParam = result.error.providerParam;
     this.toolCallId = result.error.toolCallId;
     this.runId = result.runId;
     this.result = result;
+  }
+}
+
+/**
+ * What `result({ throwOnError: true })` rejects with when the run failed
+ * because the provider cut a tool call at `maxToolArgumentChars` (#1259). An
+ * `AgentRunError` (code `provider_error`), with the cut call's `tool` and
+ * `toolCallId`, the `limit` and the `chars` it had streamed, so an app tells
+ * it apart with `instanceof` rather than by reading the message.
+ */
+export class ToolArgumentsTooLongError extends AgentRunError {
+  readonly tool: string;
+  declare readonly toolCallId: string;
+  readonly limit: number;
+  readonly chars: number;
+  /** See `ToolArgumentsTooLong.whitespace` (#1334). */
+  readonly whitespace?: number;
+
+  constructor(
+    result: AgentRunResult<ToolShapes, unknown> & {
+      error: AgentRunFailure & { toolArgumentsTooLong: ToolArgumentsTooLong };
+    },
+  ) {
+    super(result);
+    this.name = "ToolArgumentsTooLongError";
+    const cut = result.error.toolArgumentsTooLong;
+    this.tool = cut.tool;
+    this.toolCallId = cut.toolCallId;
+    this.limit = cut.limit;
+    this.chars = cut.chars;
+    if (cut.whitespace !== undefined) this.whitespace = cut.whitespace;
   }
 }
 
@@ -2017,6 +2419,17 @@ export interface AgentRun<T extends ToolShapes = ToolShapes, O = unknown> extend
   AgentStreamEvent<T, O>
 > {
   readonly runId: string;
+  /**
+   * The approvals the user refused in this run so far, in the order they
+   * came (#1260). See `CreateAgentParams.rememberDenials`.
+   */
+  readonly denials: readonly ToolDenial[];
+  /**
+   * The turn this run answers (#1339), once the run has taken its turn in:
+   * the id every message it writes carries as `AgentMessage.turn`. Optional,
+   * so an `AgentRun` written by hand still type-checks.
+   */
+  readonly turn?: AgentRunTurn;
   /** Numbered events, replayable from a cursor. `toResponse` is this, encoded. */
   frames(from?: number): AsyncIterable<AgentStreamFrame<T, O>>;
   toResponse(params?: { from?: number }): Response;
@@ -2038,7 +2451,110 @@ export interface AgentRun<T extends ToolShapes = ToolShapes, O = unknown> extend
    * talking instead of starting over.
    */
   stop(params?: { reason?: string }): void;
+  /**
+   * Adds a user message to this run while it goes: the run takes it before
+   * its next model call, so the model reads it there, and it is stored after
+   * the message the run was writing when it arrived, with
+   * `AgentMessage.joined` set. `AgentController` calls it for a turn whose
+   * busy policy is `"join"`.
+   *
+   * Answers `null` when the run will not make another model call to read it:
+   * it has ended or is ending, it was stopped, its current step is its last
+   * (`maxSteps`), it is a sub-run, or `turn` has no text, files or event. A
+   * message the run has accepted is taken even when the model was about to
+   * finish: the run makes one more call for it instead. If the run ends some
+   * other way before taking it (a question for the user, an error, a stop, a
+   * limit), `taken` settles `null` and the message is not in the run: the
+   * caller starts a turn of its own with it.
+   */
+  join?(turn: AgentJoinTurn): AgentRunJoin | null;
 }
+
+/**
+ * The turn a run answers (#1339), as `AgentRun.turn` and the controller's
+ * hooks (`ctx.turn`) see it.
+ */
+export type AgentRunTurn = {
+  /** The id of the user message that started the turn: `AgentMessage.turn` on every message the run writes. */
+  id: string;
+  /** Set when the run adds no message of its own and carries on an earlier turn: answers to its tool calls, or a bare continuation. */
+  continues?: true;
+  /** The tool calls the request answered, by `toolCallId`. */
+  answers?: string[];
+};
+
+/**
+ * The agent run the calling code is running in (#1421), as `AgentRun.current()`
+ * answers it.
+ */
+export type CurrentAgentRun = {
+  /** The run's id. A sub-run started with `ctx.runAgent` has its own. */
+  readonly runId: string;
+  /** The thread the run writes to; a sub-run's is its parent's. */
+  readonly threadId?: string;
+  /**
+   * The turn the run answers, once it has taken its turn in (before any tool
+   * runs): `turn.id` is the id of the turn's user message, the one every
+   * message the run writes carries as `AgentMessage.turn`. A sub-run reads its
+   * root run's. `undefined` for a run started without a turn.
+   */
+  readonly turn?: AgentRunTurn;
+  /** What the run was started with: `ToolContext.context`. */
+  readonly context: AgentContext;
+  /**
+   * The app's own values for the run, keyed by `stateKey` like `req.state`.
+   * Shared with the run's sub-runs, and gone with the run.
+   */
+  readonly state: RequestState;
+};
+
+const currentRuns = new AsyncLocalStorage<CurrentAgentRun>();
+
+/**
+ * The run in progress, read from anywhere inside it (#1421).
+ *
+ * ```ts
+ * import { AgentRun } from "gemi/ai";
+ *
+ * async function saveChange(change: Change) {
+ *   const run = AgentRun.current();
+ *   await Change.create({ ...change, turnId: run?.turn?.id ?? null });
+ * }
+ * ```
+ *
+ * A tool's `execute`, the helpers it calls however deep, and whatever they
+ * start with `await`, a timer or a promise all see the run they were called
+ * from; the run started by a route, by `startTurn` and by a voice call's
+ * delegated turn alike. It is held by the run, not by the request, so it is
+ * still there once the request that started the run has ended. Two runs going
+ * at once each see their own. Code outside any run (a job, a seed, a plain
+ * request) gets `null`, so a helper shared with them can tell.
+ */
+export const AgentRun = {
+  current(): CurrentAgentRun | null {
+    return currentRuns.getStore() ?? null;
+  },
+};
+
+/** What `AgentRun.join` takes: a client turn's text and files, or a server turn's event. */
+export type AgentJoinTurn = {
+  text?: string;
+  files?: ClientTurn["files"];
+  /** The client's id for its own copy, answered with a `message-id` frame (#466). */
+  localId?: string;
+  /** A server turn's event (#1181), in place of a person's words. */
+  event?: TurnEvent & { text?: string };
+};
+
+/** What `AgentRun.join` answers when the run accepted the message. */
+export type AgentRunJoin = {
+  /**
+   * Settles with the message once the run has taken it into its history
+   * (before the model call that reads it), or `null` when the run ended
+   * without taking it.
+   */
+  taken: Promise<AgentMessage | null>;
+};
 
 /**
  * A tool plus where it sits in the prompt. Fixed for the life of the agent,
@@ -2062,8 +2578,18 @@ type RunConfig = {
   provider: AgentProvider;
   registry: Map<string, ResolvedTool>;
   providerTools: (ProviderToolSpec | ProviderToolNamespace)[];
+  /**
+   * The registry's names the model may call in this run, when the run was
+   * given `activeTools` (#1123). Undefined: all of them. The registry itself
+   * keeps every tool, so a pending call to one left out still resolves.
+   */
+  offered?: ReadonlySet<string>;
   output?: Schema<any>;
   maxSteps: number;
+  toolExecution: ToolExecution;
+  rememberDenials: RememberDenials;
+  /** How many cut tool calls a run sends back to the model; `0` fails at the first. */
+  cutCallsToModel: number;
   maxDepth: number;
   reasoning?: ReasoningEffort;
   maxOutputTokens?: number;
@@ -2076,6 +2602,7 @@ type RunConfig = {
    */
   maxRunDurationMs: number | null | undefined;
   contextWindow?: ContextWindowOptions;
+  promptCacheKey?: string | false;
   /** The agent's hook, then the stream's, in that order. */
   prepareStep: PrepareStep[];
 };
@@ -2169,15 +2696,15 @@ type ToolsFit<T extends readonly ToolEntry[], Ctx> = [Ctx] extends [ToolsNeed<T>
  */
 export interface AgentContextKit<Ctx> {
   /** `AgentTool.create`, whose `ctx.context` is `Ctx`. */
-  tool<const Name extends string, Input, Output, Progress = never>(
-    params: ToolDefinition<Name, Input, Output, Progress, Ctx>,
-  ): AgentTool<Name, Input, Output, Progress, Ctx>;
+  tool<const Name extends string, Input, Output, Progress = never, Preview = never>(
+    params: ToolDefinition<Name, Input, Output, Progress, Ctx, Preview>,
+  ): AgentTool<Name, Input, Output, Progress, Ctx, Preview>;
   /** `AgentTool.ask`, typed for agents of this context. */
   ask<const Name extends string, Output>(params: {
     name: Name;
     description: string;
     outputSchema: Schema<Output>;
-  }): AgentTool<Name, { question: string }, Output, never, Ctx>;
+  }): AgentTool<Name, { question: string }, Output, never, Ctx, never>;
   /**
    * `Agent.create`, for an agent whose runs are given `Ctx`. Each of its tools
    * must read no more than `Ctx` gives it: a tool made for another context is
@@ -2237,6 +2764,7 @@ export class Agent<
     this.reasoning = params.reasoning;
     this.jobs = params.jobs ?? {};
     this.memory = params.memory ? (params.memory as AgentMemoryOptions) : undefined;
+    assertPromptCacheKey(params.promptCacheKey, `Agent.create for "${params.name}"`);
     const limit = normalizeDuration(params.maxRunDurationMs);
     this.maxRunDurationMs = limit === undefined ? DEFAULT_MAX_RUN_DURATION_MS : limit;
 
@@ -2250,6 +2778,10 @@ export class Agent<
       providerTools,
       output: params.output as Schema<any> | undefined,
       maxSteps: this.maxSteps,
+      toolExecution: params.toolExecution ?? "parallel",
+      rememberDenials: params.rememberDenials ?? false,
+      cutCallsToModel:
+        typeof params.onToolArgumentsTooLong === "object" ? params.onToolArgumentsTooLong.toolError : 0,
       maxDepth: this.maxDepth,
       reasoning: this.reasoning,
       maxOutputTokens: params.maxOutputTokens,
@@ -2257,6 +2789,7 @@ export class Agent<
       logErrors: params.logErrors ?? true,
       maxRunDurationMs: limit,
       contextWindow: params.contextWindow,
+      promptCacheKey: params.promptCacheKey,
       // The run calls it with the context it was given, which the types above
       // have already checked is this agent's.
       prepareStep: params.prepareStep ? [params.prepareStep as PrepareStep] : [],
@@ -2311,6 +2844,8 @@ export class Agent<
     if (params.maxRunDurationMs != null) {
       assertDuration(params.maxRunDurationMs, `The agent "${params.name}"`, "maxRunDurationMs");
     }
+    assertRememberDenials(params.rememberDenials, `The agent "${params.name}"`);
+    assertOnToolArgumentsTooLong(params.onToolArgumentsTooLong, `The agent "${params.name}"`);
     const block = params.jobs?.contextBlock;
     if (block && block.max !== undefined && !(Number.isInteger(block.max) && block.max > 0)) {
       throw new Error(
@@ -2326,6 +2861,7 @@ export class Agent<
       ...this.config,
       provider: params.provider ?? this.config.provider,
       maxSteps: params.maxSteps ?? this.config.maxSteps,
+      toolExecution: params.toolExecution ?? this.config.toolExecution,
       reasoning: params.reasoning ?? this.config.reasoning,
       maxOutputTokens: params.maxOutputTokens ?? this.config.maxOutputTokens,
       temperature: params.temperature ?? this.config.temperature,
@@ -2333,6 +2869,8 @@ export class Agent<
         params.maxRunDurationMs !== undefined
           ? normalizeDuration(params.maxRunDurationMs)
           : this.config.maxRunDurationMs,
+      promptCacheKey:
+        params.promptCacheKey !== undefined ? params.promptCacheKey : this.config.promptCacheKey,
       contextWindow:
         params.contextWindow === false
           ? undefined
@@ -2357,6 +2895,16 @@ export class Agent<
     }
     if (params.skills && params.skills.length > 0) {
       config = withRunSkills(config, params.skills, `Agent.stream for "${this.name}"`);
+    }
+    if (params.usageLimits) {
+      assertUsageLimits(params.usageLimits, `Agent.stream for "${this.name}"`);
+    }
+    assertPromptCacheKey(params.promptCacheKey, `Agent.stream for "${this.name}"`);
+    if (params.tools && params.tools.length > 0) {
+      config = withRunTools(config, params.tools, `Agent.stream for "${this.name}"`);
+    }
+    if (params.activeTools) {
+      config = withActiveTools(config, params.activeTools, `Agent.stream for "${this.name}"`);
     }
     // The run is untyped inside: what it holds of `Ctx` it only hands on.
     return new AgentRunImpl(config, params as AgentStreamParams) as unknown as AgentRun<
@@ -2651,6 +3199,209 @@ function withRunSkills(
   return { ...config, registry, providerTools };
 }
 
+/** Whether a provider tool entry is one of gemi's reserved namespaces. */
+function isReservedNamespace(tool: ProviderToolSpec | ProviderToolNamespace): boolean {
+  return "tools" in tool && (tool.name === SKILLS_NAMESPACE || tool.name === MEMORY_NAMESPACE);
+}
+
+/**
+ * The agent's lowered tools with a run's own tools added (#1123): one
+ * `AgentStreamParams.tools`, lowered as `Agent.create` lowers the agent's and
+ * placed after them, before the skills and memory namespaces.
+ *
+ * A copy, never an edit, for the reason `withRunSkills` gives. A name already
+ * taken, by a tool, a skill or a namespace, throws.
+ */
+function withRunTools(config: RunConfig, entries: readonly ToolEntry[], owner: string): RunConfig {
+  for (const entry of entries) {
+    // Reserved only on an agent with memory, as at `Agent.create`.
+    if (config.memory && entry instanceof ToolNamespace && entry.name === MEMORY_NAMESPACE) {
+      throw new Error(
+        `${owner} is given a namespace named "${MEMORY_NAMESPACE}", which is reserved for the memory tools. Rename the namespace.`,
+      );
+    }
+  }
+  // The same lowering, collision checks within `entries` included.
+  const lowered = lowerTools(entries, []);
+  const registry = new Map(config.registry);
+  const names = new Set(
+    config.providerTools.filter((tool) => "tools" in tool).map((tool) => tool.name),
+  );
+  for (const [name, resolved] of lowered.registry) {
+    if (registry.has(name) || names.has(name)) {
+      throw new Error(
+        `${owner} is given the tool "${name}", but that name is already taken by the agent. Tool names are global within a run: the client discriminates a tool part by name alone. Rename the tool.`,
+      );
+    }
+    registry.set(name, resolved);
+  }
+  for (const tool of lowered.providerTools) {
+    if ("tools" in tool && (names.has(tool.name) || config.registry.has(tool.name))) {
+      throw new Error(
+        `${owner} is given the namespace "${tool.name}", but that name is already taken by the agent. Rename the namespace.`,
+      );
+    }
+  }
+  const providerTools = [...config.providerTools];
+  const at = providerTools.findIndex(isReservedNamespace);
+  providerTools.splice(at >= 0 ? at : providerTools.length, 0, ...lowered.providerTools);
+  return { ...config, registry, providerTools };
+}
+
+/**
+ * Narrows what the model is offered to `names` (#1123): the run's
+ * `AgentStreamParams.activeTools`. The provider tool list loses what is left
+ * out, and `offered` lets `runTools` refuse a call to it. The registry keeps
+ * every tool, so a pending call answered on this turn still resolves.
+ */
+function withActiveTools(config: RunConfig, names: readonly string[], owner: string): RunConfig {
+  const wanted = new Set(names);
+  const known = new Set<string>();
+  for (const tool of config.providerTools) {
+    if (isReservedNamespace(tool)) continue;
+    known.add(tool.name);
+    if ("tools" in tool) for (const member of tool.tools) known.add(member.name);
+  }
+  for (const name of wanted) {
+    if (!known.has(name)) {
+      throw new Error(
+        `${owner} is given \`activeTools\` naming "${name}", which is not one of the run's tools or namespaces. Skills and memory tools are not filtered by \`activeTools\`.`,
+      );
+    }
+  }
+  const providerTools: (ProviderToolSpec | ProviderToolNamespace)[] = [];
+  for (const tool of config.providerTools) {
+    if (isReservedNamespace(tool) || wanted.has(tool.name)) {
+      providerTools.push(tool);
+      continue;
+    }
+    if (!("tools" in tool)) continue;
+    const members = tool.tools.filter((member) => wanted.has(member.name));
+    if (members.length > 0) providerTools.push({ ...tool, tools: members });
+  }
+  const offered = new Set<string>();
+  for (const tool of providerTools) {
+    if ("tools" in tool) for (const member of tool.tools) offered.add(member.name);
+    else offered.add(tool.name);
+  }
+  return { ...config, providerTools, offered };
+}
+
+/**
+ * `AgentStreamParams.trailingContext` as a message, for a provider that does
+ * not place it itself (#1345). Sent, never stored. In the current turn
+ * (`turn`), so `splitTurns`/`turnOf` reading the request don't take it for
+ * the start of a new one.
+ */
+function trailingMessage(text: string, turn: string | undefined): AgentMessage {
+  return {
+    id: "msg_trailing_context",
+    role: "user",
+    content: [{ type: "text", text }],
+    createdAt: new Date().toISOString(),
+    finishReason: "stop",
+    ...(turn ? { turn } : {}),
+  };
+}
+
+/**
+ * The line, sent after the conversation, that stands in for a forced `toolChoice` on a provider that
+ * cannot force one (#1261).
+ */
+/**
+ * What the first model call of a turn is told when it answers a question the
+ * model had replied past (#1380). The result is where the call was, several
+ * items back, and the model's own last message may still say it is waiting.
+ */
+function answeredEarlierLine(tools: string[]): string | undefined {
+  if (tools.length === 0) return undefined;
+  const names = tools.map((name) => `"${name}"`).join(", ");
+  return `The user has now answered the question for ${names}: its result is with the call, above. Carry on from it.`;
+}
+
+function forcedToolLine(choice: ProviderToolChoice): string {
+  return typeof choice === "object"
+    ? `In this step, call the tool "${choice.name}". The turn is not done until you have called it.`
+    : "In this step, call one of your tools. The turn is not done until you have called one.";
+}
+
+/**
+ * Why a step's `toolChoice` (#1010) can't be sent, or `undefined` when it can.
+ * A forced tool has to be a tool (not a namespace) this call offers.
+ */
+function toolChoiceProblem(
+  choice: ProviderToolChoice,
+  tools: readonly (ProviderToolSpec | ProviderToolNamespace)[],
+  offered: ReadonlySet<string> | undefined,
+  registry: ReadonlyMap<string, unknown>,
+): string | undefined {
+  if (choice === "auto" || choice === "none") return undefined;
+  if (choice === "required") {
+    return tools.length > 0
+      ? undefined
+      : 'answered `toolChoice: "required"`, but this call offers no tools.';
+  }
+  if (typeof choice !== "object" || choice === null || typeof choice.name !== "string") {
+    return `answered \`toolChoice\` ${JSON.stringify(choice)}, which is not "auto", "required", "none" or { name }.`;
+  }
+  if (!registry.has(choice.name) || (offered && !offered.has(choice.name))) {
+    return `answered \`toolChoice\` naming "${choice.name}", which is not a tool this call offers.`;
+  }
+  return undefined;
+}
+
+/**
+ * The default `prompt_cache_key` (#1223): the agent's name and the first 16
+ * hex digits of a SHA-256 over its own instructions and the run's tool list
+ * (#1345: not the call's, which a turn or a step can change). Runs of one
+ * agent get the same key, so the provider routes them to the cache that holds
+ * their shared prefix.
+ */
+export function defaultPromptCacheKey(
+  agent: string,
+  instructions: string | undefined,
+  tools: readonly (ProviderToolSpec | ProviderToolNamespace)[],
+): string {
+  const hash = createHash("sha256");
+  hash.update(instructions ?? "");
+  hash.update("\0");
+  hash.update(toolsDigest(tools));
+  const name = agent.replace(/[^\w.-]/g, "_").slice(0, 40);
+  return `${name}-${hash.digest("hex").slice(0, 16)}`;
+}
+
+// The tool list's JSON can be hundreds of KB and is the same array object on
+// every step of a run, so its digest is kept per array.
+const toolDigests = new WeakMap<object, string>();
+function toolsDigest(tools: readonly (ProviderToolSpec | ProviderToolNamespace)[]): string {
+  let digest = toolDigests.get(tools);
+  if (digest === undefined) {
+    digest = createHash("sha256").update(JSON.stringify(tools)).digest("hex");
+    toolDigests.set(tools, digest);
+  }
+  return digest;
+}
+
+function promptCacheKeyParam(
+  config: RunConfig,
+  instructions: string | undefined,
+  tools: readonly (ProviderToolSpec | ProviderToolNamespace)[],
+): { promptCacheKey?: string } {
+  if (config.promptCacheKey === false) return {};
+  return {
+    promptCacheKey: config.promptCacheKey ?? defaultPromptCacheKey(config.name, instructions, tools),
+  };
+}
+
+function assertPromptCacheKey(value: unknown, owner: string): void {
+  if (value === undefined || value === false) return;
+  if (typeof value !== "string" || value.length === 0 || value.length > 64) {
+    throw new Error(
+      `${owner} sets \`promptCacheKey\` to ${JSON.stringify(value)}, but it has to be false or a string of 1 to 64 characters.`,
+    );
+  }
+}
+
 /** The zero-parameter tool a skill becomes. */
 function skillTool(skill: SkillDefinition): AnyAgentTool {
   return AgentTool.create({
@@ -2700,9 +3451,17 @@ function isAsyncGenerator(value: unknown): value is AsyncGenerator<unknown, unkn
 
 type StepOutcome = {
   reason: FinishReason;
+  /**
+   * The forced `toolChoice` this step emulated (#1261), when the provider
+   * cannot force it and the step was not already the second ask.
+   */
+  emulated?: ProviderToolChoice;
+  /** `PrepareStepResult.continueAfterText` was set for this step (#1450). */
+  continues?: boolean;
   error?: AgentError;
-  /** The HTTP response behind `error`, when the provider reported one. */
-  detail?: { status?: number; requestId?: string };
+  /** The HTTP response behind `error`, when the provider reported one, and
+   *  the cut call when it was `maxToolArgumentChars` (#1259). */
+  detail?: ProviderErrorDetail & { toolArgumentsTooLong?: ToolArgumentsTooLong };
 };
 
 /**
@@ -2998,6 +3757,45 @@ class ReplayMemo<R> {
   }
 }
 
+/** The user message a turn (or a message joining one) is stored as. */
+/** A user turn as the message stored for it. Internal: the controller stores a joined message no run took with it. */
+export function userTurnMessage(
+  text: string | undefined,
+  files: ClientTurn["files"],
+  event: (TurnEvent & { text?: string }) | undefined,
+): AgentMessage {
+  return {
+    id: `msg_${crypto.randomUUID()}`,
+    role: "user",
+    content: [
+      ...(text ? [{ type: "text" as const, text }] : []),
+      // Field by field rather than spread: an entry can carry whatever
+      // `attach()` answered (`downgraded`, `size`), and only these four
+      // mean anything on a `FilePart`. `attachmentId` is among them — it is
+      // what lets the model name this file to a tool — and an absent
+      // `fileId` is a storage-only upload, left out rather than written as
+      // `undefined`.
+      ...(files ?? []).map((file) => ({
+        type: "file" as const,
+        ...(file.fileId ? { fileId: file.fileId } : {}),
+        name: file.name,
+        mimeType: file.mimeType,
+        ...(file.attachmentId ? { attachmentId: file.attachmentId } : {}),
+      })),
+    ],
+    createdAt: new Date().toISOString(),
+    finishReason: "stop",
+    ...(event
+      ? {
+          event: {
+            name: event.name,
+            ...(event.data !== undefined ? { data: event.data } : {}),
+          },
+        }
+      : {}),
+  } as AgentMessage;
+}
+
 class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
   readonly runId: string;
 
@@ -3019,6 +3817,13 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
   private readonly compactMemo = new Map<string, ThreadSummary | null>();
   /** How the previous model call ended, for `prepareStep`. */
   private lastStep: { reason: FinishReason; usage?: Usage } | undefined;
+  /**
+   * A forced `toolChoice` the last step emulated and did not get (#1261):
+   * the next step asks again with it, once.
+   */
+  private forceAgain: ProviderToolChoice | undefined;
+  /** The tools the current step offers, when its `prepareStep` narrowed them (#1010). */
+  private stepOffered: ReadonlySet<string> | undefined;
   private produced: AgentMessage[] = [];
   private current: AgentMessage | null = null;
   /**
@@ -3049,14 +3854,44 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
    */
   private readonly unreported = new Set<AgentMessage>();
 
+  /**
+   * The run's usage, without its cost: this is what the `usage` frame and
+   * hooks see. The cost (`Usage.costUsd`, #1146) is kept apart in `cost` and
+   * put back only on `result().usage`, so it never reaches a client frame or
+   * a stored message.
+   */
   private usage: Usage = emptyUsage();
+  private cost: number | null | undefined;
+
+  /** Where an unpriced model is told: the run's log (#1146). */
+  private readonly costWarn = (message: string, extra: Record<string, unknown>) => this.writeLog(message, extra);
+
+  /** Adds `usage` to the run: its tokens to `usage`, its cost to `cost`. */
+  private addSpent(usage: Usage | undefined) {
+    if (!usage) return;
+    this.usage = addUsage(this.usage, withoutCost(usage));
+    this.cost = addCost(this.cost, usage.costUsd);
+  }
+  /** The run's own model calls and executed tool calls, for `usageLimits` (#1124). */
+  private modelSteps = 0;
+  private toolCallCount = 0;
+  /** `params.usageLimits`, when it was given. */
+  private readonly limiter: RunUsageLimiter | null;
+  /** The limit a tool call of the current step was refused by. */
+  private limitHit: UsageLimitHit | null = null;
   /**
    * The approvals this run accepted, by tool call id (#1062), read by
    * `runToolBody` for `ctx.approval`. Set just before the approved call
    * executes, so only that execution sees it.
    */
   private readonly approvals = new Map<string, ToolApprovalRecord>();
+  /** See `AgentRun.denials`. */
+  readonly denials: ToolDenial[] = [];
+  /** See `AgentRun.turn`. Set by `ingestTurn`, before any message of the run's is written. */
+  turn: AgentRunTurn | undefined;
   private finishReason: FinishReason = "stop";
+  /** Calls cut at `maxToolArgumentChars` sent back to the model so far (#1259). */
+  private cutCalls = 0;
   /** Set by `fail`, and only there: the cause of a run that ends `"error"`. */
   private failure: AgentRunFailure | undefined;
   private output: unknown;
@@ -3092,6 +3927,33 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
   private readonly onPending: "escalate" | "deny";
   /** How many tool calls were open when the client's turn arrived. */
   private openedWith = 0;
+  /** Whether an answer of the client's turn named a call that was open (#1355). */
+  private answeredOpen = false;
+  /**
+   * Questions of this run's own turn that the client's answers left open
+   * (#1380): a reply asked two, and the request answered one. Keyed by the
+   * top-level call; the values are the `pending` entries the user was shown.
+   * They stay open through this run, a stop included, and ride along on its
+   * `awaiting-input` frame.
+   */
+  private readonly siblingsOpen = new Map<string, PendingToolCall[]>();
+  /**
+   * The tools of the calls this turn answered that are not on the last
+   * message of the history (#1380): a question answered after the model had
+   * already replied past it. The first model call is told so at the end of
+   * its input, where it reads what is new, since the result sits back where
+   * the call was.
+   */
+  private answeredEarlier: string[] = [];
+  /** Messages `join` accepted, waiting for the next model call to take them. */
+  private readonly joins: {
+    turn: AgentJoinTurn;
+    resolve: (message: AgentMessage | null) => void;
+  }[] = [];
+  /** Cleared once the run will make no further model call: `join` answers `null` from then on. */
+  private joinable = true;
+  /** The model step under way, 0 before the first. */
+  private step = 0;
   /**
    * Sub-runs that have not yet written their transcript to the tool call.
    *
@@ -3125,6 +3987,18 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     this.context = params.context ?? ({} as AgentContext);
     this.runId = params.runId ?? `run_${crypto.randomUUID()}`;
     this.history = [...params.messages];
+    this.limiter = params.usageLimits
+      ? new RunUsageLimiter(
+          params.usageLimits,
+          {
+            runId: this.runId,
+            agent: config.name,
+            ...(params.threadId ? { threadId: params.threadId } : {}),
+          },
+          (error) =>
+            this.writeLog(`[gemi/ai] agent "${config.name}" usageLimits.onUsage threw`, { error }),
+        )
+      : null;
 
     const nesting = params.nesting;
     this.depth = nesting?.depth ?? 0;
@@ -3166,9 +4040,28 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     // the run starts — a parent run's, for a sub-run — so its calls count
     // there too. Closed when the loop settles: a background summary that
     // lands later is billed to the next run, not metered here.
-    const meter = openMeter();
+    // Its log hears about unpriced models for every call inside (#1146).
+    const meter = openMeter({ warn: this.costWarn });
     this.meter = meter.meter;
-    this.settled = meter.run(() => this.execute());
+    // `AgentRun.current()` for everything the loop runs (#1421). Entered here,
+    // around the loop, not around the request, so a run outliving its request
+    // keeps it. A sub-run is constructed inside its parent's tool, so the
+    // parent's is the one open here: the sub-run reads the root's turn,
+    // thread and state through it.
+    const parent = params.nesting ? currentRuns.getStore() : undefined;
+    const ownTurn = () => this.turn;
+    const current: CurrentAgentRun = {
+      runId: this.runId,
+      threadId: params.threadId ?? parent?.threadId,
+      // The root's: a sub-run's own turn is its prompt, a message of its
+      // transcript that the thread never stores.
+      get turn() {
+        return parent ? parent.turn : ownTurn();
+      },
+      context: this.context,
+      state: parent?.state ?? new RequestState(),
+    };
+    this.settled = currentRuns.run(current, () => meter.run(() => this.execute()));
     this.settled.then(meter.close, meter.close);
     // And a request that started it stays open until it settles. A tool may
     // still read ambient request state — `Auth.user()`, a policied query — and
@@ -3283,7 +4176,14 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
   result(options?: AgentResultOptions): Promise<AgentRunResult<ToolShapes, unknown>> {
     if (!options?.throwOnError) return this.settled;
     return this.settled.then((result) => {
-      if (result.error) throw new AgentRunError({ ...result, error: result.error });
+      const error = result.error;
+      if (error?.toolArgumentsTooLong) {
+        throw new ToolArgumentsTooLongError({
+          ...result,
+          error: { ...error, toolArgumentsTooLong: error.toolArgumentsTooLong },
+        });
+      }
+      if (error) throw new AgentRunError({ ...result, error });
       return result;
     });
   }
@@ -3292,6 +4192,24 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     if (this.ended || this.controller.signal.aborted) return;
     this.stopReason = params?.reason;
     this.controller.abort();
+  }
+
+  join(turn: AgentJoinTurn): AgentRunJoin | null {
+    // Synchronous, like `stop`: the caller decides on the answer, and nothing
+    // may change between the check and the push. See `AgentRun.join`.
+    if (this.depth > 0 || this.ended || !this.joinable || this.controller.signal.aborted) {
+      return null;
+    }
+    // The step under way is the last one: no call is left to read it.
+    if (this.step >= Math.max(1, this.config.maxSteps)) return null;
+    const text = turn.event ? turn.event.text : turn.text;
+    if (!turn.event && !text && !(turn.files && turn.files.length > 0)) return null;
+    let resolve!: (message: AgentMessage | null) => void;
+    const taken = new Promise<AgentMessage | null>((settle) => {
+      resolve = settle;
+    });
+    this.joins.push({ turn, resolve });
+    return { taken };
   }
 
   /**
@@ -3330,7 +4248,11 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         this.finishReason = "error";
       } else if (escalated.length > 0) {
         this.finishReason = "awaiting-input";
-        this.emit({ type: "awaiting-input", runId: this.runId, pending: escalated });
+        this.emit({
+          type: "awaiting-input",
+          runId: this.runId,
+          pending: this.withSiblings(this.withTurn(escalated)),
+        });
       } else if (this.answersOnlyStale()) {
         // Answers and nothing else, for calls that were all answered already:
         // a second tab answering the question the first one did (#1052), or a
@@ -3345,10 +4267,34 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         this.finishReason = "error";
       } else {
         await this.loop();
+        // The turn is still waiting on a question an earlier answer left
+        // open (#1380): the run ends saying so, as one that asked would. A
+        // client keeps the card from this frame (an older one included, whose
+        // answer took every card of the turn off), and `AgentTurnResult`
+        // and `onAwaitingInput` see a turn that needs input. The message keeps
+        // the reason the model gave; the run's is `awaiting-input` when that
+        // was `stop`.
+        if (
+          this.depth === 0 &&
+          this.siblingsOpen.size > 0 &&
+          this.finishReason !== "awaiting-input" &&
+          this.finishReason !== "error" &&
+          this.finishReason !== "aborted"
+        ) {
+          this.emit({ type: "awaiting-input", runId: this.runId, pending: this.withSiblings([]) });
+          if (this.finishReason === "stop") this.finishReason = "awaiting-input";
+        }
       }
     } catch (error) {
       if (error instanceof RunAborted || this.controller.signal.aborted) {
         await this.finalizeAborted();
+      } else if (error instanceof UsageLimitStoreError) {
+        this.fail({ code: "unknown", message: error.message, retryable: true });
+        await this.finalizeMessage("error");
+        this.finishReason = "error";
+        this.writeLog(`[gemi/ai] agent "${this.config.name}" could not read its usage limits`, {
+          error: error.cause,
+        });
       } else {
         this.fail(this.config.provider.normalizeError(error), httpErrorDetail(error));
         await this.finalizeMessage("error");
@@ -3356,6 +4302,19 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       }
     }
     this.cancelDeadline();
+    // No model call is coming any more. A message accepted and not taken goes
+    // back to whoever joined it, who starts a turn of its own with it.
+    this.joinable = false;
+    for (const join of this.joins.splice(0)) join.resolve(null);
+    if (this.limiter) {
+      try {
+        await this.limiter.report(this.spent(), true, this.cost);
+      } catch (error) {
+        this.writeLog(`[gemi/ai] agent "${this.config.name}" could not record its usage`, {
+          error,
+        });
+      }
+    }
 
     this.emit({ type: "usage", usage: this.usage });
     this.emit({ type: "run-end", runId: this.runId, finishReason: this.finishReason });
@@ -3372,7 +4331,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       runId: this.runId,
       messages: this.produced as AgentMessage<ToolShapes, unknown>[],
       finishReason: this.finishReason,
-      usage: this.usage,
+      usage: this.cost === undefined ? this.usage : { ...this.usage, costUsd: this.cost },
       metered: this.meter.totals(),
       output: this.output,
       // Only when there is one, so a successful result has the same keys it
@@ -3485,7 +4444,8 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     });
     this.config = { ...this.config, registry, providerTools };
 
-    const maxTokens = this.params.memory?.maxTokens ?? options.maxTokens ?? DEFAULT_MEMORY_MAX_TOKENS;
+    const maxTokens =
+      this.params.memory?.maxTokens ?? options.maxTokens ?? DEFAULT_MEMORY_MAX_TOKENS;
     try {
       this.memoryBlock = await memory.block({
         maxTokens,
@@ -3512,7 +4472,31 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
    * only, named one by one so a field added to `AgentRunFailure` cannot reach
    * a browser by accident, and a message gemi did not write replaced (#446).
    */
-  private fail(error: AgentError, detail: { status?: number; requestId?: string } = {}): void {
+  /** What the run has spent, as `usageLimits` counts it. */
+  private spent(): UsageCounts {
+    return {
+      tokens: this.usage.totalTokens,
+      steps: this.modelSteps,
+      toolCalls: this.toolCallCount,
+    };
+  }
+
+  /** Ends the run on a usage limit (#1124). No message is open. */
+  private failOverLimit(hit: UsageLimitHit): void {
+    this.fail(
+      { code: "usage_limit", message: usageLimitMessage(hit), retryable: false },
+      { usageLimit: hit },
+    );
+    this.finishReason = "error";
+  }
+
+  private fail(
+    error: AgentError,
+    detail: ProviderErrorDetail & {
+      usageLimit?: UsageLimitHit;
+      toolArgumentsTooLong?: ToolArgumentsTooLong;
+    } = {},
+  ): void {
     const failure: AgentRunFailure = { ...error, ...detail };
     this.failure = failure;
     this.emit({ type: "error", error: this.redact(failure, { source: "run", failure }) });
@@ -3586,11 +4570,26 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     const maxSteps = Math.max(1, this.config.maxSteps);
 
     for (let step = 1; step <= maxSteps; step++) {
+      this.step = step;
+      if (this.limiter) {
+        const hit = await this.limiter.check(this.spent(), { steps: 1, tokens: 1 });
+        if (hit) {
+          this.failOverLimit(hit);
+          return;
+        }
+      }
+      await this.takeInbox();
+      await this.takeJoins();
       const message = this.startMessage();
       const outcome = await this.runStep(message, step);
+      this.modelSteps++;
       this.lastStep = { reason: outcome.reason, usage: message.usage };
+      await this.limiter?.report(this.spent(), false, this.cost);
 
-      if (outcome.error) {
+      // A call cut at `maxToolArgumentChars` that goes back to the model
+      // (#1259) instead of failing the run. It has its result already.
+      const cut = outcome.error ? this.cutCallToModel(message, outcome.detail) : undefined;
+      if (outcome.error && !cut) {
         this.fail(outcome.error, outcome.detail);
         await this.finalizeMessage("error");
         this.finishReason = "error";
@@ -3598,16 +4597,56 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       }
 
       const calls = message.content.filter(
-        (part): part is ToolCallPart => part.type === "tool-call",
+        (part): part is ToolCallPart => part.type === "tool-call" && part !== cut,
       );
 
-      if (calls.length === 0) {
+      // A forced step the provider could not force, answered without a tool
+      // call (#1261): asked once more, with the same line, before it ends the
+      // run as it would have.
+      if (calls.length === 0 && !cut && outcome.emulated && step < maxSteps) {
+        this.forceAgain = outcome.emulated;
+        await this.finalizeMessage(outcome.reason);
+        continue;
+      }
+
+      // A text-only step `prepareStep` asked to go on from (#1450).
+      if (
+        calls.length === 0 &&
+        !cut &&
+        outcome.continues &&
+        step < maxSteps &&
+        outcome.reason === "stop"
+      ) {
+        await this.finalizeMessage(outcome.reason);
+        continue;
+      }
+
+      if (calls.length === 0 && !cut) {
+        // A message joined while the model was writing this answer: one more
+        // call reads it, rather than the run ending with it unanswered.
+        if (this.joins.length > 0 && step < maxSteps && outcome.reason === "stop") {
+          await this.finalizeMessage(outcome.reason);
+          continue;
+        }
+        // Before the first `await`, so a `join` from here on is refused
+        // rather than accepted by a run that has decided to end.
+        this.joinable = false;
         this.finishReason = outcome.reason;
         await this.finalizeMessage(outcome.reason);
         return;
       }
 
-      const pending = await this.runTools(message, calls, step);
+      const pending = calls.length > 0 ? await this.runTools(message, calls, step) : [];
+      await this.limiter?.report(this.spent(), false, this.cost);
+      // A tool call refused by a limit ends the run once its step is closed:
+      // another model call would only meet the same refusal. A step that left
+      // a question for the user ends as that instead, below.
+      if (this.limitHit && pending.length === 0) {
+        const hit = this.limitHit;
+        await this.finalizeMessage(outcome.reason);
+        this.failOverLimit(hit);
+        return;
+      }
 
       if (pending.length > 0) {
         // The message closes first, then the run says what it is waiting for:
@@ -3617,17 +4656,21 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         // Kept on the message as well as sent on the frame (#1052): the frame
         // reaches only a client watching now, and a page opened later reads
         // the thread. See `AgentMessage.pending`.
-        if (this.depth === 0) message.pending = pending;
+        const asked = this.withTurn(pending);
+        if (this.depth === 0) message.pending = asked;
         await this.finalizeMessage("awaiting-input");
-        this.emit({ type: "awaiting-input", runId: this.runId, pending });
+        // The frame lists every question the turn is waiting on: the ones
+        // asked now, and the ones an earlier answer left open (#1380). The
+        // message keeps only its own; the others are on theirs.
+        this.emit({ type: "awaiting-input", runId: this.runId, pending: this.withSiblings(asked) });
         return;
       }
 
       // Before the `maxSteps` check: a run whose tools finished the job is
       // done, not out of steps.
-      const closing = await this.closingText(message, calls, step);
+      // A cut call did not succeed, so the step cannot end the run.
+      const closing = cut ? null : await this.closingText(message, calls, step);
       if (closing !== null) {
-        this.finishReason = "stop";
         await this.finalizeMessage(outcome.reason);
         if (closing) {
           // What the follow-up model step would have produced, minus the
@@ -3639,6 +4682,12 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
           this.emit({ type: "text-delta", messageId: reply.id, delta: closing });
           await this.finalizeMessage("stop");
         }
+        // The tools finished the job, and a message joined meanwhile: the
+        // next call answers it.
+        if (this.joins.length > 0 && step < maxSteps) continue;
+        // Set only once the run is ending here: a run that went on for a
+        // joined message ends with whatever its later steps say.
+        this.finishReason = "stop";
         return;
       }
 
@@ -3651,8 +4700,171 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         return;
       }
 
-      await this.finalizeMessage(outcome.reason);
+      await this.finalizeMessage(cut ? "stop" : outcome.reason);
     }
+  }
+
+  /**
+   * Gives the call the provider cut at `maxToolArgumentChars` an error result
+   * the model reads (#1259), while the run's `onToolArgumentsTooLong` budget
+   * lasts. Answers the call, or `undefined` to fail the run as before.
+   */
+  private cutCallToModel(
+    message: AgentMessage,
+    detail: StepOutcome["detail"],
+  ): ToolCallPart | undefined {
+    const cut = detail?.toolArgumentsTooLong;
+    if (!cut || !cut.toolCallId || this.cutCalls >= this.config.cutCallsToModel) return undefined;
+    let part = message.content.find(
+      (p): p is ToolCallPart => p.type === "tool-call" && p.toolCallId === cut.toolCallId,
+    );
+    // Cut on its first chunk, so no delta was passed on and the step has no
+    // part for it yet (#1326). Added here, or its error would have no call.
+    if (!part) {
+      part = { type: "tool-call", toolCallId: cut.toolCallId, name: cut.tool, input: {} } as ToolCallPart;
+      message.content.push(part);
+    }
+    this.cutCalls++;
+    // The cut text is not JSON, and sending it back on every later step would
+    // fill the context with the runaway the limit was there to stop.
+    part.input = {};
+    this.emit({ type: "tool-call", messageId: message.id, part });
+    this.addResult(message, {
+      type: "tool-result",
+      toolCallId: part.toolCallId,
+      name: part.name,
+      status: "error",
+      error: {
+        code: "invalid_tool_input",
+        message:
+          cut.whitespace !== undefined
+            ? `The arguments for "${cut.tool}" ran into more than ${cut.limit} characters of white space before they were complete, so the call did not run. Write the arguments again as compact JSON.`
+            : `The arguments for "${cut.tool}" were cut off after more than ${cut.limit} characters, so the call did not run. Split the work over smaller calls.`,
+        toolCallId: part.toolCallId,
+        retryable: true,
+      },
+    });
+    return part;
+  }
+
+  /** Adds what the run's `inbox` holds to the history, as user messages. */
+  private async takeInbox(): Promise<void> {
+    const inbox = this.depth === 0 ? this.params.inbox : undefined;
+    if (!inbox) return;
+    let texts: readonly string[];
+    try {
+      texts = await inbox.take();
+    } catch (error) {
+      this.writeLog(`[gemi/ai] agent "${this.config.name}" could not read its inbox`, { error });
+      return;
+    }
+    for (const text of texts) {
+      if (typeof text !== "string" || text.length === 0) continue;
+      const message: AgentMessage = {
+        id: `msg_${crypto.randomUUID()}`,
+        role: "user",
+        content: [{ type: "text", text }],
+        createdAt: new Date().toISOString(),
+        finishReason: "stop",
+        // Read by this run, so part of its turn rather than one of its own.
+        ...this.turnField(),
+      };
+      this.history.push(message);
+      this.produced.push(message);
+      this.emit({ type: "message", message });
+      await this.report(message);
+    }
+  }
+
+  /**
+   * Adds what `join` accepted to the history, as user messages marked
+   * `joined`, before the model call that reads them. Each is reported to
+   * `onMessage` and put on the stream: as a `message-id` frame (with the
+   * message) for a client that showed its own copy, and as a `message` frame
+   * otherwise, since no client watching has it.
+   */
+  private async takeJoins(): Promise<void> {
+    while (this.joins.length > 0) {
+      const { turn, resolve } = this.joins.shift()!;
+      const start = this.turnStartId();
+      const message: AgentMessage = {
+        ...userTurnMessage(turn.event ? turn.event.text : turn.text, turn.files, turn.event),
+        turn: start,
+        joined: start,
+      };
+      this.history.push(message);
+      this.produced.push(message);
+      if (turn.localId && !turn.event) {
+        this.emit({ type: "message-id", localId: turn.localId, messageId: message.id, message });
+      } else {
+        this.emit({ type: "message", message });
+      }
+      await this.report(message);
+      resolve(message);
+    }
+  }
+
+  /**
+   * The turn a run that adds no message of its own carries on (#1339): the
+   * turn of the message whose tool calls it answers, or, with nothing to
+   * answer, of the thread's last message. A message stored without `turn`
+   * belongs to the last turn start at or before it, found as `turnStarts`
+   * finds one.
+   */
+  private continuedTurn(asking: AgentMessage | undefined): string {
+    const at = asking ? this.history.indexOf(asking) : this.history.length - 1;
+    const from = this.history[at];
+    if (from?.turn !== undefined) return from.turn;
+    const injected = injectedMessageIds(this.history);
+    for (let i = at; i >= 0; i--) {
+      const message = this.history[i]!;
+      if (message.turn !== undefined) return message.turn;
+      if (message.role === "user" && !message.joined && !injected.has(message.id)) return message.id;
+    }
+    return this.history[0]?.id ?? "";
+  }
+
+  /**
+   * `pending` with the run's turn on each call (#1355), at the top level,
+   * where a client reads them: a sub-run's questions reach the user as its
+   * parent's, in the parent's turn.
+   */
+  private withTurn(pending: PendingToolCall[], asked?: string): PendingToolCall[] {
+    const turn = this.depth === 0 ? (asked ?? this.turn?.id) : undefined;
+    return turn ? pending.map((call) => (call.turn === turn ? call : { ...call, turn })) : pending;
+  }
+
+  /**
+   * Whether `message` (one holding an open call) belongs to a turn other
+   * than this run's (#1355). Never for a sub-run or a run with no turn. A
+   * message's turn is its own `turn`, or for one stored without it, the turn
+   * start before it (`continuedTurn`); only an empty history has none, and
+   * then the run settles it, as before.
+   */
+  private othersTurn(message: AgentMessage): boolean {
+    if (!this.turn || this.depth > 0) return false;
+    const turn = this.continuedTurn(message);
+    return turn !== "" && turn !== this.turn.id;
+  }
+
+  /**
+   * The id of the message that started the turn this run is answering: the
+   * last user message in its history that no tool injected and that joined
+   * nothing itself. What a joined message names (`AgentMessage.joined`).
+   */
+  private turnStartId(): string {
+    if (this.turn) return this.turn.id;
+    const injected = injectedMessageIds(this.history);
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      const message = this.history[i]!;
+      if (message.role === "user" && !message.joined && !injected.has(message.id)) return message.id;
+    }
+    return this.history[0]?.id ?? "";
+  }
+
+  /** `{ turn }` for a message this run writes, or nothing before the turn is known. */
+  private turnField(): { turn?: string } {
+    return this.turn ? { turn: this.turn.id } : {};
   }
 
   private startMessage(): AgentMessage {
@@ -3661,11 +4873,17 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       role: "assistant",
       content: [],
       createdAt: new Date().toISOString(),
+      ...this.turnField(),
     };
     this.current = message;
     this.history.push(message);
     this.produced.push(message);
-    this.emit({ type: "message-start", messageId: message.id, role: "assistant" });
+    this.emit({
+      type: "message-start",
+      messageId: message.id,
+      role: "assistant",
+      ...(message.turn ? { turn: message.turn } : {}),
+    });
     return message;
   }
 
@@ -3728,8 +4946,22 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     const signal = this.controller.signal;
     const provider = this.config.provider;
 
+    this.stepOffered = undefined;
     const request = await this.prepareRequest(message, step);
     if ("error" in request) return { reason: "error", error: request.error };
+    this.stepOffered = request.offered;
+
+    // A forced choice the provider sends as `auto` (#1261): the step is told
+    // in words instead. Not on a second ask, which is the last one.
+    const forced =
+      request.toolChoice === "required" || typeof request.toolChoice === "object";
+    const emulating = forced && provider.capabilities.supportsForcedToolChoice === false;
+    const secondAsk = this.forceAgain !== undefined;
+    this.forceAgain = undefined;
+    // After the conversation, with the trailing context, rather than in the
+    // system prompt (#1345): a forced step would otherwise move the cached
+    // prefix from the system prompt on.
+    const systemPrompt = request.instructions;
 
     let outcome: StepOutcome = { reason: "stop" };
     const partialArgs = new Map<string, { name: string; args: string; namespace?: string }>();
@@ -3744,39 +4976,81 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     };
     let outputText = "";
 
+    // A provider that does not place a trailing context itself is sent it
+    // as a last user message (#1345). Never in the history.
+    const trailing =
+      [
+        request.trailingContext,
+        step === 1 ? answeredEarlierLine(this.answeredEarlier) : undefined,
+        emulating ? forcedToolLine(request.toolChoice!) : undefined,
+      ]
+        .filter(Boolean)
+        .join("\n\n") || undefined;
+    const placesTrailing = provider.capabilities.trailingContext === true;
     const stream = provider.stream({
       // Not `this.history` directly: an image a tool showed is in the history
       // forever and must not be in every *request* forever, and a long thread
       // is cut to the context window. See `prepareRequest`.
-      messages: request.messages,
-      systemPrompt: request.instructions,
-      tools: this.config.providerTools.length > 0 ? this.config.providerTools : undefined,
+      messages:
+        trailing && !placesTrailing
+          ? [...request.messages, trailingMessage(trailing, this.turn?.id)]
+          : request.messages,
+      ...(trailing && placesTrailing ? { trailingContext: trailing } : {}),
+      ...(request.allowedTools ? { allowedTools: request.allowedTools } : {}),
+      systemPrompt,
+      tools: request.tools.length > 0 ? request.tools : undefined,
+      // The agent's own instructions and the run's tools, not this call's
+      // (#1345): what a turn or a step adds to them, or narrows, would move
+      // every call to a cache of its own.
+      ...promptCacheKeyParam(this.config, this.config.instructions, this.config.providerTools),
+      ...(request.toolChoice !== undefined ? { toolChoice: request.toolChoice } : {}),
       output: this.config.output ? outputFormat(this.config.output) : undefined,
       reasoning: request.reasoning,
       maxOutputTokens: request.maxOutputTokens,
       temperature: this.config.temperature,
+      // While a cut call can go back to the model, asking the provider the
+      // same again only cuts it again (#1291).
+      ...(this.cutCalls < this.config.cutCallsToModel ? { retryToolArgumentsTooLong: false } : {}),
+      agent: { name: this.config.name, depth: this.depth },
       signal,
     });
 
     const iterator = stream[Symbol.asyncIterator]();
+    // What the call has used so far, from its `usage` events (#1353): billed
+    // when the run is stopped, since the `finish` that would have said it is
+    // never read then. A `finish` replaces it.
+    let callSoFar: Extract<ProviderEvent, { type: "usage" }> | undefined;
     for (;;) {
-      const next = await raceAbort(Promise.resolve(iterator.next()), signal);
+      const next = await raceAbort(Promise.resolve(iterator.next()), signal).catch((error: unknown) => {
+        if (callSoFar && error instanceof RunAborted) {
+          this.addSpent(eventWithCost(callSoFar, provider.model, provider).usage);
+          recordStopped(callSoFar, provider.model, provider);
+          message.usage = addUsage(message.usage ?? emptyUsage(), callSoFar.usage);
+          callSoFar = undefined;
+        }
+        throw error;
+      });
       if (next.done) break;
       const event = next.value;
 
       switch (event.type) {
+        case "usage": {
+          callSoFar = event;
+          break;
+        }
         case "text-delta": {
           appendText(message, "text", event.delta);
           this.emit({ type: "text-delta", messageId: message.id, delta: event.delta });
           break;
         }
         case "reasoning-delta": {
-          appendReasoning(message, event.id, event.delta);
+          appendReasoning(message, event.id, event.delta, event.providerMetadata);
           this.emit({
             type: "reasoning-delta",
             messageId: message.id,
             delta: event.delta,
             id: event.id,
+            ...(event.providerMetadata ? { providerMetadata: event.providerMetadata } : {}),
           });
           break;
         }
@@ -3821,6 +5095,19 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
           });
           break;
         }
+        case "tool-call-discard": {
+          // The provider is asking again after a break that left only these
+          // partial calls (#1169). Forgotten here, or the end of the step
+          // would turn them into calls with an `invalid_tool_input` result
+          // next to the retried answer's own.
+          for (const toolCallId of event.toolCallIds) partialArgs.delete(toolCallId);
+          this.emit({
+            type: "tool-call-discard",
+            messageId: message.id,
+            toolCallIds: event.toolCallIds,
+          });
+          break;
+        }
         case "tool-call": {
           // A skill's load is stamped with the `skills` namespace even when the
           // provider listed the tools flat and reported none (no tool search):
@@ -3852,8 +5139,12 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
           break;
         }
         case "finish": {
-          this.usage = addUsage(this.usage, event.usage);
-          recordUsage(event.model ?? provider.model, event.usage);
+          callSoFar = undefined;
+          // Priced per model: a fallback chain's finish splits by leg (#1146).
+          if (event.usage) {
+            this.addSpent(eventWithCost(event, provider.model, provider).usage);
+            recordStopped(event, provider.model, provider);
+          }
           // This step's own cost, on the message the step wrote (#467). The run
           // total above is the whole turn — every step plus tools' sub-runs,
           // `generate()` calls and images — and putting it on the last message
@@ -3874,12 +5165,43 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
           outcome = {
             reason: "error",
             error: event.error,
-            detail: httpErrorDetail(event),
+            detail: {
+              ...httpErrorDetail(event),
+              ...(event.toolArgumentsTooLong
+                ? { toolArgumentsTooLong: event.toolArgumentsTooLong }
+                : {}),
+            },
           };
           break;
         }
         case "file-rejected": {
           this.markFileRejected(event.fileId, event.message, httpErrorDetail(event));
+          break;
+        }
+        case "retry": {
+          this.emit({
+            type: "retry",
+            messageId: message.id,
+            attempt: event.attempt,
+            maxRetries: event.maxRetries,
+            code: event.error.code,
+            delayMs: event.delayMs,
+            ...(event.remainingMs !== undefined ? { remainingMs: event.remainingMs } : {}),
+          });
+          const hook = this.params.onProviderRetry;
+          if (hook) {
+            const { type: _type, ...info } = event;
+            const report = (error: unknown) =>
+              this.writeLog(`[gemi/ai] agent "${this.config.name}" onProviderRetry threw`, {
+                error,
+              });
+            try {
+              const done = hook({ ...info, runId: this.runId, agent: this.config.name, step });
+              if (done instanceof Promise) done.catch(report);
+            } catch (error) {
+              report(error);
+            }
+          }
           break;
         }
       }
@@ -3934,12 +5256,14 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       const parsed = parseOutput(this.config.output, outputText);
       if (parsed.ok === true) {
         this.output = parsed.value;
-        message.content.push({ type: "output", value: parsed.value });
+        message.content.push({ type: "output", value: parsed.value, text: outputText });
       } else {
         this.emit({ type: "error", error: parsed.error });
       }
     }
 
+    if (emulating && !secondAsk && !outcome.error) outcome.emulated = request.toolChoice;
+    if (request.continueAfterText) outcome.continues = true;
     return outcome;
   }
 
@@ -4011,6 +5335,14 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         instructions: string | undefined;
         reasoning: ReasoningEffort | undefined;
         maxOutputTokens: number | undefined;
+        tools: (ProviderToolSpec | ProviderToolNamespace)[];
+        /** The tools this call offers, when `activeTools` narrowed them. */
+        offered: ReadonlySet<string> | undefined;
+        toolChoice: ProviderToolChoice | undefined;
+        /** The tool names this call may use, when it narrowed them and the provider takes `allowedTools`. */
+        allowedTools: string[] | undefined;
+        trailingContext: string | undefined;
+        continueAfterText: boolean;
       }
     | { error: AgentError }
   > {
@@ -4025,7 +5357,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
             signal: this.controller.signal,
             // Billed whether or not the summary came out, as `ctx.generate` is.
             onUsage: (usage) => {
-              this.usage = addUsage(this.usage, usage);
+              this.addSpent(usage);
             },
             memo: this.compactMemo,
           })
@@ -4033,6 +5365,10 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     let instructions = await this.systemPrompt();
     let reasoning = this.config.reasoning;
     let maxOutputTokens = this.config.maxOutputTokens;
+    let activeTools: readonly string[] | undefined;
+    let toolChoice: ProviderToolChoice | undefined;
+    let trailingContext = (this.depth === 0 ? this.params.trailingContext : undefined) || undefined;
+    let continueAfterText = false;
 
     for (const hook of this.config.prepareStep) {
       let answer: PrepareStepResult | void;
@@ -4044,6 +5380,9 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
           instructions,
           reasoning,
           maxOutputTokens,
+          activeTools,
+          toolChoice,
+          trailingContext,
           body: this.params.body ?? {},
           usage: this.usage,
           ...(this.lastStep?.usage ? { lastStepUsage: this.lastStep.usage } : {}),
@@ -4078,9 +5417,62 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       if (answer.instructions !== undefined) instructions = answer.instructions || undefined;
       if (answer.reasoning !== undefined) reasoning = answer.reasoning;
       if (answer.maxOutputTokens !== undefined) maxOutputTokens = answer.maxOutputTokens;
+      if (answer.activeTools !== undefined) activeTools = answer.activeTools;
+      if (answer.toolChoice !== undefined) toolChoice = answer.toolChoice;
+      if (answer.trailingContext !== undefined) trailingContext = answer.trailingContext || undefined;
+      if (answer.continueAfterText !== undefined) continueAfterText = answer.continueAfterText;
+    }
+    // The second ask of a forced step a provider could not force (#1261).
+    // A hook that answered a choice of its own for this step still wins.
+    if (this.forceAgain && toolChoice === undefined) toolChoice = this.forceAgain;
+
+    let tools = this.config.providerTools;
+    let offered = this.config.offered;
+    if (activeTools) {
+      try {
+        ({ providerTools: tools, offered } = withActiveTools(
+          this.config,
+          activeTools,
+          `prepareStep (step ${step})`,
+        ));
+      } catch (error) {
+        return {
+          error: {
+            code: "unknown",
+            message: error instanceof Error ? error.message : String(error),
+            retryable: false,
+          },
+        };
+      }
+    }
+    if (toolChoice !== undefined) {
+      const problem = toolChoiceProblem(toolChoice, tools, offered, this.config.registry);
+      if (problem) {
+        return {
+          error: { code: "unknown", message: `prepareStep ${problem}`, retryable: false },
+        };
+      }
     }
 
-    return { messages, instructions, reasoning, maxOutputTokens };
+    // The full list and the names this call may use, for a provider that
+    // holds a call to them (#1345): the tool list, and the cache prefix
+    // with it, stays the run's.
+    const allowedTools =
+      activeTools && offered && this.config.provider.capabilities.allowedTools === true
+        ? [...offered]
+        : undefined;
+    return {
+      messages,
+      instructions,
+      reasoning,
+      maxOutputTokens,
+      tools: allowedTools ? this.config.providerTools : tools,
+      offered: activeTools ? offered : undefined,
+      toolChoice,
+      allowedTools,
+      trailingContext,
+      continueAfterText,
+    };
   }
 
   private async systemPrompt(): Promise<string | undefined> {
@@ -4101,9 +5493,22 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
   ): Promise<PendingToolCall[]> {
     const pending: PendingToolCall[] = [];
     const running: Promise<void>[] = [];
+    // `toolExecution: "sequential"` (#1161): each call starts once the one
+    // before it has settled. Never rejects; see the `.catch` below.
+    const sequential = this.config.toolExecution === "sequential";
+    let previous: Promise<void> = Promise.resolve();
+    // A usage-limit store that failed during this batch (#1124): thrown once
+    // the calls already started have settled, so none lands after the run ends.
+    let limitStoreError: UsageLimitStoreError | null = null;
 
     for (const call of calls) {
-      const resolved = this.config.registry.get(String(call.name));
+      const name = String(call.name);
+      // A tool the run did not offer (`activeTools`, #1123), or this step did
+      // not (`PrepareStepResult.activeTools`, #1010), is answered as one that
+      // does not exist: the model was never shown it.
+      const shown = this.stepOffered ?? this.config.offered;
+      const offered = !shown || shown.has(name);
+      const resolved = offered ? this.config.registry.get(name) : undefined;
 
       if (!resolved) {
         this.addResult(message, {
@@ -4171,6 +5576,18 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         kind = null;
       }
       if (kind) {
+        const earlier = kind === "approval" ? this.deniedEarlier(resolved.tool, call) : undefined;
+        if (earlier) {
+          this.addResult(message, {
+            type: "tool-result",
+            toolCallId: call.toolCallId,
+            name: call.name,
+            status: "denied",
+            cause: "denied-earlier",
+            ...(earlier.approval.reason !== undefined ? { reason: earlier.approval.reason } : {}),
+          });
+          continue;
+        }
         if (this.onPending === "deny") {
           this.addResult(message, this.deniedByPolicy(call));
           continue;
@@ -4193,8 +5610,61 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         continue;
       }
 
-      running.push(
-        this.executeTool(resolved, message.id, call, parsed.value, step)
+      if (this.limiter) {
+        let hit = this.limitHit;
+        if (!hit && !limitStoreError) {
+          try {
+            hit = await this.limiter.check(this.spent(), { toolCalls: 1 });
+          } catch (error) {
+            if (!(error instanceof UsageLimitStoreError)) throw error;
+            limitStoreError = error;
+          }
+        }
+        if (limitStoreError) {
+          this.addResult(message, {
+            type: "tool-result",
+            toolCallId: call.toolCallId,
+            name: call.name,
+            status: "error",
+            error: {
+              code: "unknown",
+              message: limitStoreError.message,
+              toolCallId: call.toolCallId,
+              retryable: true,
+            },
+          });
+          continue;
+        }
+        if (hit) {
+          this.limitHit = hit;
+          this.addResult(message, {
+            type: "tool-result",
+            toolCallId: call.toolCallId,
+            name: call.name,
+            status: "error",
+            error: {
+              code: "usage_limit",
+              message: usageLimitMessage(hit),
+              toolCallId: call.toolCallId,
+              retryable: false,
+            },
+          });
+          continue;
+        }
+      }
+      this.toolCallCount++;
+
+      const execute = () => this.executeTool(resolved, message.id, call, parsed.value, step);
+      const settled = (
+        sequential
+          ? previous.then(() => {
+              // A stop while an earlier call ran: this one never starts, and
+              // the abort path answers it with the other unresolved calls.
+              if (this.controller.signal.aborted) throw new RunAborted();
+              return execute();
+            })
+          : execute()
+      )
           .then(async (result) => {
             this.addResult(message, result);
             // The call has settled. Anything it asked to show goes into the
@@ -4220,14 +5690,16 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
             // Only `RunAborted` reaches here, and the abort path denies every
             // unresolved call at once — swallowing it keeps a stopped run from
             // also raising an unhandled rejection.
-          }),
-      );
+          });
+      if (sequential) previous = settled;
+      running.push(settled);
     }
 
     await raceAbort(
       Promise.all(running).then(() => undefined),
       this.controller.signal,
     );
+    if (limitStoreError) throw limitStoreError;
     return pending;
   }
 
@@ -4314,6 +5786,22 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       );
       return true;
     }
+  }
+
+  /**
+   * The refusal in this run a new call of `tool` matches, when the tool (or
+   * the agent) remembers refusals (#1260). `call.input` is already the parsed
+   * value, as the refused call's is, so the two compare like for like.
+   */
+  private deniedEarlier(tool: AnyAgentTool, call: ToolCallPart): ToolDenial | undefined {
+    const remember = tool.rememberDenials ?? this.config.rememberDenials;
+    if (!remember || this.denials.length === 0) return undefined;
+    const name = String(call.name);
+    const input = remember === "name" ? undefined : canonicalize(call.input);
+    return this.denials.find(
+      (denial) =>
+        denial.name === name && (input === undefined || canonicalize(denial.input) === input),
+    );
   }
 
   /** What `requiresApproval`'s function and `approvalPreview` are given. */
@@ -4673,7 +6161,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         // way, and a stopped turn throws `RunAborted` rather than a
         // `throwOnError` rejection the tool might catch and carry on from.
         settled: (result) => {
-          this.usage = addUsage(this.usage, result.usage);
+          this.addSpent(result.usage);
           if (turn.aborted) throw new RunAborted();
         },
       },
@@ -4843,6 +6331,9 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       threadId: this.params.threadId,
       // The same caller is reading, so the same rules for what it is told.
       redactError: this.params.redactError,
+      // The same observer: a sub-agent's model calls are the turn's too, and
+      // it reports its own run id and agent name.
+      onProviderRetry: this.params.onProviderRetry,
       // The same store, so a sub-run's answers are single-use across every
       // instance exactly as the parent's are.
       nonces: this.params.nonces,
@@ -4858,6 +6349,11 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       instructions: params.instructions,
       maxOutputTokens: params.maxOutputTokens,
       temperature: params.temperature,
+      // The parent's per-run provider, not its agent's: a run handed a
+      // provider (a recorder, another deployment) means it for its whole tree,
+      // while a sub-agent built with a provider of its own keeps that one when
+      // the parent was not handed any. See `RunAgentParams.provider`.
+      provider: params.provider ?? this.params.provider,
       // Kept across turns so the transcript the client already has keeps its
       // identity when the run continues.
       runId: resuming ? recorded.runId : undefined,
@@ -4940,7 +6436,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         label,
         messages,
         finishReason: result.finishReason,
-        usage: resuming ? addUsage(recorded.usage ?? emptyUsage(), result.usage) : result.usage,
+        usage: withoutCost(resuming ? addUsage(recorded.usage ?? emptyUsage(), result.usage) : result.usage),
         // A parked record is what the next turn re-enters the tool on, and in
         // stateless mode it comes back from the browser. Signed here, by the
         // run that knows it is true, over where the sub-run parked, what it is
@@ -4968,7 +6464,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       write(record);
       // Only what this turn actually spent. A memoized sub-run adds nothing,
       // above, because the turn that ran it already counted it.
-      this.usage = addUsage(this.usage, result.usage);
+      this.addSpent(result.usage);
       return { result, record };
     })();
 
@@ -5218,7 +6714,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       // Counted against the run exactly as a nested agent's is, so
       // `AgentRunResult.usage` is the whole cost of the turn and not only its
       // text. `imageInputTokens` keeps the image share legible inside it.
-      this.usage = addUsage(this.usage, image.usage);
+      this.addSpent(image.usage);
 
       const extension = image.mimeType === "image/jpeg" ? "jpg" : "png";
       const record = await park(
@@ -5228,7 +6724,9 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
           mimeType: image.mimeType,
           ...(params.showModel ? { showModel: true } : {}),
         },
-        { size: image.size, usage: image.usage },
+        // Without its cost: the record is on the tool call, which goes to
+        // clients and the store (#1146).
+        { size: image.size, usage: withoutCost(image.usage) },
       );
 
       write(record);
@@ -5316,15 +6814,38 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
   private toolTurn(messageId: string): ToolTurn {
     const at = this.history.findIndex((message) => message.id === messageId);
     const injected = injectedMessageIds(this.history);
-    let user: AgentMessage | undefined;
-    for (let i = at - 1; i >= 0; i--) {
+    // The turn's own message, and every message that joined the turn before
+    // the call (`AgentMessage.joined`): the files of all of them are the
+    // turn's.
+    // By `turn` when the message holding the call has one (#1339): with
+    // parallel runs, the last user message before it may be another turn's.
+    const named = this.history[at]?.turn;
+    let start: AgentMessage | undefined = named
+      ? this.history.find((message) => message.id === named)
+      : undefined;
+    for (let i = at - 1; !start && i >= 0; i--) {
       const message = this.history[i];
-      if (message.role !== "user" || injected.has(message.id)) continue;
-      user = message;
-      break;
+      if (message.role === "user" && !message.joined && !injected.has(message.id)) {
+        start = message;
+        break;
+      }
     }
+    const users = start
+      ? [
+          start,
+          ...this.history
+            .slice(0, Math.max(0, at))
+            .filter(
+              (message) =>
+                message.role === "user" &&
+                message !== start &&
+                !injected.has(message.id) &&
+                (message.joined === start.id || message.turn === start.id),
+            ),
+        ]
+      : [];
     const ids: string[] = [];
-    for (const part of user?.content ?? []) {
+    for (const part of users.flatMap((message) => message.content)) {
       if (part.type !== "file") continue;
       // The prefix test `providers/request.ts` applies before telling the model
       // an id. A stateless client's history can put anything here, and a value
@@ -5430,6 +6951,8 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     if (this.ended || this.controller.signal.aborted) return;
     for (const message of queued) {
       if (this.history.some((held) => held.id === message.id)) continue;
+      // Shown by the turn that settles the call, so it is that turn's file.
+      if (this.turn && message.turn === undefined) message.turn = this.turn.id;
       this.history.push(message);
       this.produced.push(message);
       this.emit({ type: "message", message });
@@ -5477,7 +7000,11 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
    * dropping it would be the agent losing the thing it was asked about.
    */
   private historyForProvider(current: AgentMessage | undefined): AgentMessage[] {
-    const messages = this.history.filter((message) => message !== current);
+    const messages = this.history
+      .filter((message) => message !== current)
+      .map((message) =>
+        message.event && message.role === "user" ? eventForModel(message) : message,
+      );
 
     // Injected messages are named by the tool call that made them, and that
     // record is the test — not `attachmentId` on the part. A user's own upload
@@ -5527,6 +7054,46 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     const turn = this.params.turn;
     const open = this.openCalls();
     this.openedWith = open.length;
+
+    // The turn's own message, made now so its id is the turn's before any
+    // message of the run's is written (a re-entered tool's file, say), and
+    // added to the history below, after the answers, as before.
+    const event = this.depth === 0 ? this.params.event : undefined;
+    const opening =
+      event || (turn && (turn.text || (turn.files && turn.files.length > 0)))
+        ? userTurnMessage(event ? event.text : turn?.text, turn?.files, event)
+        : undefined;
+    const answers = [...new Set((turn?.toolResults ?? []).map((answer) => answer.toolCallId))];
+    // The turn of the call answered, not of the first call open: with
+    // parallel runs, two turns can each be waiting on a question. A request
+    // answering calls of both carries on the turn of the first answer it
+    // lists.
+    //
+    // Found by the call this run made: the answer's own id for a top-level
+    // call, the host (`path`) for a sub-agent's question.
+    const answered = (turn?.toolResults ?? [])
+      .map((answer) => {
+        const below = pathBelow(answer.path, this.pathPrefix);
+        if (below === null) return undefined;
+        const host = below[0] ?? answer.toolCallId;
+        return open.find(({ call }) => call.toolCallId === host);
+      })
+      .find((entry) => entry !== undefined);
+    this.answeredOpen = answered !== undefined;
+    // Answers alone that matched no open call carry on no turn: the run ends
+    // as stale, and borrowing one would name a turn nobody answered.
+    const id =
+      opening?.id ??
+      (this.answersOnly() && !this.answeredOpen ? undefined : this.continuedTurn((answered ?? open[0])?.message));
+    // An empty thread continued with nothing has no turn to name.
+    this.turn = id
+      ? {
+          id,
+          ...(opening ? {} : { continues: true as const }),
+          ...(answers.length > 0 ? { answers } : {}),
+        }
+      : undefined;
+    if (opening) opening.turn = opening.id;
     /** Questions a re-entered tool asked again. The run ends on these. */
     const escalated: PendingToolCall[] = [];
 
@@ -5671,7 +7238,53 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         }
       }
 
-      for (const entry of open) {
+      // Another turn's question is that turn's to answer (#1355): one
+      // request answering a call of turn B does not refuse the call turn A
+      // is waiting on, and a parallel run's message does not either. Left
+      // open, the call keeps its `pending`, and the provider's request
+      // builder pairs it for the model as for any call still running.
+      //
+      // A request of answers alone that matched no open call (the same answer
+      // sent twice, a retried submit, an id that was never asked) settles
+      // nothing: it has no turn of its own to settle, and borrowing another
+      // turn's would refuse a question nobody answered. It ends as stale.
+      //
+      // A question of the answering turn's own that this request did not
+      // answer stays open too (#1380): one reply can ask two things, and the
+      // user answers them one at a time. Only a question the user was shown
+      // (in its message's `pending`), and only at the top level: a sub-run's
+      // questions resolve together, because its tool is re-entered once.
+      const last = this.history.at(-1)?.id;
+      this.answeredEarlier = [
+        ...new Set(
+          open
+            .filter((entry) => answered.has(entry.call.toolCallId) && entry.message.id !== last)
+            .map((entry) => String(entry.call.name)),
+        ),
+      ];
+      // A call the request named and did not get answered (a bad signature,
+      // a rewritten input) is refused, as before.
+      const named = new Set(
+        (turn?.toolResults ?? []).map((answer) => {
+          const below = pathBelow(answer.path, this.pathPrefix);
+          return below?.[0] ?? answer.toolCallId;
+        }),
+      );
+      const stale = this.answersOnly() && !this.answeredOpen;
+      const settled = stale
+        ? []
+        : open.filter((entry) => {
+            if (answered.has(entry.call.toolCallId)) return true;
+            if (!this.othersTurn(entry.message)) {
+              const asked =
+                this.answersOnly() && !named.has(entry.call.toolCallId) ? this.askedOf(entry) : [];
+              if (asked.length === 0) return true;
+              this.siblingsOpen.set(entry.call.toolCallId, asked);
+              return false;
+            }
+            return opening !== undefined && this.params.keepOtherTurnsOpen !== true;
+          });
+      for (const entry of settled) {
         if (answered.has(entry.call.toolCallId)) continue;
         // The turn said something else. That is a refusal — the honest reading,
         // and the only one that cannot strand the thread. A tool whose
@@ -5687,34 +7300,13 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         });
       }
 
-      if (this.depth === 0) this.restatePending(open, escalated);
+      if (this.depth === 0) this.restatePending(settled, escalated);
 
       await this.reportDeferred();
     }
 
-    if (turn && (turn.text || (turn.files && turn.files.length > 0))) {
-      const message: AgentMessage = {
-        id: `msg_${crypto.randomUUID()}`,
-        role: "user",
-        content: [
-          ...(turn.text ? [{ type: "text" as const, text: turn.text }] : []),
-          // Field by field rather than spread: an entry can carry whatever
-          // `attach()` answered (`downgraded`, `size`), and only these four
-          // mean anything on a `FilePart`. `attachmentId` is among them — it is
-          // what lets the model name this file to a tool — and an absent
-          // `fileId` is a storage-only upload, left out rather than written as
-          // `undefined`.
-          ...(turn.files ?? []).map((file) => ({
-            type: "file" as const,
-            ...(file.fileId ? { fileId: file.fileId } : {}),
-            name: file.name,
-            mimeType: file.mimeType,
-            ...(file.attachmentId ? { attachmentId: file.attachmentId } : {}),
-          })),
-        ],
-        createdAt: new Date().toISOString(),
-        finishReason: "stop",
-      };
+    if (opening) {
+      const message = opening;
       this.history.push(message);
       this.produced.push(message);
       // A sub-run's turn was written by the tool that started it, not typed by
@@ -5725,8 +7317,10 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       // message rides along for any other client watching the run (#778): a
       // tab that attached to it never held the copy, and the reducer appends
       // it only there.
-      if (this.depth > 0) this.emit({ type: "message", message });
-      else if (turn.localId) {
+      // A server turn (`echoTurn`) has no client copy either: a chat
+      // watching the thread is told the whole message, as for a sub-run.
+      if (this.depth > 0 || this.params.echoTurn) this.emit({ type: "message", message });
+      else if (turn?.localId) {
         this.emit({ type: "message-id", localId: turn.localId, messageId: message.id, message });
       }
       await this.report(message);
@@ -5906,9 +7500,36 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
    * history the turn arrived with.
    */
   private answersOnlyStale(): boolean {
+    return this.answersOnly() && (this.openedWith === 0 || !this.answeredOpen);
+  }
+
+  /**
+   * The questions the user was shown for an open top-level call: the
+   * `pending` entries on its message that stand for it (the call itself, or
+   * a sub-agent's question nested under it). None for a sub-run, or for a
+   * call that never reached the user as a question.
+   */
+  private askedOf(entry: { message: AgentMessage; call: ToolCallPart }): PendingToolCall[] {
+    if (this.depth > 0 || !this.turn) return [];
+    return (entry.message.pending ?? []).filter(
+      (call) => (call.path?.[0] ?? call.toolCallId) === entry.call.toolCallId,
+    );
+  }
+
+  /** The questions of this turn still open beside the ones this run asks (#1380), with its turn. */
+  private withSiblings(asked: PendingToolCall[]): PendingToolCall[] {
+    if (this.siblingsOpen.size === 0) return asked;
+    const ids = new Set(asked.map((call) => `${(call.path ?? []).join("/")}#${call.toolCallId}`));
+    const siblings = this.withTurn([...this.siblingsOpen.values()].flat()).filter(
+      (call) => !ids.has(`${(call.path ?? []).join("/")}#${call.toolCallId}`),
+    );
+    return [...siblings, ...asked];
+  }
+
+  /** Whether the client's turn is answers and nothing else. */
+  private answersOnly(): boolean {
     const turn = this.params.turn;
-    if (!turn?.toolResults?.length || turn.text || turn.files?.length) return false;
-    return this.openedWith === 0;
+    return Boolean(turn?.toolResults?.length) && !turn?.text && !turn?.files?.length && !(this.depth === 0 && this.params.event);
   }
 
   /**
@@ -5934,8 +7555,18 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     for (const [original, ids] of calls) {
       const still = escalated.filter((call) => ids.has(call.path?.[0] ?? call.toolCallId));
       if (still.length === 0 && original.pending === undefined) continue;
+      // The questions beside them this turn left open (#1380) keep theirs.
+      const kept = (original.pending ?? []).filter((call) =>
+        this.siblingsOpen.has(call.path?.[0] ?? call.toolCallId),
+      );
+      const next = [...kept, ...(still.length > 0 ? this.withTurn(still, original.turn) : [])];
+      if (
+        next.length === original.pending?.length &&
+        next.every((call, i) => call === original.pending![i])
+      )
+        continue;
       const message = this.amend(original);
-      if (still.length > 0) message.pending = still;
+      if (next.length > 0) message.pending = next;
       else delete message.pending;
       this.unreported.add(message);
     }
@@ -6194,6 +7825,8 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
           throw error;
         }
       }
+      const approval = this.approvalRecord(false, answer.reason);
+      this.denials.push({ toolCallId: call.toolCallId, name, input: call.input, approval });
       return {
         type: "tool-result",
         toolCallId: call.toolCallId,
@@ -6201,7 +7834,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         status: "denied",
         cause: "refused",
         reason: answer.reason,
-        approval: this.approvalRecord(false, answer.reason),
+        approval,
       };
     }
 
@@ -6282,7 +7915,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
   private markFileRejected(
     fileId: string,
     reason: string,
-    detail: { status?: number; requestId?: string },
+    detail: ProviderErrorDetail,
   ): void {
     for (const original of this.history) {
       const hit = original.content.some(
@@ -6378,6 +8011,15 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     // in the very transcript this method exists to keep valid.
     for (const entry of this.openCalls()) {
       if (entry.message === this.current) continue;
+      // A stop ends this run's turn, not another's still waiting on its
+      // question (#1355).
+      if (this.othersTurn(entry.message)) continue;
+      // Nor the questions of its own turn the user has yet to answer (#1380):
+      // this run did not ask them, and stopping it does not answer them. The
+      // call this run *answered* is still closed as `stopped` here if its
+      // approved tool had not finished: what a second answer that supersedes
+      // this run (another tab, an app sending it itself) does to the first.
+      if (this.siblingsOpen.has(entry.call.toolCallId)) continue;
       this.attachToHistory(entry, {
         type: "tool-result",
         toolCallId: entry.call.toolCallId,
@@ -6431,6 +8073,29 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     this.finishReason = "aborted";
     await this.finalizeMessage("aborted");
   }
+}
+
+/**
+ * A server-written event message as the model reads it (#1181): its text
+ * parts become one `<event name="…">` block, with the event's data after the
+ * text, so the model can tell it from the person's words. Its file parts are
+ * kept as they are.
+ */
+function eventForModel(message: AgentMessage): AgentMessage {
+  const event = message.event!;
+  const text = message.content
+    .map((part) => (part.type === "text" ? part.text : ""))
+    .filter(Boolean)
+    .join("\n");
+  const data = event.data === undefined ? "" : JSON.stringify(event.data);
+  const body = [text, data].filter(Boolean).join("\n");
+  return {
+    ...message,
+    content: [
+      { type: "text", text: `<event name="${event.name}">${body ? `\n${body}\n` : ""}</event>` },
+      ...message.content.filter((part) => part.type !== "text"),
+    ],
+  };
 }
 
 function pendingKind(tool: AnyAgentTool): "approval" | "question" | "client" | null {

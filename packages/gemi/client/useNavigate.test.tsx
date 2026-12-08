@@ -124,3 +124,124 @@ describe("useNavigate to another host", () => {
     expect(assigned).toEqual([]);
   });
 });
+
+describe("useNavigate to the root route (#1257)", () => {
+  test("push to / with a search keeps the ?", async () => {
+    const navigate = renderNavigate();
+
+    await act(async () => {
+      await navigate.push("/", { search: { a: "1" } });
+    });
+
+    expect(pushed).toEqual([["/?a=1", undefined]]);
+  });
+
+  test("replace to / with a search keeps the ?", async () => {
+    const navigate = renderNavigate();
+
+    await act(async () => {
+      await navigate.replace("/", { search: { a: "1" } });
+    });
+
+    expect(replaced).toEqual([["/?a=1", undefined]]);
+  });
+
+  test("a hash keeps the root path, with and without a search", async () => {
+    const navigate = renderNavigate();
+
+    await act(async () => {
+      await navigate.push("/", { search: { a: "1" }, hash: "#x" });
+      await navigate.push("/", { hash: "#x" });
+    });
+
+    expect(pushed.map(([path]) => path)).toEqual(["/?a=1#x", "/#x"]);
+  });
+
+  test("an optional param left out resolves to the root", async () => {
+    const navigate = renderNavigate();
+
+    await act(async () => {
+      await navigate.push("/:section?" as string, {
+        params: {},
+        search: { a: "1" },
+      });
+    });
+
+    expect(pushed).toEqual([["/?a=1", undefined]]);
+  });
+
+  test("a shallow push to / with a search keeps the ?", async () => {
+    const navigate = renderNavigate();
+
+    await act(async () => {
+      await navigate.push("/", { search: { a: "1" }, shallow: true });
+    });
+
+    expect(pushed).toEqual([["/?a=1", { shallow: true }]]);
+  });
+
+  test("other paths with params and a search are unchanged", async () => {
+    const navigate = renderNavigate();
+
+    await act(async () => {
+      await navigate.push("/users/:id" as string, {
+        params: { id: 7 },
+        search: { tab: "posts" },
+        hash: "#bio",
+      });
+    });
+
+    expect(pushed).toEqual([["/users/7?tab=posts#bio", undefined]]);
+  });
+});
+
+describe("useNavigate identity (#1383)", () => {
+  test("push and replace are the same functions across renders, and use the route on screen", async () => {
+    const seen: Array<ReturnType<typeof useNavigate>> = [];
+    function Probe() {
+      seen.push(useNavigate());
+      return null;
+    }
+    const history = {
+      push: (path: string, options?: unknown) => pushed.push([path, options]),
+      replace: (path: string, options?: unknown) => replaced.push([path, options]),
+    };
+    const render = (locale: string) =>
+      createElement(
+        ClientRouterContext.Provider,
+        { value: { history, setNavigationAbortController: () => {} } as any },
+        createElement(
+          I18nContext.Provider,
+          { value: { defaultLocale: "en-US" } as any },
+          createElement(
+            RouteStateProvider,
+            {
+              state: {
+                pathname: "/",
+                search: "",
+                hash: "",
+                params: {},
+                locale,
+              } as RouteState & PageData,
+            },
+            createElement(Probe),
+          ),
+        ),
+      );
+
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    act(() => root.render(render("en-US")));
+    act(() => root.render(render("tr-TR")));
+
+    expect(seen.length).toBeGreaterThan(1);
+    expect(seen.at(-1)!.push).toBe(seen[0].push);
+    expect(seen.at(-1)!.replace).toBe(seen[0].replace);
+
+    await act(async () => {
+      await seen[0].push("/users");
+    });
+    expect(pushed).toEqual([["/tr-TR/users", undefined]]);
+    act(() => root.unmount());
+  });
+});

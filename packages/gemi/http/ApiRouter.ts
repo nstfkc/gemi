@@ -19,13 +19,20 @@ import {
   createUnsatisfiableResponse,
   type StreamOutput,
 } from "./createStreamResponse";
-import { bodyLimitExceeded, bodyLimitOf, PayloadTooLargeError } from "./bodyLimit";
+import {
+  bodyLimitExceeded,
+  bodyLimitOf,
+  PayloadTooLargeError,
+  type RouteBodyLimitDefault,
+} from "./bodyLimit";
 import { RangeNotSatisfiableError } from "./errors";
 import { parseRangeHeader } from "./range";
 import { RequestContext } from "./requestContext";
+import { normalizeCorsPolicy, type CorsPolicy, type NormalizedCorsPolicy } from "./corsPolicy";
+import type { McpEndpoint, McpEndpointRoute } from "./McpEndpoint";
 import { withheldFromUpstream } from "./requestDomain";
 
-type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 /**
  * A route as the client's RPC map records it. `Error` is the route's typed
@@ -108,9 +115,43 @@ export type RouteSource = {
   methodName: string;
 };
 
+/**
+ * Calls a route's handler with the request, the way a handler written inline
+ * gets it (#1110).
+ *
+ * An inline `(req: HttpRequest) => ...` in a routes or controllers file is
+ * rewritten at build time to `(req = new HttpRequest()) => ...`, so it is
+ * called with no argument and builds its own. A handler passed by reference
+ * (`this.get(showUser)`, imported or declared elsewhere) is not rewritten, so
+ * it has to be handed the request.
+ *
+ * Only a handler that declares a parameter without a default is handed one:
+ * `fn.length` counts exactly those. A rewritten handler has length 0 and keeps
+ * its default, which matters when the default is a request subclass (`req =
+ * new CreateUserRequest()`, with its validation schema) that a plain
+ * `HttpRequest` would replace.
+ */
+function callWithRequest<T>(fn: (req: HttpRequest<any, any>) => T, req?: HttpRequest<any, any>) {
+  if (fn.length === 0) {
+    return (fn as () => T)();
+  }
+  return fn(req ?? new HttpRequest());
+}
+
 export class RouteHandler<M extends HttpMethod, Input, Output, Params> {
   __internal_brand = "RouteHandler";
   middlewares: string[] = [];
+  /**
+   * The body limit this route takes in place of the app-wide `bodyLimit`
+   * when it has no `body-limit` of its own. Set by the framework's own routes;
+   * `.middleware()` does not touch it.
+   */
+  __internal_bodyLimitDefault?: RouteBodyLimitDefault;
+  /**
+   * A route that only ever answers 405 (an MCP mount's GET and DELETE): it is
+   * left out of the `Allow` a method its path does not declare gets (#1453).
+   */
+  __internal_refuses?: true;
 
   constructor(
     public method: M,
@@ -146,19 +187,34 @@ export class RouteHandler<M extends HttpMethod, Input, Output, Params> {
     };
   }
 
-  run(_req: HttpRequest<Input, Params>) {
-    if (isController(this.handler)) {
-      const controller = new this.handler();
-      const handler = controller[this.methodName].bind(controller);
-      return handler();
+  run(req?: HttpRequest<Input, Params>): any {
+    if (this.source) {
+      const controller = new this.source.controller();
+      return callWithRequest(controller[this.methodName].bind(controller), req);
     }
 
-    // @ts-ignore
-    return this.handler();
+    return callWithRequest(this.handler as CallbackHandler<Input, Output, Params>, req);
   }
 
   middleware(middlewareList: MiddlewareInput) {
     this.middlewares = toMiddlewareList(middlewareList);
+    return this;
+  }
+
+  /** See `cors()`. `undefined` takes the enclosing router's. */
+  corsPolicy?: NormalizedCorsPolicy | false;
+
+  /**
+   * Answers this route's CORS preflight and puts CORS headers on every
+   * response it sends, refusals included (#913). `false` turns off a policy
+   * the enclosing router set. See `CorsPolicy`.
+   *
+   * ```ts
+   * "/messages": this.post(WidgetController, "send").cors({ origins: "*", headers: ["content-type", "authorization"] }),
+   * ```
+   */
+  cors(policy: CorsPolicy | false) {
+    this.corsPolicy = policy === false ? false : normalizeCorsPolicy(policy, `a ${this.method} route`);
     return this;
   }
 }
@@ -184,6 +240,14 @@ export class ProxyHandler {
 
   middleware(middlewareList: MiddlewareInput) {
     this.middlewares = toMiddlewareList(middlewareList);
+    return this;
+  }
+
+  /** See `RouteHandler.cors`. */
+  corsPolicy?: NormalizedCorsPolicy | false;
+
+  cors(policy: CorsPolicy | false) {
+    this.corsPolicy = policy === false ? false : normalizeCorsPolicy(policy, "a proxy route");
     return this;
   }
 
@@ -229,6 +293,9 @@ export class FileHandler {
    * does not.
    */
   declare middleware: (middlewareList: string[]) => FileHandler;
+
+  /** See `RouteHandler.cors`. */
+  declare cors: (policy: CorsPolicy | false) => FileHandler;
 
   /**
    * Types only, never set: what `CreateFileRPC` finds a file route by, so
@@ -305,6 +372,9 @@ export class StreamHandler {
    * does not.
    */
   declare middleware: (middlewareList: string[]) => StreamHandler;
+
+  /** See `RouteHandler.cors`. */
+  declare cors: (policy: CorsPolicy | false) => StreamHandler;
 
   /** Types only, never set: see `FileHandler.__fileRoute`. */
   declare readonly __fileRoute: "stream";
@@ -396,6 +466,17 @@ export class ApiRouter {
   static __brand = "ApiRouter";
   public routes: ApiRoutes = {};
   public middlewares: string[] = [];
+  /**
+   * A CORS policy for every route of this router and the routers it mounts
+   * (#913): their preflights are answered and their responses, refusals
+   * included, carry the headers. A route's `.cors()` or a nested router's own
+   * `cors` replaces it, and `false` turns it off. Unset, the enclosing
+   * router's applies; gemi has no app-wide default. See `CorsPolicy`.
+   *
+   * Typed `boolean` so `cors = false` typechecks without `as const`; `true`
+   * is no policy and is refused when the routes are built.
+   */
+  public cors?: CorsPolicy | boolean;
   public middleware(_req: HttpRequest<any, any>): MiddlewareReturnType {}
 
   public get<Input, Output, Params>(
@@ -483,6 +564,7 @@ export class ApiRouter {
    *   POST /chat        → stream   every client turn
    *   POST /chat/attach → attach   reattach to a run in progress
    *   POST /chat/stop   → stop     explicit cancel
+   *   POST /chat/watch  → watch    follow the thread's runs (guarded as attach)
    *   POST /chat/files  → upload   attachments
    *
    * One mounted path is what gives the client one key to name — `useChat("/chat")`
@@ -593,6 +675,23 @@ export class ApiRouter {
   public proxy(url: string, headers: Record<string, string> = {}) {
     return new ProxyHandler(url, headers);
   }
+
+  /**
+   * Mounts an `McpEndpoint` (#1401): an MCP server for callers without a
+   * credential, answered on every host this router serves. POST runs it, GET
+   * and DELETE answer 405. `.middleware()` and `.cors()` apply to the route.
+   *
+   * ```ts
+   * "/ucp/mcp": this.mcp(ShopUcpMcp).middleware(["rate-limit-ip:120"]),
+   * ```
+   */
+  public mcp(Endpoint: new () => McpEndpoint<any>): McpEndpointRoute {
+    const mount = (Endpoint as unknown as { __routes?: () => McpEndpointRoute }).__routes;
+    if ((Endpoint as { __brand?: unknown }).__brand !== "McpEndpoint" || typeof mount !== "function") {
+      throw new TypeError(`this.mcp() takes an McpEndpoint class, and got ${describeController(Endpoint)}.`);
+    }
+    return mount.call(Endpoint);
+  }
 }
 
 function describeController(candidate: unknown) {
@@ -624,9 +723,16 @@ function createAgentRouteHandlers<T extends new () => AgentController<any, any>>
   const handlers = {
     stream: new RouteHandler("POST", Controller as any, "stream"),
     attach: new RouteHandler("POST", Controller as any, "attach"),
+    // A read of the same thing `attach` reads, so it takes `attach`'s middleware.
+    watch: new RouteHandler("POST", Controller as any, "watch"),
     stop: new RouteHandler("POST", Controller as any, "stop"),
     upload: new RouteHandler("POST", Controller as any, "upload"),
   };
+  // `stream` caps its own body by `maxBodyBytes` (4 MiB unless the controller
+  // says otherwise) while reading it, so the app-wide default must not undercut
+  // it. `upload` takes files, so it gets the upload default.
+  handlers.stream.__internal_bodyLimitDefault = "none";
+  handlers.upload.__internal_bodyLimitDefault = "upload";
 
   return class AgentRouteHandlers extends ApiRouter {
     static __internal_brand = "AgentRoute" as const;
@@ -636,13 +742,17 @@ function createAgentRouteHandlers<T extends new () => AgentController<any, any>>
     routes: ApiRoutes = {
       "/": handlers.stream,
       "/attach": handlers.attach,
+      "/watch": handlers.watch,
       "/stop": handlers.stop,
       "/files": handlers.upload,
     };
 
     static middleware(config: AgentMiddlewareConfig) {
       if (config.stream) handlers.stream.middleware(config.stream);
-      if (config.attach) handlers.attach.middleware(config.attach);
+      if (config.attach) {
+        handlers.attach.middleware(config.attach);
+        handlers.watch.middleware(config.attach);
+      }
       if (config.stop) handlers.stop.middleware(config.stop);
       if (config.upload) handlers.upload.middleware(config.upload);
       return this;
@@ -790,6 +900,28 @@ type RouteParser<
  */
 export type CreateRPC<T extends ApiRouter, Prefix extends PropertyKey = ""> = {
   [E in RouteParser<T["routes"], Prefix> as E["key"]]: RouteValue<E["route"]>;
+};
+
+/** Internal extraction companion: retain raw outputs before ResponseData erases status. */
+type RawRouteOutput<R> =
+  R extends ControllerRouteHandler<any, infer C, infer N>
+    ? C extends new () => infer I
+      ? N extends keyof I
+        ? I[N] extends (...args: any[]) => infer O
+          ? Awaited<O>
+          : never
+        : never
+      : never
+    : R extends RouteHandler<any, any, infer O, any>
+      ? Awaited<O>
+      : never;
+
+export type CreateRawHttpOutputs<T extends ApiRouter, Prefix extends PropertyKey = ""> = {
+  // Only claim entries this projection handles. A missing key is distinguishable
+  // from a known handler whose return type is genuinely never.
+  [E in RouteParser<T["routes"], Prefix> as E["route"] extends RouteHandler<any, any, any, any>
+    ? E["key"]
+    : never]: RawRouteOutput<E["route"]>;
 };
 
 /** A path's `get` in a verb map, when it is a stream or file route. */

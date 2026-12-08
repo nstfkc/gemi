@@ -6,7 +6,12 @@ import type {
   ProviderToolSpec,
 } from "../AgentProvider";
 import type { AgentMessage } from "../types";
-import { buildResponsesRequest, toResponsesInput, toResponsesTools } from "./request";
+import {
+  buildResponsesRequest,
+  toResponsesInput,
+  toResponsesTools,
+  WAITING_ON_USER,
+} from "./request";
 
 const FULL: ProviderCapabilities = {
   reasoning: true,
@@ -580,6 +585,33 @@ describe("toResponsesInput()", () => {
     expect(items[1]!.output).toContain("No result was recorded");
   });
 
+  test("a call still waiting on the user's answer is told so, not as lost (#1380)", () => {
+    const items = toResponsesInput(
+      [
+        message({
+          role: "assistant",
+          content: [
+            { type: "tool-call", toolCallId: "call_1", name: "publish", input: {} },
+            { type: "tool-call", toolCallId: "call_2", name: "publish", input: {} },
+            {
+              type: "tool-result",
+              toolCallId: "call_1",
+              name: "publish",
+              status: "ok",
+              output: "done",
+            },
+          ],
+          pending: [
+            { toolCallId: "call_2", name: "publish", input: {}, kind: "approval", signature: "s" },
+          ],
+        }),
+      ],
+      FULL,
+    );
+    const output = items.find((i) => i.type === "function_call_output" && i.call_id === "call_2");
+    expect(output!.output).toBe(WAITING_ON_USER);
+  });
+
   test("a structured output part goes back as assistant text", () => {
     const items = toResponsesInput(
       [
@@ -845,6 +877,23 @@ describe("buildResponsesRequest()", () => {
     const tools = [tool({ name: "bash" })];
     expect(build({ tools }).parallel_tool_calls).toBeUndefined();
     expect(build({ tools }, { ...FULL, parallelToolCalls: false }).parallel_tool_calls).toBe(false);
+  });
+
+  test("tool_choice is sent only when set, and only with tools (#1010)", () => {
+    const tools = [tool({ name: "bash" })];
+    expect(build({ tools }).tool_choice).toBeUndefined();
+    expect(build({ tools, toolChoice: "none" }).tool_choice).toBe("none");
+    expect(build({ tools, toolChoice: "required" }).tool_choice).toBe("required");
+    expect(build({ tools, toolChoice: { name: "bash" } }).tool_choice).toEqual({
+      type: "function",
+      name: "bash",
+    });
+    expect(build({ toolChoice: "none" }).tool_choice).toBeUndefined();
+  });
+
+  test("prompt_cache_key is sent when set (#1223)", () => {
+    expect(build({ promptCacheKey: "site-abc" }).prompt_cache_key).toBe("site-abc");
+    expect(build({}).prompt_cache_key).toBeUndefined();
   });
 
   test("an empty tool list is omitted rather than sent as []", () => {

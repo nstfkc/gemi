@@ -7,8 +7,14 @@ import { ValidationError } from "../http";
 import { AuthorizationError } from "../http/errors";
 import { RequestBreakerError } from "../http/Error";
 import { enabledOAuthProvider } from "./oauth/providers";
+import { matchesFixedSignInCode } from "./fixedCode";
 import { enforceCodeRateLimits, foldEmail, normalizeEmail } from "./oneTimeCode";
-import type { AuthConfig, AuthenticatedArgs, UserCreatedContext } from "./config";
+import {
+  authSwitchOn,
+  type AuthConfig,
+  type AuthenticatedArgs,
+  type UserCreatedContext,
+} from "./config";
 import { Auth } from "../facades";
 import { app } from "../foundation/app";
 import { Translator } from "../i18n/Translator";
@@ -205,15 +211,64 @@ class ResetPasswordRequest extends HttpRequest<
   };
 }
 
+function notFound(): never {
+  throw new RequestBreakerError("Not found", { status: 404 });
+}
+
 /**
  * A 404 for a route whose flow the app switched off (`auth.password`,
- * `auth.magicLink`, #879), thrown before the body is read: a validation error
- * would tell a client the route is there.
+ * `auth.magicLink`, #879), for every request or for this one (#1135), thrown
+ * before the body is read: a validation error would tell a client the route
+ * is there.
  */
-function requireFlow(flow: "password" | "magicLink") {
-  if (app(AuthManager).config[flow] === false) {
-    throw new RequestBreakerError("Not found", { status: 404 });
-  }
+async function requireFlow(flow: "password" | "magicLink", req: HttpRequest<any, any>) {
+  if (!(await authSwitchOn(app(AuthManager).config[flow], req))) notFound();
+}
+
+/**
+ * Spends a hit of `auth.passwordLimits[kind]` (#1136), per IP and, when there
+ * is an address, per address, partitioned by `auth.rateLimitKey` like the
+ * email-code limits. Over it: the middleware's 429.
+ */
+async function enforcePasswordLimit(
+  kind: "signIn" | "signUp" | "forgot" | "reset",
+  email: string | null,
+  req: HttpRequest<any, any>,
+  onRefused?: (limit: "perEmail" | "perIp") => Promise<void> | void,
+) {
+  const { config } = app(AuthManager);
+  const scope = ({ signIn: "sign-in", signUp: "sign-up", forgot: "forgot", reset: "reset" } as const)[kind];
+  await enforceCodeRateLimits(
+    scope,
+    email,
+    req,
+    config.passwordLimits?.[kind] ?? {},
+    config.rateLimitKey,
+    onRefused,
+  );
+}
+
+/**
+ * The sign-in limit, for `/auth/sign-in(-v2)`. An address over its limit
+ * still costs a hash check before the 429, so the refusal takes what a wrong
+ * password takes; an IP over its limit is refused at once.
+ */
+async function enforceSignInLimit(
+  rawEmail: unknown,
+  password: unknown,
+  req: HttpRequest<any, any>,
+) {
+  const { config } = app(AuthManager);
+  await enforcePasswordLimit("signIn", foldEmail(rawEmail), req, async (limit) => {
+    if (limit === "perEmail" && typeof password === "string") {
+      await passwordMatches(config, password, null);
+    }
+  });
+}
+
+/** `auth.verifyEmail` for this request (#1135). */
+async function verifyEmailOn(req: HttpRequest<any, any>) {
+  return await authSwitchOn(app(AuthManager).config.verifyEmail, req);
 }
 
 export class AuthController extends Controller {
@@ -228,7 +283,7 @@ export class AuthController extends Controller {
   }
 
   async verifyEmail(req = new HttpRequest<{ token: string }>()) {
-    requireFlow("password");
+    await requireFlow("password", req);
     const input = await req.input();
     const { userProvider } = app(AuthManager);
 
@@ -253,6 +308,14 @@ export class AuthController extends Controller {
   async signInWithMagicLink(req = new HttpRequest()) {
     const auth = app(AuthManager);
     const { userProvider } = auth;
+    // Mounted while either flow can be on; a request where both are off
+    // answers as an unmounted page would (#1135).
+    if (
+      !(await authSwitchOn(auth.config.magicLink, req)) &&
+      !(await authSwitchOn(auth.config.emailCode.enabled, req))
+    ) {
+      notFound();
+    }
     const token = nonEmptyString(req.search.get("token"));
     let email: string | null = null;
     try {
@@ -262,9 +325,13 @@ export class AuthController extends Controller {
     // Per IP only. A 256-bit token is not guessed, so the link spends no
     // per-address budget: a user locked out of PINs by somebody else's
     // guesses can still sign in with the link from the same email (#708).
-    await enforceCodeRateLimits("link", null, req, {
-      perIp: auth.config.emailCode.verifyLimit.perIp,
-    });
+    await enforceCodeRateLimits(
+      "link",
+      null,
+      req,
+      { perIp: auth.config.emailCode.verifyLimit.perIp },
+      auth.config.rateLimitKey,
+    );
 
     // The row's hash is compared in constant time, its age checked against
     // `emailCode.linkExpiresInMinutes`, and it is deleted by whichever request
@@ -284,7 +351,7 @@ export class AuthController extends Controller {
         app(AuthManager).accessTokenCookieOptions(req, session.expiresAt),
       );
 
-    await auth.config.onSignIn(session, req.search.toJSON());
+    await auth.config.onSignIn(session, req.search.toJSON(), { req });
     await notifyAuthenticated(auth.config, { session, isNewUser: false, method: "magic-link", req });
 
     return { session };
@@ -297,14 +364,20 @@ export class AuthController extends Controller {
    * showed "Invalid pin"; a rate limit is the middleware's 429.
    */
   private async verifyPinRequest(req: HttpRequest<{ email: string; pin: string }>) {
-    requireFlow("magicLink");
+    await requireFlow("magicLink", req);
     const auth = app(AuthManager);
     const input = await req.input();
     const { email: rawEmail, pin: rawPin } = input.toJSON();
     const email = foldEmail(rawEmail);
     const pin = pinValue(rawPin);
 
-    await enforceCodeRateLimits("verify", email, req, auth.config.emailCode.verifyLimit);
+    await enforceCodeRateLimits(
+      "verify",
+      email,
+      req,
+      auth.config.emailCode.verifyLimit,
+      auth.config.rateLimitKey,
+    );
 
     // A PIN that is not a string never reaches the lookup or spends an attempt.
     if (!email || !pin) {
@@ -339,7 +412,7 @@ export class AuthController extends Controller {
         app(AuthManager).accessTokenCookieOptions(req, session.expiresAt),
       );
 
-    await auth.config.onSignIn(session, req.search.toJSON());
+    await auth.config.onSignIn(session, req.search.toJSON(), { req });
     await notifyAuthenticated(auth.config, { session, isNewUser: false, method: "magic-link", req });
 
     return session;
@@ -359,23 +432,25 @@ export class AuthController extends Controller {
         app(AuthManager).accessTokenCookieOptions(req, session.expiresAt),
       );
 
-    await auth.config.onSignIn(session, req.search.toJSON());
+    await auth.config.onSignIn(session, req.search.toJSON(), { req });
     await notifyAuthenticated(auth.config, { session, isNewUser: false, method: "magic-link", req });
 
     return { session };
   }
 
   async signInV2(req = new SignInRequest()) {
-    requireFlow("password");
+    await requireFlow("password", req);
     const input = await req.input();
     const { email: _email, password } = input.toJSON();
     const email = _email.toLowerCase().trim();
 
     const auth = app(AuthManager);
 
+    await enforceSignInLimit(_email, password, req);
+
     const user = await auth.userProvider.findUserByEmailAddress(
       email,
-      auth.config.verifyEmail,
+      await verifyEmailOn(req),
     );
 
     // An unknown address is checked too, against a decoy, so it answers like a
@@ -405,7 +480,7 @@ export class AuthController extends Controller {
         app(AuthManager).accessTokenCookieOptions(req, session.expiresAt),
       );
 
-    await auth.config.onSignIn(user, req.search.toJSON());
+    await auth.config.onSignIn(user, req.search.toJSON(), { req });
     await notifyAuthenticated(auth.config, { session, user, isNewUser: false, method: "password", req });
 
     const { password: _, ...rest } = user;
@@ -414,16 +489,18 @@ export class AuthController extends Controller {
   }
 
   async signIn(req = new SignInRequest()) {
-    requireFlow("password");
+    await requireFlow("password", req);
     const input = await req.input();
     const { email: _email, password } = input.toJSON();
     const email = _email.toLowerCase().trim();
 
     const auth = app(AuthManager);
 
+    await enforceSignInLimit(_email, password, req);
+
     const user = await auth.userProvider.findUserByEmailAddress(
       email,
-      auth.config.verifyEmail,
+      await verifyEmailOn(req),
     );
 
     // An unknown address is checked too, against a decoy, so it answers like a
@@ -453,7 +530,7 @@ export class AuthController extends Controller {
         app(AuthManager).accessTokenCookieOptions(req, session.expiresAt),
       );
 
-    await auth.config.onSignIn(user, req.search.toJSON());
+    await auth.config.onSignIn(user, req.search.toJSON(), { req });
     await notifyAuthenticated(auth.config, { session, user, isNewUser: false, method: "password", req });
 
     const { password: _, ...rest } = user;
@@ -462,10 +539,11 @@ export class AuthController extends Controller {
   }
 
   async signUp() {
-    requireFlow("password");
     const auth = app(AuthManager);
     const { userProvider, config } = auth;
+    // Constructing the request reads nothing; the body waits for the switch.
     const req = new config.signUpRequest();
+    await requireFlow("password", req);
     const input = await req.input();
     const {
       email: _email,
@@ -476,11 +554,13 @@ export class AuthController extends Controller {
     const created: UserCreatedContext = {
       method: "password",
       input: withoutCredentials(input.toJSON()),
+      req,
     };
 
     // `signUpRequest` is the application's to replace, so the types the
     // queries below depend on are checked here as well as by its schema.
     const email = emailInput(_email);
+    await enforcePasswordLimit("signUp", email, req);
     if (!email) {
       throw new ValidationError({ email: ["Invalid email"] });
     }
@@ -517,6 +597,28 @@ export class AuthController extends Controller {
     // signature.
     let verificationToken = "";
 
+    // Set when a write a concurrent sign-up for the same address explains
+    // failed (#1361): the insert (the unique email), or, for an invited
+    // sign-up, consuming the invitation (the other request deleted it first).
+    // A failure in `onUserCreated` is the app's, and fails as it is.
+    let insertFailed = false;
+    const flagged = <T>(write: Promise<T>) =>
+      write.catch((error: unknown) => {
+        insertFailed = true;
+        throw error;
+      });
+    const insert = (args: Parameters<typeof userProvider.createUser>[0]) =>
+      flagged(userProvider.createUser(args));
+    // A double submit: both requests found no user, and the second insert
+    // broke the unique email. Told what it would have been told a moment
+    // later, rather than answered 500. Only when the user now exists.
+    const raced = async (error: unknown): Promise<never> => {
+      if (insertFailed && (await userProvider.findUserByEmailAddress(email, false))) {
+        throw new ValidationError({ email: ["Email address already exists"] });
+      }
+      throw error;
+    };
+
     // Both branches write the user and everything that has to exist alongside
     // it in one transaction, `config.onUserCreated` last. A throw from the hook
     // takes the user with it, which is the whole point of the hook: an app
@@ -527,9 +629,9 @@ export class AuthController extends Controller {
         // Consuming the invitation belongs in here too. Deleted before the
         // transaction, a rollback would leave the invite burned and no user to
         // show for it, so the invitee could not retry.
-        await userProvider.deleteInvitationById(invitationId);
+        await flagged(userProvider.deleteInvitationById(invitationId));
 
-        const user = await userProvider.createUser({
+        const user = await insert({
           email,
           name,
           password: hashedPassword,
@@ -545,14 +647,19 @@ export class AuthController extends Controller {
         await config.onUserCreated(user, created);
 
         return user;
-      });
+      }).catch(raced);
     } else {
       // Outside the transaction: it is a hash, not a query, and the
       // transaction holds a connection for as long as it is open.
       verificationToken = await config.generateEmailVerificationToken(email);
+      // A per-request `verifyEmail` that is off for this request stores no
+      // token, as the static `false` does (#1135).
+      if (typeof config.verifyEmail === "function" && !(await verifyEmailOn(req))) {
+        verificationToken = "";
+      }
 
       newUser = await userProvider.transaction(async () => {
-        const user = await userProvider.createUser({
+        const user = await insert({
           email,
           name,
           password: hashedPassword,
@@ -563,10 +670,10 @@ export class AuthController extends Controller {
         await config.onUserCreated(user, created);
 
         return user;
-      });
+      }).catch(raced);
     }
 
-    await config.onSignUp(newUser, verificationToken, req.search.toJSON());
+    await config.onSignUp(newUser, verificationToken, req.search.toJSON(), { req });
 
     return newUser;
   }
@@ -614,16 +721,18 @@ export class AuthController extends Controller {
       // so each client reconnects and every channel is authorized again.
       revokeSockets(session.user);
       session.user["extension"] = await config.extendSession(session.user);
-      await config.onSignOut(session.user);
+      await config.onSignOut(session.user, { req });
     }
 
     return {};
   }
 
   async forgotPassword(req = new ForgotPasswordRequest()) {
-    requireFlow("password");
+    await requireFlow("password", req);
     const input = await req.input();
     const email = emailInput(input.get("email"));
+
+    await enforcePasswordLimit("forgot", email, req);
 
     if (!email) {
       return {};
@@ -633,7 +742,7 @@ export class AuthController extends Controller {
 
     const user = await userProvider.findUserByEmailAddress(
       email,
-      config.verifyEmail,
+      await verifyEmailOn(req),
     );
 
     if (!user) {
@@ -649,17 +758,19 @@ export class AuthController extends Controller {
       token,
     });
 
-    await config.onForgotPassword(user, token);
+    await config.onForgotPassword(user, token, { req });
 
     return {};
   }
 
   async resetPassword(req = new ResetPasswordRequest()) {
-    requireFlow("password");
+    await requireFlow("password", req);
     const { userProvider, config } = app(AuthManager);
     const input = await req.input();
     const { password, token: rawToken } = input.toJSON();
     const token = nonEmptyString(rawToken);
+
+    await enforcePasswordLimit("reset", null, req);
 
     const passwordResetToken = token
       ? await userProvider.findPasswordResetToken({ token })
@@ -687,7 +798,7 @@ export class AuthController extends Controller {
 
     const user = await userProvider.findUserByEmailAddress(
       passwordResetToken.user.email,
-      config.verifyEmail,
+      await verifyEmailOn(req),
     );
 
     if (!user) {
@@ -705,7 +816,7 @@ export class AuthController extends Controller {
 
     await userProvider.deleteAllUserSessions(user.id);
 
-    await config.onResetPassword(user);
+    await config.onResetPassword(user, { req });
 
     return {};
   }
@@ -713,11 +824,14 @@ export class AuthController extends Controller {
   async changePassword(
     req = new HttpRequest<{ oldPassword: string; newPassword: string }>(),
   ) {
-    requireFlow("password");
+    await requireFlow("password", req);
     const { userProvider, config } = app(AuthManager);
     const user = await Auth.user();
     const input = await req.input();
     const { oldPassword, newPassword } = input.toJSON();
+
+    // A guess at the signed-in user's password: the sign-in budget.
+    await enforcePasswordLimit("signIn", foldEmail(user?.email), req);
 
     if (typeof newPassword !== "string") {
       throw new ValidationError({
@@ -727,7 +841,7 @@ export class AuthController extends Controller {
 
     const stored = await userProvider.findUserByEmailAddress(
       user.email,
-      config.verifyEmail,
+      await verifyEmailOn(req),
     );
 
     const isPasswordValid =
@@ -755,10 +869,11 @@ export class AuthController extends Controller {
     const { provider } = req.params;
     const providers = app(AuthManager).config.oauthProviders;
     const configured = Object.hasOwn(providers, provider as string);
-    const oauthProvider = await enabledOAuthProvider(providers, provider as string);
+    const oauthProvider = await enabledOAuthProvider(providers, provider as string, req);
 
     if (!oauthProvider) {
-      // Configured, but switched off by its `feature` for this request (#885):
+      // Configured, but switched off by its `feature` (#885) or `enabled`
+      // (#1135) for this request:
       // a 404, before any cookie is written, so the route reads as absent.
       if (configured) throw new RequestBreakerError("Not found", { status: 404 });
       throw new Error(`Invalid provider: ${provider}`);
@@ -789,7 +904,17 @@ export class AuthController extends Controller {
 
     // The round trip's `state` and PKCE verifier, kept in this browser for
     // the callback to check (#822). See `oauth/oauthState.ts`.
-    const { state, codeChallenge, cookieValue } = createOAuthState(provider as string);
+    // With the `redirect_uri` the provider sends for this request (#1140), so
+    // the callback is finished by the same client and callback URL.
+    const redirectUri =
+      typeof oauthProvider.redirectUriFor === "function"
+        ? await oauthProvider.redirectUriFor(req)
+        : undefined;
+    const { state, codeChallenge, cookieValue } = createOAuthState(
+      provider as string,
+      Date.now(),
+      redirectUri !== undefined ? { redirectUri } : {},
+    );
     req.ctx().setCookie(oauthStateCookieName(secure), cookieValue, {
       httpOnly: true,
       sameSite: "Lax",
@@ -811,8 +936,9 @@ export class AuthController extends Controller {
     const auth = app(AuthManager);
     const { userProvider, config } = auth;
     const configured = Object.hasOwn(config.oauthProviders, provider as string);
-    const oauthProvider = await enabledOAuthProvider(config.oauthProviders, provider as string);
-    // Configured, but switched off by its `feature` for this request (#885):
+    const oauthProvider = await enabledOAuthProvider(config.oauthProviders, provider as string, req);
+    // Configured, but switched off by its `feature` (#885) or `enabled`
+    // (#1135) for this request:
     // a 404, before the round trip's cookie is read or cleared.
     if (configured && !oauthProvider) {
       throw new RequestBreakerError("Not found", { status: 404 });
@@ -855,6 +981,17 @@ export class AuthController extends Controller {
     if ("reason" in check) {
       console.error(`Authentication error: OAuth callback refused (${check.reason})`);
       return this.oauthFailure(req, check.reason);
+    }
+
+    // The round trip started with one `redirect_uri` (the host's own, with
+    // `resolve`): a provider that now answers another for this request would
+    // exchange the code with a client or callback URL that did not ask for it.
+    if (check.payload.redirectUri !== undefined && typeof oauthProvider.redirectUriFor === "function") {
+      const redirectUri = await oauthProvider.redirectUriFor(req);
+      if (redirectUri !== undefined && redirectUri !== check.payload.redirectUri) {
+        console.error("Authentication error: OAuth callback refused (redirect_mismatch)");
+        return this.oauthFailure(req, "redirect_mismatch");
+      }
     }
 
     if (!req.search.get("code")) {
@@ -919,6 +1056,7 @@ export class AuthController extends Controller {
           name,
           username,
           locale: app(Translator).detectLocale(req),
+          req,
         });
         action = "signup";
       } catch (error) {
@@ -963,6 +1101,7 @@ export class AuthController extends Controller {
           name,
           username,
           locale,
+          req,
           linkExisting: oauthProvider.linkByEmail !== false,
           createUser: oauthProvider.createUsers !== false,
         });
@@ -1033,9 +1172,9 @@ export class AuthController extends Controller {
       // it is the one the email path already passes under `verifyEmail: false`.
       // An app that does want to hand new OAuth users a magic link should mint
       // a persisted one with `Auth.createMagicLink(user.email)` from the hook.
-      await config.onSignUp(user, "", req.search.toJSON());
+      await config.onSignUp(user, "", req.search.toJSON(), { req });
     } else {
-      await config.onSignIn(user, req.search.toJSON());
+      await config.onSignIn(user, req.search.toJSON(), { req });
     }
     await notifyAuthenticated(auth.config, {
       session,
@@ -1070,6 +1209,8 @@ export class AuthController extends Controller {
    * Not a route — `protected` keeps it off the controller's public surface.
    */
   protected async createOAuthUserWithoutEmail(args: {
+    /** The callback request, handed to `onUserCreated` (#1126). */
+    req: HttpRequest<any, any>;
     provider: string;
     providerId: string;
     name?: string;
@@ -1092,7 +1233,7 @@ export class AuthController extends Controller {
         accessToken: "",
         refreshToken: "",
       });
-      await config.onUserCreated(created, { method: "oauth", input: {} });
+      await config.onUserCreated(created, { method: "oauth", input: {}, req: args.req });
       return created;
     });
   }
@@ -1138,6 +1279,8 @@ export class AuthController extends Controller {
    * Not a route — `protected` keeps it off the controller's public surface.
    */
   protected async linkOAuthAccount(args: {
+    /** The callback request, handed to `onUserCreated` (#1126). */
+    req: HttpRequest<any, any>;
     provider: string;
     providerId?: string;
     /** Normalised: trimmed and lower-cased. */
@@ -1254,7 +1397,7 @@ export class AuthController extends Controller {
         await userProvider.createSocialAccount(socialAccount(created.id));
       }
 
-      await config.onUserCreated(created, { method: "oauth", input: {} });
+      await config.onUserCreated(created, { method: "oauth", input: {}, req: args.req });
 
       return created;
     });
@@ -1263,13 +1406,13 @@ export class AuthController extends Controller {
   }
 
   async createMagicLinkToken(req = new HttpRequest<{ email: string }>()) {
-    requireFlow("magicLink");
+    await requireFlow("magicLink", req);
     const input = await req.input();
     const email = foldEmail(input.get("email"));
     const auth = app(AuthManager);
     const { uniformMagicLinkResponse, requestLimit } = auth.config.emailCode;
 
-    await enforceCodeRateLimits("request", email, req, requestLimit);
+    await enforceCodeRateLimits("request", email, req, requestLimit, auth.config.rateLimitKey);
 
     if (!email) {
       return { email: null };
@@ -1278,7 +1421,7 @@ export class AuthController extends Controller {
     const { user, pin, token } = await auth.createMagicLinkToken(email);
 
     if (user) {
-      await auth.config.onMagicLinkCreated(user, { email, pin, token });
+      await auth.config.onMagicLinkCreated(user, { email, pin, token, req });
       return {
         email,
       };
@@ -1300,13 +1443,11 @@ export class AuthController extends Controller {
   async requestEmailCode(req = new HttpRequest<{ email: string }>()) {
     const auth = app(AuthManager);
     const config = auth.config.emailCode;
-    if (!config.enabled) {
-      throw new RequestBreakerError("Not found", { status: 404 });
-    }
+    if (!(await authSwitchOn(config.enabled, req))) notFound();
 
     const input = await req.input();
     const email = normalizeEmail(input.get("email"));
-    await enforceCodeRateLimits("request", email, req, config.requestLimit);
+    await enforceCodeRateLimits("request", email, req, config.requestLimit, auth.config.rateLimitKey);
     if (!email) {
       throw new ValidationError({ email: ["Invalid email"] });
     }
@@ -1335,55 +1476,75 @@ export class AuthController extends Controller {
   ) {
     const auth = app(AuthManager);
     const { userProvider, config } = auth;
-    if (!config.emailCode.enabled) {
-      throw new RequestBreakerError("Not found", { status: 404 });
-    }
+    if (!(await authSwitchOn(config.emailCode.enabled, req))) notFound();
 
     const input = await req.input();
     const { email: rawEmail, code: rawCode, name } = input.toJSON();
     const email = normalizeEmail(rawEmail);
     const code = pinValue(rawCode);
-    await enforceCodeRateLimits("verify", email, req, config.emailCode.verifyLimit);
+    await enforceCodeRateLimits(
+      "verify",
+      email,
+      req,
+      config.emailCode.verifyLimit,
+      config.rateLimitKey,
+    );
     if (!email || !code) {
       throw new ValidationError({ code: ["invalid_code"] });
     }
 
-    const result = await auth.verifyOneTimeCode(email, code, { claim: false });
-    if (result.status === "too_many_attempts") {
-      throw new ValidationError({ code: ["too_many_attempts"] });
+    // The fixed development code (#1190) needs no issued row, spends no
+    // attempt and is never claimed, so it keeps working. Never in production,
+    // unless explicitly opted in.
+    let row: { id: number } | null = null;
+    if (!matchesFixedSignInCode(code, config.emailCode)) {
+      const result = await auth.verifyOneTimeCode(email, code, { claim: false });
+      if (result.status === "too_many_attempts") {
+        throw new ValidationError({ code: ["too_many_attempts"] });
+      }
+      if (result.status !== "ok") {
+        throw new ValidationError({ code: ["invalid_code"] });
+      }
+      row = result.row;
     }
-    if (result.status !== "ok") {
-      throw new ValidationError({ code: ["invalid_code"] });
-    }
-    const row = result.row;
+    const claim = async () => (row ? await auth.claimOneTimeCode(email, row.id) : true);
 
     let user = await userProvider.findUserByEmailAddress(email, false);
     let isNewUser = false;
 
     if (user) {
-      if (!(await auth.claimOneTimeCode(email, row.id))) {
+      if (!(await claim())) {
         throw new ValidationError({ code: ["invalid_code"] });
       }
       await userProvider.verifyUser(email);
     } else if (config.emailCode.createUser) {
       const locale = app(Translator).detectLocale(req);
+      // Set when the insert itself failed: the only failure a concurrent
+      // sign-up explains. One in `onUserCreated` is the app's, and fails.
+      let insertFailed = false;
       try {
         // Claimed inside the transaction: a rolled-back `onUserCreated` puts
         // the code back, and of two requests with the same code only the one
         // that deletes the row creates a user.
         user = await userProvider.transaction(async () => {
-          if (!(await auth.claimOneTimeCode(email, row.id))) {
+          if (!(await claim())) {
             throw new CodeAlreadyClaimed();
           }
-          const created = await userProvider.createUser({
-            email,
-            name: typeof name === "string" ? name.trim() : "",
-            emailVerifiedAt: new Date(),
-            locale,
-          });
+          const created = await userProvider
+            .createUser({
+              email,
+              name: typeof name === "string" ? name.trim() : "",
+              emailVerifiedAt: new Date(),
+              locale,
+            })
+            .catch((error: unknown) => {
+              insertFailed = true;
+              throw error;
+            });
           await config.onUserCreated(created, {
             method: "email-code",
             input: withoutCredentials(input.toJSON()),
+            req,
           });
           return created;
         });
@@ -1392,11 +1553,23 @@ export class AuthController extends Controller {
         if (error instanceof CodeAlreadyClaimed) {
           throw new ValidationError({ code: ["invalid_code"] });
         }
-        throw error;
+        // Two requests for a new address at once (a double submit, a retry)
+        // both found no user, and the other one created it first (#1356):
+        // the insert broke the unique email. The user is there now, so this
+        // request signs in as it, as it would have a moment later. Read
+        // again rather than matching the error, which each provider and
+        // driver words its own way. `onUserCreated` ran once, for the winner.
+        if (!insertFailed) throw error;
+        const existing = await userProvider.findUserByEmailAddress(email, false);
+        if (!existing) throw error;
+        if (!(await claim())) {
+          throw new ValidationError({ code: ["invalid_code"] });
+        }
+        user = existing;
       }
     } else {
       // A row for an address with no user, left from when `createUser` was on.
-      await auth.claimOneTimeCode(email, row.id);
+      await claim();
       throw new ValidationError({ code: ["invalid_code"] });
     }
 
@@ -1410,7 +1583,7 @@ export class AuthController extends Controller {
         app(AuthManager).accessTokenCookieOptions(req, session.expiresAt),
       );
 
-    await config.onSignIn(session, req.search.toJSON());
+    await config.onSignIn(session, req.search.toJSON(), { req });
     await notifyAuthenticated(auth.config, { session, isNewUser, method: "email-code", req });
 
     return { session, isNewUser };

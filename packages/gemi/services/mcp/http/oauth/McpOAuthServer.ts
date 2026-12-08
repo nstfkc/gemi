@@ -5,7 +5,7 @@ import { sessionUser } from "../../../../auth/accessToken";
 import type { User } from "../../../../auth/types";
 import { app } from "../../../../foundation/app";
 import { HttpRequest } from "../../../../http/HttpRequest";
-import { clientIp } from "../../../../http/RateLimitMiddleware";
+import { clientAddress } from "../../../../http/RateLimitMiddleware";
 import { bearerToken, type McpCallerResolver, type McpResolution, type McpResolveContext } from "../callers";
 import { overBudget, type Budget } from "../limits";
 import { sign, verify } from "../signedState";
@@ -320,7 +320,7 @@ export class McpOAuthServer implements McpCallerResolver {
   private async register(req: Request): Promise<Response> {
     const registration = this.options.registration || {};
     const retryAfter = await overBudget(
-      `mcp-oauth-register:${clientIp(new HttpRequest(req, {}, "api", `${this.base}/register`))}`,
+      `mcp-oauth-register:${clientAddress(new HttpRequest(req, {}, "api", `${this.base}/register`))}`,
       registration.rateLimit ?? DEFAULT_REGISTRATION_BUDGET,
     );
     if (retryAfter !== null) {
@@ -471,8 +471,11 @@ export class McpOAuthServer implements McpCallerResolver {
    * to the request), and only once.
    */
   private async decide(req: Request): Promise<Response> {
+    // The page is served with `Referrer-Policy: no-referrer`, so Chrome posts it
+    // with `Origin: null`: then `Sec-Fetch-Site`, which only the browser writes, decides.
     const origin = req.headers.get("origin");
-    const sameOrigin = origin !== null ? origin === this.issuer : req.headers.get("sec-fetch-site") === "same-origin";
+    const sameOrigin =
+      origin !== null && origin !== "null" ? origin === this.issuer : req.headers.get("sec-fetch-site") === "same-origin";
     if (!sameOrigin) return htmlError("This decision did not come from this site's consent page.", 403);
     if (!/^application\/x-www-form-urlencoded\s*(;|$)/i.test(req.headers.get("content-type") ?? "")) {
       return htmlError("The decision must be a form post.");

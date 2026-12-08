@@ -1,6 +1,7 @@
 import { Log } from "../facades/Log";
 import { AgentRunError, type AgentRunFailure, type ReasoningEffort } from "./Agent";
-import type { AgentProvider } from "./AgentProvider";
+import type { AgentProvider, ProviderEvent, ProviderRetryInfo } from "./AgentProvider";
+import { type DeepPartial, PartialJsonParser } from "./partialJson";
 import { httpErrorDetail } from "./providers/errors";
 import {
   addUsage,
@@ -14,8 +15,8 @@ import {
   RunAborted,
 } from "./runtime";
 import type { Infer, Schema } from "./Schema";
-import type { AgentError, AgentMessage, FinishReason, Usage } from "./types";
-import { recordUsage } from "./usageMeter";
+import type { AgentError, AgentMessage, FinishReason, ProviderErrorDetail, Usage } from "./types";
+import { eventWithCost, recordStopped } from "./usageMeter";
 
 /**
  * One model call with an output schema: no tools, no loop, no stream to a client.
@@ -247,12 +248,15 @@ async function repairLoop(
       );
     let result: Called<unknown>;
     try {
-      result = await callModel({
-        ...params,
-        messages: base,
-        prompt: note ? [request, note].filter(Boolean).join("\n\n") : request,
-        signal: anySignal(outer, timer?.signal),
-      });
+      result = await callModel(
+        {
+          ...params,
+          messages: base,
+          prompt: note ? [request, note].filter(Boolean).join("\n\n") : request,
+          signal: anySignal(outer, timer?.signal),
+        },
+        attempt,
+      );
     } finally {
       clearTimeout(handle);
     }
@@ -451,6 +455,7 @@ type Called<O> =
 
 async function callModel<O extends Schema<any>>(
   params: GenerateParams<O>,
+  attempt: number,
 ): Promise<Called<Infer<O>>> {
   const prior = params.messages ?? [];
   if (prior.length === 0 && !params.prompt) {
@@ -483,8 +488,10 @@ async function callModel<O extends Schema<any>>(
   let error: AgentError | undefined;
   // The HTTP status and request id of a failed provider response, as an agent
   // run records them on `result().error` (#656). Server-side only.
-  let detail: { status?: number; requestId?: string } = {};
+  let detail: ProviderErrorDetail = {};
   let outputText = "";
+  // Only with `onPartial`: a call without it parses nothing until the end.
+  const partial = params.onPartial ? new PartialJsonParser() : undefined;
 
   try {
     const stream = params.provider.stream({
@@ -499,16 +506,35 @@ async function callModel<O extends Schema<any>>(
       signal: params.signal,
     });
     const iterator = stream[Symbol.asyncIterator]();
+    // The call's usage so far (#1353), billed if it is stopped: its `finish`
+    // is never read then. A `finish` replaces it.
+    let callSoFar: Extract<ProviderEvent, { type: "usage" }> | undefined;
     try {
       for (;;) {
         // Raced, as the agent's step is: a provider that ignores its signal
         // must not be able to hold a stopped call open.
-        const next = await raceAbort(Promise.resolve(iterator.next()), signal);
+        const next = await raceAbort(Promise.resolve(iterator.next()), signal).catch((thrown: unknown) => {
+          if (callSoFar && thrown instanceof RunAborted) {
+            usage = addUsage(usage, eventWithCost(callSoFar, params.provider.model, params.provider).usage);
+            recordStopped(callSoFar, params.provider.model, params.provider);
+            callSoFar = undefined;
+          }
+          throw thrown;
+        });
         if (next.done) break;
         const event = next.value;
         switch (event.type) {
+          case "usage":
+            callSoFar = event;
+            break;
           case "output-delta":
             outputText += event.delta;
+            if (partial) {
+              const closed = partial.push(event.delta);
+              if (partial.changed || closed.length > 0) {
+                notifyPartial(params.onPartial!, partial.snapshot(), { attempt, closed });
+              }
+            }
             break;
           // Kept on the reply for what they are worth to a retry: reasoning
           // carries its item id so a continuation echoes it back and keeps the
@@ -518,15 +544,19 @@ async function callModel<O extends Schema<any>>(
             appendText(reply, "text", event.delta);
             break;
           case "reasoning-delta":
-            appendReasoning(reply, event.id, event.delta);
+            appendReasoning(reply, event.id, event.delta, event.providerMetadata);
             break;
           case "finish":
+            callSoFar = undefined;
             // Usage is taken whatever happened before it; the reason only if
             // nothing already failed. A content filter reports an error and
             // then closes the call with a finish that still bills — the same
             // rule `AgentRunImpl.runStep` follows.
-            usage = addUsage(usage, event.usage);
-            recordUsage(event.model ?? params.provider.model, event.usage);
+            // Priced per model: a fallback chain's finish splits by leg (#1146).
+            if (event.usage) {
+              usage = addUsage(usage, eventWithCost(event, params.provider.model, params.provider).usage);
+              recordStopped(event, params.provider.model, params.provider);
+            }
             if (!error) reason = event.reason;
             break;
           case "error":
@@ -534,7 +564,17 @@ async function callModel<O extends Schema<any>>(
             error = event.error;
             detail = httpErrorDetail(event);
             break;
-          // `tool-call-delta`, `tool-call` and `tool-search` cannot happen:
+          case "retry": {
+            const { type: _type, ...info } = event;
+            try {
+              const done = params.onProviderRetry?.(info);
+              if (done instanceof Promise) done.catch(() => {});
+            } catch {
+              // See `onProviderRetry`.
+            }
+            break;
+          }
+          // `tool-call-delta`, `tool-call`, `tool-call-discard` and `tool-search` cannot happen:
           // no tools were sent.
           // `file-rejected` needs nothing here: the provider already sent the
           // call again without that file, and `generate()` keeps no thread
@@ -592,7 +632,7 @@ async function callModel<O extends Schema<any>>(
   }
 
   if (answered) {
-    reply.content.push({ type: "output", value: output });
+    reply.content.push({ type: "output", value: output, text: outputText });
   } else if (outputText) {
     // The answer that failed, as the model wrote it. A retry continues this
     // transcript, and "your output did not parse" means little to a model that
@@ -615,6 +655,34 @@ async function callModel<O extends Schema<any>>(
     return { ok: true, output: output as Infer<O>, messages, usage, finishReason: reason };
   }
   return { ok: false, error: { ...error!, ...detail }, messages, usage, finishReason: reason };
+}
+
+/**
+ * `onPartial`, kept from touching the call: a throw (or a rejected promise) is
+ * reported and the stream goes on, so a bug in a progress display can never
+ * turn into a failed answer, a retry or a different result. Not awaited: the
+ * stream does not wait for the listener.
+ */
+function notifyPartial(
+  listener: NonNullable<GenerateParams["onPartial"]>,
+  value: unknown,
+  info: GeneratePartialInfo,
+): void {
+  const report = (thrown: unknown) => {
+    const message = `[gemi/ai] generate() onPartial threw: ${thrown instanceof Error ? thrown.message : String(thrown)}`;
+    try {
+      Log.warning(message, { error: thrown });
+    } catch {
+      // No application to resolve a logger from.
+      console.error(message, thrown);
+    }
+  };
+  try {
+    const returned = listener(value, info) as unknown;
+    if (returned instanceof Promise) returned.catch(report);
+  } catch (thrown) {
+    report(thrown);
+  }
 }
 
 function abortError(signal: AbortSignal): AgentError {
@@ -758,6 +826,46 @@ export interface GenerateParams<O extends Schema<any> = Schema<any>, R = Infer<O
    * `result.attemptLog`.
    */
   onAttempt?: (attempt: GenerateAttempt) => void;
+
+  /**
+   * Fires for each failed attempt of a model call that the provider is about
+   * to ask again (#1192), before its backoff wait. These are the provider's
+   * own retries inside one `generate` attempt, not the `attempts` above. Not
+   * awaited; a hook that throws is ignored. See `ProviderRetryInfo`.
+   */
+  onProviderRetry?: (info: ProviderRetryInfo) => void | Promise<void>;
+
+  // --- streaming ------------------------------------------------------------
+
+  /**
+   * Hears the answer while the model writes it (#1149): after each piece of
+   * output that changed the parsed value, the JSON so far, parsed leniently —
+   * open strings, objects and arrays closed; a key with no value yet, a number
+   * with nothing after it and a half-written literal left out. Not validated
+   * against the schema: a field can be missing or still growing.
+   *
+   * `info.attempt` is the attempt the piece belongs to. When it goes up, the
+   * model started over and what the previous attempt showed is not the answer
+   * (the next partial is a fresh document). `info.closed` lists the JSON paths
+   * (`$`, `$.items[3]`, `$["a key"]`) of the arrays and objects this piece
+   * finished, outermost last, so a finished subtree can be used exactly once
+   * without diffing. A call is also made when only `closed` is new.
+   *
+   * It changes nothing about the call: the result, retries, usage and logging
+   * are the same with or without it. It is not awaited, and a throw is logged
+   * (`Log.warning`) and ignored. The value's closed subtrees are shared
+   * between calls: read them, do not mutate them. See `parsePartialJson`.
+   */
+  onPartial?: (partial: DeepPartial<Infer<O>>, info: GeneratePartialInfo) => void;
+}
+
+/** The second argument of `onPartial`. */
+export interface GeneratePartialInfo {
+  /** 1 for the first answer; higher after a retry started over. */
+  attempt: number;
+  /** The JSON paths of the arrays and objects this piece closed, outermost
+   *  last: `$` is the whole answer, then `.key`, `["odd key"]` and `[index]`. */
+  closed: string[];
 }
 
 type MaybePromise<T> = T | Promise<T>;

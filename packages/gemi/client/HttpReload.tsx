@@ -51,7 +51,7 @@ export const HttpReload = () => {
     return null;
   }
   return createPortal(
-    <div className="fixed z-[1000] bottom-0 right-0 p-2">
+    <div className="fixed z-[1000] bottom-0 end-0 p-2">
       <div className="p-2 bg-white text-black rounded-md shadow-md">...</div>
     </div>,
     document.body,

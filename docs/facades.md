@@ -124,6 +124,7 @@ Redirect.external("https://stripe.com/checkout/...");
 - `Lang.locale()` — the active locale for this request (falls back to the default locale outside a request).
 - `Lang.getDefaultLocale()` — the configured default locale.
 - `Lang.getSupportedLocales()` — the configured list of supported locales.
+- `Lang.direction(locale?)` — `"ltr"` or `"rtl"` for the request's locale (or the one given), honouring `translation.directions`.
 - `Lang.setLocale(locale?)` — persists the locale in the `i18n-locale` cookie (validated against supported locales) and returns the resolved locale.
 
 ```typescript
@@ -266,7 +267,29 @@ export default defineLogConfig({
 - **`"json"`** writes `{"orderId":7,"timestamp":"…","level":"error","message":"Payment failed"}`: the metadata keys at the top level, then `timestamp`, `level` and `message`, which win over metadata keys of the same name. Railway and most log platforms parse such lines into structured, filterable fields.
 - **`"text"`** writes `2026-10-11T09:00:00.000Z ERROR Payment failed {"orderId":7}`.
 - An `Error` in the metadata is written with its `name`, `message`, `stack` and `cause`, so `Log.error("Payment failed", { err })` keeps the stack.
-- Inside a request, a console line carries the request's `method` and `path`, never its headers, query string or body. The file sink and `onLogCreated` keep the full request metadata as before.
+- Inside a request, a console line carries the request's `method` and `path`, never its headers, query string or body.
+
+### Request metadata
+
+An entry logged inside a request carries an allow-list of request fields, in the log file and in the entry `onLogCreated` gets: `method`, `path`, `userAgent`, and `requestId` when the request has an `x-request-id` header. The query string, headers and body are left out.
+
+`requestFields` opts into more, and `redactHeaders` names more headers to hide:
+
+```typescript
+// app/config/log.ts
+import { defineLogConfig } from "gemi/services";
+
+export default defineLogConfig({
+  // "url": the full URL, query string included. "headers": the headers as a plain object.
+  requestFields: ["url", "headers"],
+  // Redacted on top of the defaults below. Any case.
+  redactHeaders: ["x-tenant-token"],
+});
+```
+
+- `cookie`, `set-cookie`, `authorization`, `proxy-authorization` and `x-api-key` are always written as `"[redacted]"`; `redactHeaders` adds to that list and cannot shorten it.
+- The request body is never logged.
+- `requestFields` does not change the console sink, which only ever carries `method` and `path`.
 
 ## Meta
 
@@ -274,11 +297,12 @@ export default defineLogConfig({
 
 - `Meta.title(title)` — set the page title.
 - `Meta.description(description)` — set the meta description.
-- `Meta.openGraph(params)` — set Open Graph tags and `twitter:card`. `image` is optional; without one the card is `summary`.
+- `Meta.openGraph(params)` — set Open Graph tags and `twitter:card`. `image` is optional; without one the card is `summary`. `siteName`, `twitterTitle` and `twitterDescription` are rendered only when set; `null` leaves out `twitterImageAlt|Width|Height`.
 - `Meta.htmlAttributes({ lang, dir })` — the `<html>` attributes the layout receives as `htmlAttributes` (default: the request's locale and its direction).
 - `Meta.canonical(url)` — a `<link rel="canonical">`.
 - `Meta.robots(content)` — a `<meta name="robots">`, e.g. `"noindex, nofollow"`.
-- `Meta.alternates([{ hrefLang, href }])` — `<link rel="alternate" hreflang>` for each language the page exists in.
+- `Meta.alternates([{ hrefLang, href } | { type, href }])` — `<link rel="alternate" hreflang>` for each language the page exists in, or `<link rel="alternate" type>` (no `hreflang`) for the page in another format, e.g. `text/markdown`.
+- `Meta.tags([{ name | property, content }])` — extra `<meta>` tags, e.g. a per-site verification token. Calls add up; a client-side navigation replaces them.
 - `Meta.fonts([{ family, src, weight?, style?, stretch?, display?, unicodeRange?, preload? }])` — `@font-face` rules, and `<link rel="preload" as="font">` for the fonts marked `preload` (see [Fonts](./static-views-and-islands.md#fonts)).
 
 ```typescript

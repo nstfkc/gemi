@@ -262,8 +262,8 @@ handler that isn't given one.
 The same middleware works on a view route, and a loader can call `fromRoute(req)`. A refusal
 there renders **the app's `404` view**, the same way a missing record does: a page load answers
 with the refusal's status (404, or 403 with `refuse: "forbidden"`) and `Cache-Control: no-store`,
-and a client navigation gets `is404`, so the client router shows the `404` view instead of
-leaving the previous page up.
+and a client navigation gets the same status with `is404` in its data, so the client router shows
+the `404` view instead of leaving the previous page up.
 
 This holds for every refusal thrown by a view route's middleware or loader, not only a policy's:
 a request breaker whose page answer is a 403 or a 404 (`InsufficientPermissionsError`,
@@ -324,7 +324,7 @@ don't construct them yourself; they are thrown for you by the middleware / facad
 | `NotFoundError` | `404` `{ kind: "not_found", message, status: 404 }` (default message `"Not found"`) | the app's `404` view, under `404` |
 
 A view response is what a view route's middleware or loader gets. A client navigation to a view
-that renders the `404` view this way gets `is404` rather than the status (see
+that renders the `404` view this way gets the same status, with `is404` in its data (see
 [Resource policies](#on-view-routes)). Before this, a refusal rendered its message, or nothing,
 as a plain-text page.
 
@@ -364,7 +364,7 @@ async function update() {
 > An app upgrading from 0.62, where it answered `401`, can keep that while its shipped clients
 > catch up: `InsufficientPermissionsError.apiStatus = 401`, set once at module scope in
 > `app/kernel/Kernel.ts`. It sets API routes. A view route renders the `404` view either way:
-> a full page load under `403`, a `.json` navigation as `is404`. See UPGRADE.md.
+> a full page load and a `.json` navigation both under `403`. See UPGRADE.md.
 
 ## Related
 

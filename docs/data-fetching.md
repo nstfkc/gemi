@@ -145,6 +145,11 @@ const { data } = useQuery("/admin/content/translations", {
   If omitted, `useQuery` inherits the current route's params automatically.
 - `search` becomes the query string. Each distinct search combination is cached
   and revalidated independently.
+- When `params` or `search` change, the query runs again for the new inputs. The
+  cache key is the resolved path plus the search with its keys sorted and
+  `null`/`undefined` ones dropped, so the same inputs are one cache entry
+  whatever object or key order they arrive in, and every component reading
+  them shares it.
 
 The `data` shape and the accepted `search` keys are both inferred from the endpoint,
 so a typo in a param or a wrong field type is a compile error.
@@ -158,6 +163,7 @@ so a typo in a param or a wrong field type is a compile error.
 | `data` | The response body, typed from the endpoint. Non-nullable under suspense (the default); `undefined` until first load with `suspense: false` / `lazy: true`. |
 | `loading` | `true` while a request is in flight. Under suspense (the default) a query never renders without data, so this is `false` in steady state — it flips to `true` during a variant change's pending window: with `keepPreviousData` on, changing `search`/`params` keeps the previous variant's rows rendered and reports the new variant's in-flight fetch here. This is the flag pager UI consumes. With `suspense: false` it is the plain in-flight flag, `true` from the first render until the first load settles. |
 | `error` | Error record if the request failed, otherwise `null`. Under suspense a failure only *throws* (a `QueryError`, into the segment's error boundary) when there is no data to show for the requested variant — a background revalidation that fails while that variant's data is on screen keeps rendering the data and returns the `error` here instead. A variant change whose fetch fails still throws, even though the *previous* variant's rows are on screen during the pending window. With `suspense: false` it is always returned, never thrown. |
+| `isReconnecting` | `true` while the query sits on an error its `retry` policy retries (no answer, a `timeout`, a `5xx`, …), through the retry's own request, until a retry succeeds or the retries run out. Always `false` under suspense. Use it for a "Reconnecting…" hint. |
 | `refetch()` | Force a fresh fetch of the current variant. |
 | `mutate(fn?)` | Optimistically update the cached data (see below), or refetch when called with no argument. |
 | `trigger()` | Kick off the fetch for a `lazy` query. |
@@ -176,7 +182,8 @@ const { data } = useQuery("/feed", {}, {
   keepPreviousData: true,  // keep the previous variant's data on screen while a new one loads (default true)
   refreshInterval: 5000,   // poll every 5s
   retry: 3,                // background retries of a failed query — suspense: false only
-  retryDelay: (n) => 1000 * 2 ** (n - 1), // wait before retry n (default: 1s, 2s, 4s, capped at 30s)
+  retryDelay: (n) => 1000 * 2 ** (n - 1), // wait before retry n (default: 1s, 2s, 4s, capped at 30s, jittered)
+  timeout: 10_000,         // abort a request with no answer after 10s; a retryable failure (default: none)
   revalidateOnFocus: false, // revalidate when the tab comes back to the foreground
   focusThrottleInterval: 5000, // minimum gap between two focus revalidations
   staleTime: 5000,         // how long cached data stays fresh (default 5000ms)
@@ -279,8 +286,11 @@ because sending the same request again gets the same answer. That is what lets
   retry a status the default never does. `failureCount` is 1 after the first
   failure.
 - **`retryDelay`** — the wait before each retry, in ms, or
-  `(failureCount, error) => ms`. The default backs off exponentially: 1s, 2s,
-  4s, … capped at 30s.
+  `(failureCount, error) => ms`. The default backs off exponentially with
+  jitter: each wait is a random point in the upper half of the step — 0.5–1s,
+  1–2s, 2–4s, … capped at 30s — so tabs that failed together (a server blip
+  hits every open tab at once) do not all retry in the same instant. A
+  `retryDelay` you set is used exactly, without jitter.
 - **`Retry-After`** — when the failed response carries one (a `429` or `503`),
   the retry waits exactly that long, whatever `retryDelay` says. It is also on
   the error, in ms, as `error.retryAfter`. The retry still counts toward
@@ -302,6 +312,26 @@ useQuery("/jobs/:id", { params: { id } }, {
     (isRetryableQueryError(error) && n <= 3),
   retryDelay: 2000,
 });
+```
+
+**`timeout`** (unset by default) is how long a request may wait for its
+answer, headers and body, in ms. On a weak network a request can hang with no
+answer at all, and without a timeout it never fails, so `retry` never runs.
+Past the timeout the request is aborted and fails with a `RequestTimeoutError`
+(`name: "TimeoutError"`, `url`, `timeout`), which counts as a network failure:
+`isRetryableQueryError` is `true` for it and `retry` retries it. When several
+mounted readers of the same query and `search` set a timeout, the smallest
+applies, also to a request already on the wire (counted from when that reader
+renders); a reader without one never removes another's. `isReconnecting`
+reports the retries:
+
+```tsx
+const { data, isReconnecting } = useQuery("/inbox", {}, {
+  suspense: false,
+  timeout: 8_000,
+  retry: true,
+});
+// {isReconnecting && <p>Reconnecting…</p>}
 ```
 
 A run of retries ends at the first success. Unmounting every reader of the
@@ -348,7 +378,8 @@ init(RootLayout, { queryConfig });
 Pass the same value to both, so the server render and hydration agree.
 
 Accepted keys: `suspense`, `staleTime`, `keepPreviousData`, `retry`,
-`retryDelay`, `refreshInterval`, `revalidateOnFocus`, `focusThrottleInterval`
+`retryDelay`, `timeout`, `mutationTimeout` (the default `timeout` of
+mutations), `refreshInterval`, `revalidateOnFocus`, `focusThrottleInterval`
 (and the deprecated `retryIntervalOnError`). `lazy`, `fallbackData` and
 `refetchUntil` are call-site only. `useUser()` ignores these and reads
 `queryConfig.user` instead — see Authentication.
@@ -385,6 +416,88 @@ nothing to update optimistically, so it falls through to a refetch rather than d
 nothing.
 
 To update a query from **outside** the component that owns it, use `useMutate`.
+
+## Several queries at once: `useMultipleQuery`
+
+A component that reads more than one query uses `useMultipleQuery` instead of
+several `useQuery` calls. Each key takes the arguments `useQuery` takes, as a
+tuple `[path, options?, config?]`:
+
+```tsx
+import { useMultipleQuery } from "gemi/client";
+
+function ProductPage({ categoryId }: { categoryId: number }) {
+  const { data, loading, error, mutate, refetch } = useMultipleQuery({
+    products: ["/products", { search: { sort: "price" } }],
+    category: ["/categories/:categoryId", { params: { categoryId } }],
+    stock: ["/stock", {}, { refetchUntil: (s) => (s.syncing ? 2000 : 0) }],
+  });
+
+  data.products; // typed from GET /products
+  data.category; // typed from GET /categories/:categoryId
+}
+```
+
+Why not n `useQuery` calls: a suspending `useQuery` throws before the next one
+runs, so n of them fetch **one after the other** and render about 2n + 1 times. With
+`suspense: false` they fetch in parallel but render once per answer. `useMultipleQuery`
+sends every request in the same render and commits all keys together:
+
+| n queries | `useQuery` × n | `useMultipleQuery` |
+|---|---|---|
+| suspense (default) | 2n + 1 renders, requests in sequence | 3 renders, requests in parallel |
+| `suspense: false` | n + 1 renders | 2 renders |
+
+(3 under suspense is what a single `useQuery` takes too: the suspended attempt,
+React's prerender of the suspended tree, and the commit.)
+
+What it returns:
+
+| Field | Value |
+|---|---|
+| `data` | `{ [key]: data }`, each typed from its route. Non-nullable for a key that suspends, `T \| undefined` for one that doesn't. |
+| `loading` | `true` while at least one key is loading (including a key whose `params`/`search` changed and is loading behind its previous data). |
+| `loadingByKey` | `{ [key]: boolean }`, each key's own loading flag: show one key's spinner apart from the others without a second hook. |
+| `error` | `{ [key]: error \| null }`. Under suspense a key's error throws to the error boundary instead, as with `useQuery`. |
+| `mutate` | `{ [key]: mutate }`, `useQuery`'s `mutate` for that key. |
+| `refetch` | `{ [key]: () => void }`. |
+
+How it behaves:
+
+- **Same cache as `useQuery`.** A key and a `useQuery` of the same path, params and
+  search share one request and one cached value, and `mutate`, `useMutate`,
+  `updates` and `useSetQueryData` reach both.
+- **Under suspense** every key without data starts its request in the render, and
+  the component suspends once until all of them answered (or one failed: its error
+  goes to the boundary).
+- **With `suspense: false`** the answers of keys loading for the first time are
+  held back until every such key answered, then all of them commit together. After
+  that, each key's updates (a `mutate`, a revalidation, a poll) render as they land.
+  Their requests start in the render too, never waiting for the commit: next to
+  suspending keys they go out in the same round.
+- **Mixing suspending and non-suspending reads** (one key on a spinner, the rest
+  behind the segment's `Loading`): either one call with per-key `suspense`, or two
+  hooks with the **`suspense: false` hook first**. A suspending hook throws before
+  the next hook runs, so a non-suspending hook after it only starts once the
+  suspending reads answered: two request rounds on a cold load.
+- **Config:** a key's third element is its `useQuery` config; a second argument
+  applies config to every key (`useMultipleQuery(queries, { suspense: false })`).
+  Resolution is key config → second argument → app `queryConfig` → defaults.
+  `lazy` is not accepted: a query fetched on `trigger()` doesn't load with the
+  others, so give it its own `useQuery`.
+- **Changing args:** when a key's `params` or `search` change, only that key
+  refetches. With `keepPreviousData` (the default) it keeps showing its previous
+  data meanwhile, with `loading: true`. Keys can be added or removed between
+  renders.
+- **SSR:** prefetched data (`Query.prefetch`) is read per key exactly like
+  `useQuery`; a suspense key without it logs the same missing-prefetch warning. On a
+  streaming render a `suspense: false` key without prefetched data starts its
+  request in the request's store (as does a `suspense: false` `useQuery`) and
+  renders loading; its answer streams into the client cache, so the browser
+  doesn't fetch it again.
+- **A query that depends on another's answer** can't be a key of the same call:
+  every key is read in the same render. Read it in a child component that gets the
+  first answer as a prop, or in its own `useQuery`.
 
 ## Paged lists: `useInfiniteQuery`
 
@@ -499,6 +612,49 @@ import { Query } from "gemi/facades";
   it. If it resolves before the render needs it, the data ships in the document
   payload; otherwise it streams in behind the shell.
 
+### Data the handler already has: `Query.prefill`
+
+`Query.instant` and `Query.prefetch` run the route's handler. When the view
+handler has already resolved the data itself, for example an app that renders a
+page from a declarative description and runs each declared query under its own
+access rules, `Query.prefill(path, options, data)` hands it to the page under
+the query's key, and the route is not run:
+
+```typescript
+import { Query } from "gemi/facades";
+
+"/:collection": this.view("Collection", async (req) => {
+  const { collection } = req.params;
+  const search = { sort: "title", limit: 10 };
+  // Resolved here, as this request's user.
+  const records = await listRecords(collection, search);
+
+  Query.prefill("/records/:collection", { params: { collection }, search }, records);
+  return {};
+}),
+```
+
+```tsx
+// Same key, same cache entry: rendered on the server, hydrated, no request.
+const { data: records } = useQuery("/records/:collection", {
+  params: { collection },
+  search: { limit: 10, sort: "title" },
+});
+```
+
+- The key is the path with its `params` applied, plus the `search`. Search keys
+  are sorted and `null`/`undefined` ones dropped on both sides, so the order
+  they are written in does not matter.
+- `data` is typed as the route's answer. The route still has to exist: it is
+  what the client calls when the query refetches, when it is invalidated, and
+  when its `params` or `search` change to a key that was not prefilled.
+- The data lives in the request it was prefilled in, and nowhere else: another
+  request never sees it. Check access before you prefill, as the route does for
+  its own answer.
+- The first registration of a key wins. A key already prefetched or prefilled
+  in the request is left as it is.
+- Like `Query.prefetch`, it cannot be called from an API request.
+
 #### Avoiding server waterfalls
 
 `Query.prefetch` is a performance tool, not a requirement. The streaming render
@@ -583,7 +739,7 @@ These hooks return:
 
 | field | description |
 | --- | --- |
-| `trigger(input?, call?)` | Fire the request. `input` may be a typed JSON body or a `FormData`; `call` is `{ onSuccess?, onError? }` for this call alone (see [Several requests at once](#several-requests-at-once-concurrency)). Resolves to the response body, or `undefined` when there is none (see below). A failed request does not reject. |
+| `trigger(input?, call?)` | Fire the request. `input` may be a typed JSON body or a `FormData`; `call` is `{ params?, onSuccess?, onError? }` for this call alone (see [Route params per call](#route-params-per-call) and [Several requests at once](#several-requests-at-once-concurrency)). Resolves to the response body, or `undefined` when there is none (see below). A failed request does not reject. |
 | `trigger.formData(fd)` | Convenience for submitting a `FormData`. |
 | `data` | The response body after success. |
 | `error` | A `MutationError` on failure (see below). |
@@ -594,9 +750,53 @@ These hooks return:
 
 Options mirror the query hooks — `{ params, search }` in the second argument (e.g.
 `usePatch("/todos/:id", { params: { id } })`), and a config object (`onSuccess`,
-`onError`, `onCanceled`, `autoInvalidate`, `concurrency`, `updates`) in the third.
+`onError`, `onCanceled`, `autoInvalidate`, `concurrency`, `updates`, `invalidates`, `timeout`) in the third.
+`timeout` (ms, default `queryConfig.mutationTimeout`, otherwise none) aborts a
+request with no answer in time; `onError` and `error` get a
+`RequestTimeoutError`. A mutation is never sent again on its own. `<Form>`
+takes the same `timeout` prop.
 `updates` writes the answer into other queries without a refetch; see
 [Writing a mutation's answer into a query](#writing-a-mutations-answer-into-a-query-updates).
+
+### Route params per call
+
+The hook's `params` are fixed when it is created. When the item is picked at
+click time, such as a button on each row of a list, pass the params to `trigger`
+instead:
+
+```tsx
+import { usePost } from "gemi/client";
+
+function ProductList({ storeId, products }) {
+  const { trigger } = usePost(
+    "/stores/:storeId/products/:productId/pictures",
+    { params: { storeId } },
+    { concurrency: "parallel", invalidates: ["/products/:productId"] },
+  );
+
+  return products.map((product) => (
+    <button
+      key={product.id}
+      onClick={() => trigger({ prompt: "on a table" }, { params: { productId: product.id } })}
+    >
+      Draw a picture of {product.name}
+    </button>
+  ));
+}
+```
+
+- The call's `params` are merged over the hook's, which are merged over the
+  current route's: the call wins, and the params it doesn't name come from the
+  hook. They apply to that call only; the next call starts from the hook's again.
+- They are typed from the route: only its param names compile.
+- They also fill `:param` segments in that call's `invalidates` keys and
+  `updates` paths, so the queries refreshed are the ones for the item the call
+  was about.
+- `loading`, `error` and `data` are still per hook. Use `concurrency: "parallel"`
+  when calls for different items may overlap, so each one resolves its own
+  answer; in the default latest-wins mode a newer call for another item
+  supersedes the older one.
+- `useUpload`'s `trigger(file, { params })` takes them too.
 
 ### What `trigger` resolves to
 
@@ -607,6 +807,10 @@ Options mirror the query hooks — `{ params, search }` in the second argument (
   `error`, exactly as before;
 - a `cancel()`;
 - a request superseded by a newer `trigger` from the same hook.
+
+`useMutation` and `useUpload` declare that type. `usePost`, `usePut`, `usePatch` and `useDelete`
+declare `Promise<T>`, with `T` the route's answer, so TypeScript doesn't force the check on them;
+their `trigger` still resolves `undefined` in the cases above.
 
 A failed request does not reject, so `onClick={() => trigger()}` and `<Form>` never produce an
 unhandled rejection. Narrow the result before reading from it:
@@ -825,7 +1029,7 @@ function Avatar() {
 }
 ```
 
-It returns `state`, a `progress` number (0–1), `trigger(fileListOrFile)`, and
+It returns `state`, a `progress` number (0–1), `trigger(fileListOrFile, { params }?)`, and
 `cancel()`. `state` is `"uploading"` from the moment `trigger` is called, `"done"`
 once the upload succeeds, `"error"` when it fails, and back to `"idle"` after a
 `cancel()`. `progress` stays put when the browser cannot tell the upload's size.
@@ -864,6 +1068,79 @@ They are plain async functions, not hooks, so you can call them from an event ha
 - **Loading:** the request code loads on the first call, so a route that never downloads a file does not carry it. If that chunk cannot be loaded the call rejects with the load error.
 
 The paths come from the `FileRPC` interface, which `gemi.d.ts` fills in from your `ApiRouter` (`CreateFileRPC` from `gemi/http`). While it is empty, for example in a package without the app's types, any path compiles.
+
+## Saying what a mutation changes: `invalidates`
+
+A mutation can name the queries it makes out of date. Every mounted `useQuery`
+(and `useMultipleQuery`, `useInfiniteQuery`) reading one refetches when the
+mutation succeeds, with no `mutate()` or `refetch()` at the call site:
+
+```tsx
+import { usePost } from "gemi/client";
+
+const { trigger } = usePost(
+  "/records/:collection",
+  { params: { collection: "posts" } },
+  { invalidates: ["/records/:collection", "/setup-progress"] },
+);
+```
+
+`invalidates` is accepted by `useMutation`, `usePost`/`usePut`/`usePatch`/
+`useDelete` and `useUpload`. A key is one of:
+
+| Key | Matches |
+| --- | --- |
+| `"/records/posts"` | every search variant of that path |
+| `"/records/posts?status=draft"` | that one variant |
+| `"/records/*"` | every query whose path starts with `/records/` |
+
+- `:param` segments are filled from the call's `params`, the mutation's and the route's,
+  so `"/records/:collection"` above is `"/records/posts"`.
+- A matching query that is on screen refetches now, in the background: its data
+  stays on screen until the new answer lands. One that is cached but not
+  mounted is marked stale and refetches the next time it is read, even under
+  `staleTime: Infinity`.
+- A query matched by several keys refetches once.
+- Nothing is invalidated when the mutation fails.
+
+### From the server: `Query.invalidate`
+
+The handler often knows better than the caller what it wrote. `Query.invalidate`
+names the keys in the answer, and the mutation hook that made the request
+honours them, together with its own `invalidates`:
+
+```typescript
+import { Query } from "gemi/facades";
+
+async create(req: HttpRequest<{ title: string }, { collection: string }>) {
+  const record = await saveRecord(req.params.collection, await req.input());
+  // Computed from what was written.
+  Query.invalidate(`/records/${req.params.collection}`, "/setup-progress");
+  return record;
+}
+```
+
+- The keys have the same three forms, with the params already applied (the
+  server does not know the client's route).
+- They travel in the `x-gemi-invalidate` response header. Calls add up, and the
+  header is honoured whatever the status, since the handler names what it
+  changed before it answers.
+- Only the tab that made the request sees the header. To refresh other tabs or
+  users, use a `live` query or [broadcasting](./broadcasting.md).
+
+### From anywhere on the client: `useInvalidate`
+
+For a change that did not come from a mutation hook, such as an event on a
+stream or a chat turn that wrote data:
+
+```tsx
+import { useInvalidate } from "gemi/client";
+
+const invalidate = useInvalidate();
+
+// Later, in a handler or an effect:
+invalidate("/setup-progress", "/records/*");
+```
 
 ## Updating queries from elsewhere: `useMutate`
 

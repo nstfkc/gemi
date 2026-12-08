@@ -12,7 +12,7 @@ import { LoggingRouter } from "../logging/LoggingRouter";
 import { MiddlewareRegistry } from "../middleware/MiddlewareRegistry";
 import { apiRouteConfigDefaults, type ApiRouteConfig } from "./config";
 import { createFlatApiRoutes, type FlatApiRoutes } from "./createFlatApiRoutes";
-import { ViewRouteDispatcher } from "./ViewRouteDispatcher";
+import { isReservedAssetPath, ViewRouteDispatcher } from "./ViewRouteDispatcher";
 import { Translator } from "../../i18n/Translator";
 import { app } from "../../foundation/app";
 import { markModelOriginated } from "../../http/modelOriginated";
@@ -21,9 +21,11 @@ import { clientIp } from "../../http/RateLimitMiddleware";
 import { ormContext } from "../../orm/context";
 import { Log } from "../../facades/Log";
 import { isPolicyDeniedError, isRecordNotFoundError } from "../../orm/errors";
-import { apiPath } from "./apiPath";
+import { decodePathParams } from "../../utils/apiUrl";
+import { apiPath, isApiPath } from "./apiPath";
 import { notFoundResponse } from "./notFound";
 import { policyDeniedResponse } from "./policyDenied";
+import { type NormalizedCorsPolicy, isPreflight, preflightResponse, withCorsPolicy } from "../../http/corsPolicy";
 
 class DebugRouter extends ApiRouter {
   routes = {
@@ -332,21 +334,94 @@ export function isDevelopmentServer() {
   return process.env.NODE_ENV === "development";
 }
 
+/**
+ * An `unprefixedRouter` path that would never be reached, or would take a
+ * path gemi serves, fails the boot: `/api` goes to the prefixed api,
+ * `/assets` is the client build's and `/__gemi__` is gemi's own (#1426).
+ */
+function assertUnprefixedPaths(paths: string[]) {
+  const bad = paths.filter((path) => isApiPath(path) || isReservedAssetPath(path) || path === "/__gemi__" || path.startsWith("/__gemi__/"));
+  if (bad.length > 0) {
+    throw new Error(
+      `unprefixedRouter path${bad.length > 1 ? "s" : ""} ${bad.map((path) => `"${path}"`).join(", ")} ` +
+        `cannot be served outside /api: /api is the prefixed api's, /assets the client build's and /__gemi__ gemi's own. ` +
+        `Move ${bad.length > 1 ? "them" : "it"} to rootRouter, or to another path.`,
+    );
+  }
+}
+
+/**
+ * A HEAD to a GET route runs the GET route, answered without its body, as
+ * HTTP has it: probes, link checkers and agents test an address with HEAD
+ * before they use it (#1447).
+ */
+function answerHeadWithGet(flatRoutes: FlatApiRoutes) {
+  for (const methods of Object.values(flatRoutes)) {
+    if (methods.GET && !methods.HEAD) methods.HEAD = methods.GET;
+  }
+}
+
+/** The first route of `flatRoutes` that matches `routePath`, and its decoded params. */
+function matchApiRoute(flatRoutes: FlatApiRoutes, routePath: string) {
+  let params: Record<string, any> = {};
+  let path: string;
+  for (const [_path] of Object.entries(flatRoutes)) {
+    try {
+      const pattern = new URLPattern({ pathname: _path });
+      const match = pattern.exec({ pathname: routePath });
+      if (match) {
+        const decoded = decodePathParams(match.pathname.groups);
+        // The first matching route owns the request, even if its captures are malformed.
+        if (!decoded) break;
+        path = _path;
+        params = decoded;
+        break;
+      }
+    } catch (err) {
+      console.error(err);
+      // Do something
+    }
+  }
+  return { params, path };
+}
+
 export class ApiRouteDispatcher {
   static token = "router.api";
 
   flatRoutes: FlatApiRoutes = {};
 
+  /**
+   * The `unprefixedRouter`'s routes (#1426), served at their own path outside
+   * `/api` by a dispatcher of their own with this one's hooks. `null` without
+   * one, and on that dispatcher itself.
+   */
+  readonly unprefixed: ApiRouteDispatcher | null = null;
+
   private readonly onRequestStart: NonNullable<ApiRouteConfig["onRequestStart"]>;
   private readonly onRequestEnd: NonNullable<ApiRouteConfig["onRequestEnd"]>;
   private readonly onRequestFail: NonNullable<ApiRouteConfig["onRequestFail"]>;
 
-  constructor(config: ApiRouteConfig) {
+  constructor(config: ApiRouteConfig, options: { unprefixed?: boolean } = {}) {
     const defaults = apiRouteConfigDefaults();
 
     this.onRequestStart = config.onRequestStart ?? defaults.onRequestStart;
     this.onRequestEnd = config.onRequestEnd ?? defaults.onRequestEnd;
     this.onRequestFail = config.onRequestFail ?? defaults.onRequestFail;
+
+    if (options.unprefixed) {
+      // The app's routes alone: gemi's own (`/auth`, `/__gemi__`) stay under `/api`.
+      this.flatRoutes = createFlatApiRoutes({ "/": config.rootRouter });
+      assertUnprefixedPaths(Object.keys(this.flatRoutes));
+      answerHeadWithGet(this.flatRoutes);
+      return;
+    }
+
+    if (config.unprefixedRouter) {
+      this.unprefixed = new ApiRouteDispatcher(
+        { ...config, rootRouter: config.unprefixedRouter, unprefixedRouter: undefined },
+        { unprefixed: true },
+      );
+    }
 
     this.flatRoutes = createFlatApiRoutes({
       "/": config.rootRouter,
@@ -362,29 +437,36 @@ export class ApiRouteDispatcher {
           }
         : {}),
     });
+    answerHeadWithGet(this.flatRoutes);
   }
 
   public getRouteHandlerAndParams(req: Request) {
-    const url = new URL(req.url);
+    return matchApiRoute(this.flatRoutes, apiPath(new URL(req.url).pathname));
+  }
 
-    const routePath = apiPath(url.pathname);
+  /**
+   * Whether `pathname`, outside `/api`, is a path of `unprefixedRouter`'s
+   * routes, so the api answers it rather than the views (#1426). Any method:
+   * the path is the api's, and a method it does not declare answers 405.
+   */
+  public servesUnprefixed(pathname: string): boolean {
+    return Boolean(
+      this.unprefixed && !isApiPath(pathname) && matchApiRoute(this.unprefixed.flatRoutes, pathname).path,
+    );
+  }
 
-    let params: Record<string, any> = {};
-    let path: string;
-    for (const [_path] of Object.entries(this.flatRoutes)) {
-      try {
-        const pattern = new URLPattern({ pathname: _path });
-        if (pattern.test({ pathname: routePath })) {
-          path = _path;
-          params = pattern.exec({ pathname: routePath })?.pathname.groups!;
-          break;
-        }
-      } catch (err) {
-        console.error(err);
-        // Do something
-      }
+  /**
+   * Hands `onRequestFail` an error a route caught and answered itself, so the
+   * app's error reporting sees it as it sees a handler's throw. `McpEndpoint`
+   * answers a tool's failure as an MCP result rather than a 500 (#1428). A
+   * hook that throws or rejects is logged; it never changes the response.
+   */
+  reportFailure(req: HttpRequest, err: unknown) {
+    try {
+      Promise.resolve(this.onRequestFail(req, err)).catch((hookErr) => console.error(hookErr));
+    } catch (hookErr) {
+      console.error(hookErr);
     }
-    return { params, path };
   }
 
   async runRouteMiddleware(path: string, httpRequest: HttpRequest) {
@@ -547,11 +629,62 @@ export class ApiRouteDispatcher {
 
     const routeHandler = this.flatRoutes[path];
 
-    if (!routeHandler || !routeHandler[req.method]) {
+    // A preflight for a path whose routes declare a CORS policy (#913) is
+    // answered from the policy alone: no middleware, no hooks, as a preflight
+    // carries no credentials. A path without one keeps the plain 204.
+    if (routeHandler && isPreflight(req)) {
+      const policies: Record<string, NormalizedCorsPolicy | undefined> = {};
+      for (const [method, route] of Object.entries(routeHandler)) {
+        if (method !== "OPTIONS") policies[method] = route.cors;
+      }
+      if (Object.values(policies).some(Boolean)) {
+        return preflightResponse(req, policies);
+      }
+    }
+
+    // A declared path is this dispatcher's for every method, so one its routes
+    // do not declare is a 405 with what they do, under `/api` as outside it
+    // (#1426, #1447). A route that only answers 405 itself (an MCP mount's
+    // GET, HEAD and DELETE) is not in it, so both 405s agree (#1453). A path
+    // with no route is the 404 below.
+    if (routeHandler && !routeHandler[req.method]) {
+      const allow = Object.entries(routeHandler)
+        .filter(([method, route]) => method !== "OPTIONS" && !route.refuses)
+        .map(([method]) => method);
+      return new Response(null, {
+        status: 405,
+        headers: { Allow: allow.join(", "), "Cache-Control": "no-store" },
+      });
+    }
+
+    if (!routeHandler) {
       return new Response(JSON.stringify({ error: refusal("not_found", "Not found", 404) }), {
         status: 404,
       });
     }
+
+    const cors = routeHandler[req.method].cors;
+    let response = await this.dispatchRoute(req, params, path, carried);
+    // The GET route a HEAD ran (see `answerHeadWithGet`): its status and
+    // headers, no body. Bun.serve would drop it; an in-process caller of
+    // `App.fetch` must not get it either.
+    if (req.method === "HEAD" && response.body) {
+      void response.body.cancel().catch(() => {});
+      response = new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }
+    // Every answer the route gives — the handler's, a middleware's refusal,
+    // a policy denial, a 404 for a missing record — carries the policy's
+    // headers, so the browser shows the status instead of a CORS failure.
+    return cors ? withCorsPolicy(response, cors, req) : response;
+  }
+
+  private async dispatchRoute(
+    req: Request,
+    params: Record<string, any>,
+    path: string,
+    carried?: CarriedContext | null,
+  ): Promise<Response> {
+    const routeHandler = this.flatRoutes[path];
 
     const httpRequest = new HttpRequest(req, params, "api", path);
     if (!this.isFrameworkRoute(path)) {
@@ -576,7 +709,10 @@ export class ApiRouteDispatcher {
 
         ctx.setRequest(httpRequest);
         // Before the route's middleware, whose own `body-limit` replaces it.
-        app(MiddlewareRegistry).applyDefaultBodyLimit(req);
+        app(MiddlewareRegistry).applyDefaultBodyLimit(
+          req,
+          routeHandler[req.method].bodyLimitDefault,
+        );
         const middlewareResponse = await this.runRouteMiddleware(path, httpRequest);
 
         if (middlewareResponse instanceof Response) {

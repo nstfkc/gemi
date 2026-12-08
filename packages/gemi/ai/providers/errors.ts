@@ -1,4 +1,4 @@
-import type { AgentError } from "../types";
+import type { AgentError, ProviderErrorDetail, ToolArgumentsTooLong } from "../types";
 
 /**
  * A non-2xx response, carried as an exception so the retry loop and
@@ -41,6 +41,73 @@ export class ProviderTimeoutError extends Error {
   }
 }
 
+/**
+ * A streamed answer that started and then sent nothing, not even a keepalive,
+ * for `streamIdleTimeoutMs` (#1167). A `ProviderTimeoutError`, so it reads the
+ * same everywhere: retryable `provider_error`, never an abort. The attempt was
+ * aborted, so its connection is released.
+ */
+export class ProviderStreamIdleError extends ProviderTimeoutError {
+  constructor(timeoutMs: number) {
+    super(timeoutMs);
+    this.name = "ProviderStreamIdleError";
+    this.message = `Provider stream sent nothing for ${timeoutMs}ms (streamIdleTimeoutMs)`;
+  }
+}
+
+/**
+ * A streamed answer still going after `streamMaxDurationMs` (#1169): the one
+ * bound a stream that keeps trickling cannot get around, because no chunk
+ * resets it. A `ProviderTimeoutError`, so it is a retryable `provider_error`
+ * and never an abort. The attempt was aborted, so its connection is released.
+ */
+export class ProviderStreamDurationError extends ProviderTimeoutError {
+  constructor(timeoutMs: number) {
+    super(timeoutMs);
+    this.name = "ProviderStreamDurationError";
+    this.message = `Provider stream was still going after ${timeoutMs}ms (streamMaxDurationMs)`;
+  }
+}
+
+/**
+ * One tool call streamed more argument text than `maxToolArgumentChars`
+ * without finishing (#1169), which is what a degenerate generation inside the
+ * arguments looks like. Retryable: the call never completed and never ran, so
+ * asking again costs a request, and the next sample usually ends normally.
+ */
+export class ProviderToolArgumentsTooLongError extends Error {
+  readonly limit: number;
+  /** The cut call (#1259), carried onto the provider's `error` event. */
+  readonly detail: ToolArgumentsTooLong;
+
+  constructor(limit: number, toolName: string, toolCallId = "", chars = limit + 1) {
+    super(
+      `Provider streamed more than ${limit} characters of arguments for "${toolName}" without finishing the call (maxToolArgumentChars)`,
+    );
+    this.name = "ProviderToolArgumentsTooLongError";
+    this.limit = limit;
+    this.detail = { tool: toolName, toolCallId, limit, chars };
+  }
+}
+
+/**
+ * One tool call's arguments ran into more white space outside strings than
+ * `maxToolArgumentWhitespace` (#1334) before they were whole JSON: the model
+ * stopped writing the call and kept streaming spaces and line breaks, an
+ * event every fraction of a second, which no idle limit catches. A cut call
+ * like `ProviderToolArgumentsTooLongError` (the same retries, the same
+ * `toolArgumentsTooLong` on the error event), with `whitespace` on its detail
+ * and a message that names the cause.
+ */
+export class ProviderToolArgumentsRunawayError extends ProviderToolArgumentsTooLongError {
+  constructor(limit: number, toolName: string, toolCallId: string, chars: number, whitespace: number) {
+    super(limit, toolName, toolCallId, chars);
+    this.name = "ProviderToolArgumentsRunawayError";
+    this.message = `Provider streamed more than ${limit} characters of white space in the arguments for "${toolName}" before they were whole JSON (maxToolArgumentWhitespace)`;
+    this.detail.whitespace = whitespace;
+  }
+}
+
 function describeBody(body: unknown): string {
   const detail = errorBody(body);
   if (detail?.message) return detail.message;
@@ -65,20 +132,61 @@ function errorBody(body: unknown): OpenAIErrorBody | null {
 }
 
 /**
- * The HTTP status and request id of a provider failure, read off what was
- * thrown — server-side detail for `AgentRunResult.error`, never for a frame.
+ * The HTTP status, request id and error body detail of a provider failure,
+ * read off what was thrown or off an `error` event — server-side detail for
+ * `AgentRunResult.error`, never for a frame.
  *
  * By shape rather than by `instanceof ProviderHttpError`, so a custom provider
  * whose SDK throws its own error class with a `status` gets the same detail.
  * A `status` outside 100–599 is not an HTTP status and is ignored.
+ *
+ * `providerType`, `providerCode` and `providerParam` (#1302) are taken as set
+ * on the object (an `error` event carries them that way), and otherwise read
+ * from a `body` in the provider's error shape, as `ProviderHttpError` has.
  */
-export function httpErrorDetail(error: unknown): { status?: number; requestId?: string } {
+export function httpErrorDetail(error: unknown): ProviderErrorDetail {
   if (!error || typeof error !== "object") return {};
-  const { status, requestId } = error as { status?: unknown; requestId?: unknown };
+  const e = error as {
+    status?: unknown;
+    requestId?: unknown;
+    providerType?: unknown;
+    providerCode?: unknown;
+    providerParam?: unknown;
+    body?: unknown;
+  };
+  const { status, requestId } = e;
+  const body = streamErrorDetail(e.body);
+  const providerType = nonEmpty(e.providerType) ?? body.providerType;
+  const providerCode = nonEmpty(e.providerCode) ?? body.providerCode;
+  const providerParam = nonEmpty(e.providerParam) ?? body.providerParam;
   return {
     ...(typeof status === "number" && status >= 100 && status <= 599 ? { status } : {}),
     ...(typeof requestId === "string" && requestId ? { requestId } : {}),
+    ...(providerType ? { providerType } : {}),
+    ...(providerCode ? { providerCode } : {}),
+    ...(providerParam ? { providerParam } : {}),
   };
+}
+
+/**
+ * The `type`, `code` and `param` of a provider's error object: a response
+ * body, or one it streamed (Anthropic's `error` frame, the Responses API's
+ * `response.failed`), for the `error` event that reports it.
+ */
+export function streamErrorDetail(raw: unknown): ProviderErrorDetail {
+  const body = errorBody(raw);
+  const providerType = nonEmpty(body?.type);
+  const providerCode = nonEmpty(body?.code);
+  const providerParam = nonEmpty(body?.param);
+  return {
+    ...(providerType ? { providerType } : {}),
+    ...(providerCode ? { providerCode } : {}),
+    ...(providerParam ? { providerParam } : {}),
+  };
+}
+
+function nonEmpty(value: unknown): string | undefined {
+  return typeof value === "string" && value ? value : undefined;
 }
 
 /**
@@ -92,7 +200,7 @@ export function httpErrorDetail(error: unknown): { status?: number; requestId?: 
  * again next time.
  */
 export function normalizeProviderError(error: unknown): AgentError {
-  if (error instanceof ProviderTimeoutError) {
+  if (error instanceof ProviderTimeoutError || error instanceof ProviderToolArgumentsTooLongError) {
     return { code: "provider_error", message: error.message, retryable: true };
   }
 
@@ -194,7 +302,12 @@ function isContextLength(haystack: string): boolean {
     haystack.includes("context_length_exceeded") ||
     haystack.includes("maximum context length") ||
     haystack.includes("context window") ||
-    haystack.includes("reduce the length")
+    haystack.includes("reduce the length") ||
+    // Anthropic: 400 "prompt is too long: 1050000 tokens > 1000000 maximum",
+    // and 413 `request_too_large` for a body over the byte limit. Neither
+    // works on a retry; both want a shorter history.
+    haystack.includes("prompt is too long") ||
+    haystack.includes("request_too_large")
   );
 }
 

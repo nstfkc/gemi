@@ -3,6 +3,7 @@ import type { ParseTranslationParams, Prettify } from "../utils/type";
 import type { JSX } from "react";
 import { parseTranslation } from "../utils/parseTranslation";
 import { useRouteData } from "./useRouteData";
+import { pageDirection } from "./IslandI18nContext";
 
 type Parser<T extends Record<string, string>> = Prettify<
   {
@@ -32,7 +33,9 @@ export function useTranslator<T extends keyof I18nDictionary>(component: T) {
     try {
       const translations = i18n.dictionary[i18n.currentLocale][component];
       const [params = {}] = args;
-      return parseTranslation(translations[key as any], params);
+      return parseTranslation(translations[key as any], params, {
+        dir: pageDirection(i18n, i18n.currentLocale),
+      });
     } catch (err) {
       console.error(
         `Unresolved translation Component:${component} key:${String(key)}`,

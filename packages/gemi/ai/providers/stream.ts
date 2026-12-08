@@ -1,5 +1,6 @@
 import type { ProviderEvent } from "../AgentProvider";
 import type { FinishReason, Usage } from "../types";
+import { streamErrorDetail } from "./errors";
 
 /**
  * The Responses SSE stream to `ProviderEvent`.
@@ -89,6 +90,9 @@ type ParseOptions = {
    * final answer in the other, and only the caller knows which it asked for.
    */
   structuredOutput?: boolean;
+  /** See the Messages parser's. Never called here: a Responses stream reports
+   *  its usage only on its terminal frame. */
+  onUsage?: (usage: Usage) => void;
 };
 
 type PendingCall = { callId: string; name: string; namespace?: string; done: boolean };
@@ -349,7 +353,7 @@ export async function* parseResponsesStream(
       case "error": {
         finished = true;
         const raw = payload.response?.error ?? payload.error ?? payload;
-        yield { type: "error", error: normalizeStreamError(raw) };
+        yield { type: "error", error: normalizeStreamError(raw), ...streamErrorDetail(raw) };
         yield ended("error", toUsage(payload.response?.usage));
         break;
       }
@@ -521,13 +525,21 @@ export function toUsage(raw: any): Usage {
 }
 
 /** A `ReadableStream` of bytes to the string chunks the parser wants. Split out
- *  so the parser never has to know it came from a socket. */
+ *  so the parser never has to know it came from a socket.
+ *
+ *  A consumer that stops before the end (an aborted run, a `break`, an error
+ *  thrown at the `yield`) cancels the body, so the provider's connection goes
+ *  with it rather than when the fetch is aborted, if it ever is (#1407). */
 export async function* decodeChunks(
   body: ReadableStream<Uint8Array> | null,
 ): AsyncGenerator<string> {
   if (!body) return;
   const reader = body.getReader();
+  // Bun rejects `closed` with "Reader released" when the lock goes, and has
+  // been seen reporting that as unhandled mid-run (#1407). Nothing here needs it.
+  reader.closed.catch(() => {});
   const decoder = new TextDecoder();
+  let ended = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -536,9 +548,17 @@ export async function* decodeChunks(
       // reads, and decoding each read on its own turns it into two U+FFFDs.
       if (value) yield decoder.decode(value, { stream: true });
     }
+    ended = true;
     const tail = decoder.decode();
     if (tail) yield tail;
   } finally {
-    reader.releaseLock();
+    // Not awaited: a source slow to cancel must not hold up the consumer's
+    // `return()`. The cancel takes effect at once; only its promise is late.
+    if (!ended) reader.cancel().catch(() => {});
+    try {
+      reader.releaseLock();
+    } catch {
+      // Released already; there is nothing left to let go of.
+    }
   }
 }

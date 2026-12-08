@@ -59,6 +59,7 @@ export function capabilitiesForModel(model: string): ProviderCapabilities {
       fileInput: false,
       parallelToolCalls: true,
       toolSearch: false,
+      supportsForcedToolChoice: true,
     };
   }
 
@@ -73,6 +74,7 @@ export function capabilitiesForModel(model: string): ProviderCapabilities {
       fileInput: true,
       parallelToolCalls: family.major > 1,
       toolSearch: supportsToolSearch(family),
+      supportsForcedToolChoice: true,
     };
   }
 
@@ -85,6 +87,7 @@ export function capabilitiesForModel(model: string): ProviderCapabilities {
       fileInput: family.major > 4 || id.startsWith("gpt-4o") || id.startsWith("gpt-4.1"),
       parallelToolCalls: true,
       toolSearch: supportsToolSearch(family),
+      supportsForcedToolChoice: true,
     };
   }
 
@@ -94,6 +97,7 @@ export function capabilitiesForModel(model: string): ProviderCapabilities {
     fileInput: true,
     parallelToolCalls: true,
     toolSearch: true,
+    supportsForcedToolChoice: true,
   };
 }
 
@@ -127,6 +131,85 @@ export function capabilitiesForModel(model: string): ProviderCapabilities {
 function supportsToolSearch(family: Family): boolean {
   if (family.kind === "o") return family.major >= 5;
   return family.major > 5 || (family.major === 5 && family.minor >= 2);
+}
+
+/**
+ * What gemi's Responses request builder does on top of the model (#1345): it
+ * sends `trailingContext` as a last developer message, after the cached
+ * prefix, and holds a narrowed step to `allowedTools` with `tool_choice:
+ * allowed_tools` while sending the full tool list. `allowed_tools` is taken
+ * by the gpt-5 family, and by an id this file does not know (the same
+ * capable default as everywhere here); older models keep a narrowed list.
+ * Kept apart from `capabilitiesForModel`, which says what the model does.
+ */
+export function responsesRequestFeatures(model: string): Pick<ProviderCapabilities, "trailingContext" | "allowedTools"> {
+  const family = parseFamily(normalizeModelId(model));
+  return { trailingContext: true, allowedTools: !family || (family.kind === "gpt" && family.major >= 5) };
+}
+
+/**
+ * What gemi's Messages request builder does on top of the model (#1345): it
+ * sends `trailingContext` after the last message with the cache breakpoint
+ * before it. The Messages API has no `allowed_tools`, so a narrowed step is
+ * sent a narrowed list.
+ */
+export function claudeRequestFeatures(): Pick<ProviderCapabilities, "trailingContext" | "allowedTools"> {
+  return { trailingContext: true };
+}
+
+/**
+ * What a Claude model can do, read off its id, with the same bias as
+ * `capabilitiesForModel`: an id this does not know gets every capability that
+ * is safe to guess.
+ *
+ * - `reasoning`: adaptive thinking (`thinking: {type: "adaptive"}` with
+ *   `output_config.effort`), which the 4.6 models and everything after take.
+ *   The 4.5 generation and older only take a token budget and answer adaptive
+ *   thinking with a 400, so `reasoning` is dropped for them.
+ * - `fileInput`: images (JPEG, PNG, GIF, WebP), PDFs and plain text, uploaded
+ *   through the Files API. Other types are not shown; see `fileBlocks`.
+ * - `toolSearch`: false for now. Anthropic has a tool search tool, but
+ *   replaying its results in a history is not built yet, so deferred tools and
+ *   namespaces are sent flat and whole, which runs the agent the same.
+ *
+ * Forced tool choice is not a capability an agent can branch on; it decides
+ * how the request is built. See `supportsForcedToolChoice`.
+ */
+export function capabilitiesForClaude(model: string): ProviderCapabilities {
+  const id = normalizeModelId(model);
+  // `claude-opus-4-1`, `claude-haiku-4-5`, `claude-sonnet-4-20250514` (minor
+  // 0): the 4.x releases before 4.6.
+  const four = /^claude-(?:opus|sonnet|haiku)-4(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(id);
+  const legacy = /^claude-(?:3|2|instant)/.test(id) || (!!four && Number(four[1] ?? 0) <= 5);
+  return {
+    reasoning: !legacy,
+    structuredOutput: true,
+    fileInput: true,
+    parallelToolCalls: true,
+    toolSearch: false,
+    supportsForcedToolChoice: supportsForcedToolChoice(model),
+  };
+}
+
+/**
+ * Whether a Claude model takes `tool_choice` `any` and `tool`.
+ *
+ * Claude Opus 5.5, Claude Sonnet 5.5, Claude Fable 5.1 (and the Mythos and
+ * 5.2 releases beside them) answer both with a 400, and every release since
+ * Claude Opus 5 that did not keep them has dropped them. So this is a list of
+ * the families known to take them, not of those known to refuse, and an id it
+ * does not know is sent `auto`: a step that should have called a tool and
+ * wrote text instead is a worse step, while a 400 is a failed one on every
+ * forced step.
+ */
+export function supportsForcedToolChoice(model: string): boolean {
+  const id = normalizeModelId(model);
+  return (
+    /^claude-(?:3|2|instant)/.test(id) ||
+    /^claude-(?:opus|sonnet|haiku)-4(?:-|$)/.test(id) ||
+    /^claude-(?:opus|sonnet|fable|mythos)-5(?:-\d{8})?$/.test(id) ||
+    /^claude-haiku-5-5(?:-\d{8})?$/.test(id)
+  );
 }
 
 /**

@@ -34,9 +34,11 @@ Everything on the server works as it does for any view:
 - the handler, middleware, redirects, feature gates and status codes;
 - `Query.prefetch`, `useQuery` reads, `useDictionary` and `useRouteData`;
 - `Head` and the `Meta` facade (title, description, Open Graph, canonical and
-  alternates, [fonts](#fonts));
+  alternates, [fonts](#fonts), [translation](./views-and-layouts.md#translation));
 - the app's `404` view: a missing record (`findUniqueOrThrow`) or a closed
-  feature gate renders the normal, hydrated 404 page.
+  feature gate renders the normal, hydrated 404 page, unless the views set a
+  static `notFound` page of their own ([A static not-found page of its
+  own](./routing.md#a-static-not-found-page-of-its-own)).
 
 What changes is the document. gemi waits for the whole tree to settle (no
 streaming, every `Suspense` boundary resolved) and sends it without:
@@ -161,6 +163,15 @@ A page that sets a cookie is sent `private, no-store` instead, whatever
 hands it to the next. A cookie a `global` middleware sets is left off a page
 whose `Cache-Control` is `public` (or has `s-maxage`).
 
+A hydrated view (not `.static()`) always sets `session_id` and `csrf_token`, so
+`cache:public` on one is sent as `private` with its `max-age` kept and
+`s-maxage` dropped (see [`cache`](./middleware.md#cache--cachemiddleware)).
+Static views are the pages a shared cache can store.
+
+The data of the queries islands read is part of the page too (see
+[Data the handler prefetched](#data-the-handler-prefetched)). A page whose
+islands read a query that differs per visitor must not be cached publicly.
+
 Two options bring a hydrated view's cookies back, for pages that are not meant
 to be cached:
 
@@ -272,16 +283,108 @@ target them with a descendant selector or style them directly.
 ### Context
 
 On a static page each island is its **own React root**. Context from the page
-(a theme, gemi's router, query and i18n providers) doesn't reach the island's
+(a theme, gemi's router provider, your own) doesn't reach the island's
 component, on the server or in the browser (its `children` do, see above), so
-pass what it needs as props: translated strings,
-the current locale, URLs. An island that needs a provider of its own renders it
-itself; make a small component that wraps the real one in its providers and
-declare that as the island. In a hydrated view the island is an ordinary
-component and sees the page's context as usual.
+pass what it needs as props: data, URLs. An island that needs a
+provider of its own renders it itself; make a small component that wraps the
+real one in its providers and declare that as the island. In a hydrated view
+the island is an ordinary component and sees the page's context as usual.
+
+The page's **locale and time zone** are the exception: an island gets them, so
+[`useDictionary`](./i18n.md#usedictionary) and
+[`useFormatter`](./i18n.md#formatting-dates-and-numbers) work inside it, in
+the page's locale. That covers strings whose params only exist in the browser:
+
+```tsx
+// app/views/shop/components/VatLines.tsx: an island
+import { useDictionary } from "gemi/client";
+import { cartDict } from "./cart.dict";
+
+export default function VatLines() {
+  const t = useDictionary(cartDict);
+  const rates = useCartRates(); // read from localStorage
+  return rates.map((rate) => <p key={rate}>{t("rate", { rate })}</p>);
+}
+```
+
+- On the server, the island renders in the page's resolved locale: the URL's,
+  or on a `localeRouting: "off"` group the one
+  [`view.detectLocale`](./i18n.md#picking-the-locale-of-a-group-out-of-locale-routing)
+  or middleware (`Lang.setLocale(locale, { cookie: false })`) picked.
+- The dictionaries islands read, in that locale only, go in the document next
+  to the island table:
+  `<script type="application/json" id="gemi-island-i18n">{"currentLocale":"tr-TR","defaultLocale":"en-US","timeZone":"Europe/Istanbul","dictionaries":[["<dictionary id>","tr-TR",{"rate":"KDV (%{{rate}})"}]]}</script>`.
+  The island hydrates from it synchronously, with **no request for the
+  strings**, and `t("rate", { rate })` re-renders with new params as its state
+  changes. Only dictionaries an island read during the server render are in
+  it (with all their keys, in the page's locale). In an app with a locale
+  configured, every page with islands carries the locale and zone even when
+  no island read them, so an island that first calls `useDictionary` after a
+  click still renders in the page's locale (its dictionary is then loaded in
+  that locale). In an app without one, a page whose islands read no zone or
+  dictionary gets no such script.
+- It is a JSON block, not a script, so a Content Security Policy needs nothing
+  new for it. Its strings are visible in the page source, like the island's
+  props.
+- An island inside a [`data-gemi-persist`](#opting-a-link-or-an-element-out)
+  element keeps its root across a navigation, and so the locale it hydrated
+  with, even when the next page is in another locale.
+- `useLocale` and gemi's other providers still don't reach an island:
+  changing the locale is the page's job (a link to the other locale's URL).
 
 An island rendered inside another island's own render is just a component of
 that root.
+
+### Data the handler prefetched
+
+An island's `useQuery` reads the queries the view handler prefetched with
+[`Query.prefetch` or `Query.instant`](./data-fetching.md). The island renders
+the data on the server, the document carries it, and the island hydrates with
+it, with **no request** for it:
+
+```tsx
+// app/http/routes/web.ts
+"/blog": this.view("site/Blog", () => {
+  Query.prefetch("/posts", { search: { limit: 5 } });
+  return {};
+}).static({ layout: "site/SiteLayout" }),
+
+// app/views/site/components/LatestPosts.tsx: an island
+import { useQuery } from "gemi/client";
+
+export default function LatestPosts() {
+  const { data } = useQuery("/posts", { search: { limit: 5 } });
+  return data.map((post) => <PostCard key={post.id} post={post} />);
+}
+```
+
+- The island joins the handler's request for the query, finished or still in
+  flight. It never starts one of its own on the server.
+- Only the prefetched queries an island read during the server render go in
+  the document, next to the island table:
+  `<script type="application/json" id="gemi-island-queries">{"/posts":{"limit=5":[…]}}</script>`.
+  It is keyed by path and search, as a hydrated view's payload is. A query
+  the handler prefetched but no island read is not in it, and a page whose
+  islands read no prefetched query (or a page without islands) gets no such
+  block.
+- In the browser the islands of a page share one query cache, seeded from that
+  block before they hydrate. After hydration the usual rules apply:
+  `staleTime`, `refetch`, `mutate` and invalidations by `useMutation` within
+  the islands.
+- A query the handler did not prefetch (another path, or the same path with
+  other `search` or `params`) is not fetched on the server: the island
+  renders it without data and fetches it after hydration, and in development
+  gemi logs a hint to prefetch it. With `suspense` (the default) that makes
+  React re-render the island in the browser; prefetch the query, or read it
+  with `suspense: false` to render a loading state on both sides.
+- A prefetch that failed is not shipped; the island fetches the query in the
+  browser and handles the error there.
+- `useParams` inside an island does not see the page's route params; pass
+  `params` to `useQuery` explicitly.
+- The data is in the page source, like the island's props. A static page is
+  one body for every visitor: when a prefetched query depends on the visitor
+  (a cart, a signed-in user), don't let a shared cache store the page (no
+  public `cacheControl`, see [Cookies and caching](#cookies-and-caching)).
 
 ### Options
 
@@ -317,6 +420,28 @@ pieces) are left out. It applies to `"eager"` islands only, since a lazy
 island announces nothing up front, and changes nothing in hydrated views or in
 dev.
 
+### Embedding in a sandboxed frame
+
+A static view can run inside a sandboxed frame on another site, as a widget: an `<iframe sandbox="allow-scripts">` without `allow-same-origin`, or a frame inside a document sent with `Content-Security-Policy: sandbox`. The sandbox carries down to nested frames, so the view's own frame has an opaque origin too. The browser then loads the view's islands, their chunks and its fonts as cross-origin CORS requests with `Origin: null`, and without `Access-Control-Allow-Origin` on them the page stays server-rendered only.
+
+Set `assetCors: true` on the views that are embedded, the root `view` or a [`route.domains` group's](./domains.md#static-files-on-a-groups-hosts) `view`:
+
+```typescript
+// app/config/route.ts
+domains: {
+  root: "example.com",
+  groups: [
+    { subdomain: "widgets", view: { rootRouter: WidgetViewRouter, assetCors: true } },
+  ],
+},
+```
+
+- On those hosts, `gemi start` sends `Access-Control-Allow-Origin: *` with the build's files under `/assets` (and with files from `GEMI_ASSET_FALLBACK_URL`). Never with a route, a document, view data or a `public/` file, and never with `Access-Control-Allow-Credentials`.
+- It is off by default. The files are public, immutable and carry no credentials, so `*` is safe for a public app, but it lets script on any website read the client bundle, which matters for an app on a private network. Turn it on only for the hosts that are embedded.
+- In `gemi dev`, the scripts gemi serves itself (`/refresh.js`, the dev entry) always allow any origin: they are fixed snippets with nothing of the app in them. Vite serves the rest; allow them with `vite: { server: { cors: true } }` in `gemi.config.ts`.
+- With an [`assetBase`](./configuration.md) on a CDN, the CDN has to send the header.
+- The widget's api calls come from `Origin: null` as well. Give those routes a [CORS policy](./routing.md#cors-for-api-routes) and authenticate them with a signed token, not cookies: see [`Origin: null` and sandboxed frames](./routing.md#origin-null-and-sandboxed-frames).
+
 ### Content Security Policy
 
 The loader is an inline module script whose text is the same on every page. The
@@ -344,6 +469,11 @@ also from `gemi/services`; the runtime fetches pages from your own origin, so
 A [document script](#document-script) is allowed by its own hash,
 `await documentScriptCspHash(name)`.
 
+Or let gemi send the policy: with `csp: true` on the view config, a static
+page gets `script-src` with the hashes of exactly the scripts gemi inlined
+into it, and no nonce, so it stays cacheable. See
+[Content Security Policy](./views-and-layouts.md#content-security-policy-nonces).
+
 ### Testing
 
 Add the island transform to `vitest.config.ts`, next to the request plugin, so
@@ -362,8 +492,8 @@ The render params a test passes need no `resolveIsland`; without one, the page
 is its markup and no loader is added.
 
 To test that a site's links navigate client-side, `renderStaticDocument` (from
-`gemi/testing`) puts a page's HTML into a DOM (`// @vitest-environment jsdom`)
-and runs the navigation runtime against pages you stub. `navigate(href)`
+`gemi/testing`) puts a page's HTML into a DOM (`// @vitest-environment jsdom`
+or `happy-dom`) and runs the navigation runtime against pages you stub. `navigate(href)`
 clicks the page's link to `href` and says how it ended: `"swap"`,
 `"full-load"`, or `"native"` when the runtime left the click to the browser.
 
@@ -432,7 +562,10 @@ in instead of loading it:
   unstyled meanwhile). Another layout (a hydrated app page, the app's 404), a
   new deploy, another `version` (see below), a different stylesheet, a response
   that isn't a 2xx HTML page, a redirect to another origin, a network error or
-  a 10-second timeout all become an ordinary page load of the link.
+  a 10-second timeout all become an ordinary page load of the link. The
+  comparison is with the stylesheets the server sent, so a `<style>` that
+  client code injects at runtime (vaul, sonner, emotion and other libraries do)
+  doesn't count, and it stays where the library put it.
 - **A page's own `<style>`.** A `<style>` nested in the body's content (a
   component rendering its CSS next to its markup) is part of the content, not
   compared: the old page's leave with the old content and the next page's

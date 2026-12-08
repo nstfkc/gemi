@@ -53,7 +53,7 @@ export type {
 //
 // Markdown prompts with `{{placeholders}}`, read from the app's folder.
 export { Prompt } from "./Prompt";
-export type { PromptOptions, PromptValues } from "./Prompt";
+export type { PromptLocation, PromptOptions, PromptValues } from "./Prompt";
 
 // --- the wire vocabulary --------------------------------------------------
 //
@@ -68,6 +68,7 @@ export type {
   AgentStreamFrame,
   ClientToolResult,
   ClientTurn,
+  TurnEvent,
   FilePart,
   FinishReason,
   NestedRun,
@@ -77,16 +78,23 @@ export type {
   TextPart,
   ToolCallPart,
   ToolApprovalRecord,
+  ToolDenial,
+  ToolArgumentsTooLong,
+  ProviderErrorDetail,
   ToolResultPart,
   ToolSearchRecord,
+  JsonToolShapes,
   ToolShape,
   ToolShapes,
 } from "./types";
+// The JSON form of a type, as the browser receives it (#1107).
+export type { Jsonify } from "../utils/jsonify";
 
 // --- agents, tools and skills ---------------------------------------------
 export {
   Agent,
   AgentTool,
+  defaultPromptCacheKey,
   // A class, and exported as a value on purpose: a tool that wants to let a
   // sub-agent's question through untouched needs `instanceof` to tell an
   // escalation from a failure, and rethrowing everything is not the same thing.
@@ -94,6 +102,11 @@ export {
   // A class for the same reason: `result({ throwOnError: true })` rejects with
   // it, and a caller tells a failed run from its own bug with `instanceof`.
   AgentRunError,
+  // Its subclass for a tool call cut at `maxToolArgumentChars` (#1259).
+  ToolArgumentsTooLongError,
+  // `AgentRun.current()` (#1421): the run the calling code is in. Exported as
+  // a value, and still the type of the run handle `Agent.stream` answers.
+  AgentRun,
   // What `maxRunDurationMs` is when an agent does not set it, so an app can
   // derive its own limits from it rather than restate ten minutes.
   DEFAULT_MAX_RUN_DURATION_MS,
@@ -110,10 +123,14 @@ export type {
   ContextOfTools,
   RunAgentArgs,
   AgentResultOptions,
-  AgentRun,
+  AgentJoinTurn,
+  AgentRunJoin,
+  AgentRunTurn,
+  CurrentAgentRun,
   AgentRunFailure,
   AgentRunResult,
   AgentStreamParams,
+  AgentProviderRetry,
   AgentToolShapes,
   AnyAgent,
   AnyAgentTool,
@@ -124,12 +141,14 @@ export type {
   PrepareStepContext,
   PrepareStepResult,
   ReasoningEffort,
+  RememberDenials,
   RunAgentParams,
   SkillDefinition,
   ToolContext,
   ToolDefinition,
   ToolEntry,
   ToolExecute,
+  ToolExecution,
   ToolInputSchema,
   ToolSchemaContext,
   ToolApproval,
@@ -209,12 +228,20 @@ export type {
   AgentJobClass,
   AgentJobContext,
   AgentJobOutcome,
+  AgentJobSettledListener,
   AgentJobRecord,
   AgentJobsOptions,
+  AgentInbox,
+  AgentJobBatchListener,
+  AgentJobBatchOptions,
+  AgentJobBatchSubscription,
   AgentJobState,
   AgentJobStore,
   AgentJobUpdate,
+  CancelJobOptions,
   DatabaseAgentJobStoreOptions,
+  QueuedJobStart,
+  ServerJobOptions,
   JobAttachments,
   JobEditImageParams,
   JobGenerateImageParams,
@@ -265,11 +292,14 @@ export type { ErrorRedactionInfo, ErrorRedactor } from "./redact";
 // A typed answer with no tool loop. Inside a tool, `ctx.generate` is the same
 // function bound to the turn — see `ToolContext.generate`.
 export { generate } from "./generate";
+export { parsePartialJson } from "./partialJson";
+export type { DeepPartial } from "./partialJson";
 export type {
   GenerateAttempt,
   GenerateFeedbackCause,
   GenerateFeedbackInfo,
   GenerateParams,
+  GeneratePartialInfo,
   GenerateProblem,
   GenerateRejection,
   GenerateResult,
@@ -310,9 +340,19 @@ export type {
 export type { Delta, Estimate } from "./eval/stats";
 // `Usage` is the token type and, as a value, the meter (#1021).
 export { measureUsage, Usage } from "./usageMeter";
+export { MemoryUsageLimitStore, defaultUsageLimitStore } from "./usageLimits";
+export type {
+  AgentUsageLimits,
+  UsageCounts,
+  UsageLimit,
+  UsageLimitHit,
+  UsageLimitStore,
+  UsageReport,
+} from "./usageLimits";
 export type {
   MeasuredUsage,
   MeteredUsage,
+  ModelPrices,
   UsageLine,
   UsageMeter,
   UsageMeterOptions,
@@ -356,7 +396,13 @@ export type { ImageProviderEditParams, ImageProviderParams } from "./ImageProvid
 export { ImageRequestError } from "./providers/images";
 
 // --- providers ------------------------------------------------------------
-export { AgentProvider, AzureOpenAIProvider, OpenAIProvider } from "./AgentProvider";
+export {
+  AgentProvider,
+  AnthropicProvider,
+  AzureAnthropicProvider,
+  AzureOpenAIProvider,
+  OpenAIProvider,
+} from "./AgentProvider";
 export { evalChain, FallbackProvider } from "./FallbackProvider";
 export type {
   EvalChainResult,
@@ -370,12 +416,18 @@ export type {
 export { MemoryCircuitStore } from "./CircuitStore";
 export type { CircuitOutcome, CircuitPolicy, CircuitState, CircuitStore } from "./CircuitStore";
 export type {
+  AnthropicConfig,
   AzureConfig,
+  FoundryConfig,
   ProviderCapabilities,
   ProviderConfig,
   ProviderEvent,
+  ProviderRetryFailure,
+  ProviderRetryInfo,
+  ProviderRetryPolicy,
   ProviderStream,
   ProviderStreamParams,
+  ProviderToolChoice,
   ProviderToolNamespace,
   ProviderToolSpec,
 } from "./AgentProvider";
@@ -423,6 +475,7 @@ export type {
 export { DEFAULT_DELEGATE_NAME, VoiceBridge, VoiceHangup, voiceTools } from "./VoiceBridge";
 export type {
   VoiceBridgeParams,
+  VoiceBridgeSession,
   VoiceDelegate,
   VoiceLimits,
   VoiceLines,
@@ -444,6 +497,16 @@ export type {
 } from "./voiceMcp";
 export { defaultVoiceStore, MemoryVoiceSessionStore } from "./voiceStore";
 export type { VoiceSessionRecord, VoiceSessionStore } from "./voiceStore";
+export { DatabaseVoiceSessionStore } from "./store/DatabaseVoiceSessionStore";
+export type { DatabaseVoiceSessionStoreOptions } from "./store/DatabaseVoiceSessionStore";
+export { DatabaseRunRelay } from "./store/RunRelay";
+export type {
+  DatabaseRunRelayOptions,
+  RelayedRun,
+  RelayPublishParams,
+  RunRelay,
+  ThreadLease,
+} from "./store/RunRelay";
 export type { VoiceConfig, VoiceSessionOptions, VoiceStartContext } from "./voiceConfig";
 export type { VoiceEndReason, VoiceStartResponse } from "./voice/wire";
 
@@ -475,6 +538,8 @@ export {
   ScopedAttachments,
   defineAgentHooks,
 } from "./AgentController";
+export type { AttachmentRetentionParams, AttachmentSweepResult } from "./AgentController";
+export type { LiveRunInfo } from "./store/LiveRuns";
 export type {
   VoiceMiddlewareConfig,
   VoiceRoute,
@@ -483,18 +548,31 @@ export type {
 } from "./AgentController";
 export type {
   AgentControllerHooks,
+  AgentRunTools,
   AgentHookContext,
   AgentMiddlewareConfig,
   AgentRoute,
   AgentRouteMethod,
   AgentRouteRPC,
   AgentStore,
+  CreateThreadParams,
+  ThreadSweepResult,
   AgentTurn,
+  AgentTurnBusyPolicy,
+  ThreadRunLimit,
+  AgentClientBusyPolicy,
+  AgentRunningTurn,
+  AgentRunningTurnMessage,
+  BusyPolicyParams,
+  AgentTurnEvent,
   AgentTurnParams,
   AgentTurnResult,
+  AgentTurnSkipped,
+  ThreadMessage,
   Attachment,
   AttachmentDestination,
   AttachmentLimits,
+  AttachmentRetention,
   AttachmentScope,
   AttachmentStorage,
   AttachmentStore,

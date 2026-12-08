@@ -1,7 +1,6 @@
 import * as registry from "../orm/registry";
 import { currentConnectionName, currentTransaction } from "../orm/context";
 import { DatabaseManager } from "../database/DatabaseManager";
-import type { DatabaseConnection } from "../database/Connection";
 import { app } from "../foundation/app";
 import type {
   Account,
@@ -113,13 +112,6 @@ function registryModels(): AuthModels {
   });
 }
 
-/**
- * The tail of the last `withLegacySessionLock` on each SQLite connection. See
- * that method for why SQLite queues in the process instead of locking in the
- * database.
- */
-const sqliteLegacySessionQueues = new WeakMap<DatabaseConnection, Promise<unknown>>();
-
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === "object") {
     for (const child of Object.values(value)) deepFreeze(child);
@@ -145,9 +137,9 @@ function deepFreeze<T>(value: T): T {
  * This used to also select `User.organizationId`. Nothing in the framework read
  * it — it was selected here and nowhere else — and selecting it made every
  * application's `User` table have to carry the starter template's column: a
- * schema without it fails `UnknownFieldError` inside `findSession`, which
- * catches, logs, and returns null, so every request looks like an expired
- * session rather than a misconfiguration.
+ * schema without it fails `UnknownFieldError` inside `findSession`. Before
+ * #1120 that was caught and returned as null, so every request looked like an
+ * expired session rather than a misconfiguration; it now surfaces as a 500.
  *
  * Note for a policy that scopes by tenant: `ctx.user.organizationId` is
  * therefore no longer a thing to read. Scope through the membership —
@@ -182,7 +174,7 @@ const SESSION_USER = {
  * Exported so that an override can **build on it rather than copy it**. A copy
  * made field for field goes stale silently: it is how an application came to
  * keep selecting `User.organizationId` after gemi stopped (#346), and a schema
- * error inside `findSession` is caught and reads as "signed out", not as a bug.
+ * error inside `findSession` fails every signed-in request.
  * Spread this, and the columns gemi adds later arrive on their own.
  *
  * Frozen, because it is shared: assigning into it would change every
@@ -277,6 +269,10 @@ export class UserProvider<TSession = SessionWithUser> {
    * hoisting it here would silently suspend policies for `config.onUserCreated`
    * too, and an application's provisioning writes should run under the same
    * policy resolution as the rest of its code.
+   *
+   * On SQLite, `Model.transaction` queues it behind any transaction open on
+   * the connection (#1362), so two sign-ups at once no longer fail at `BEGIN`
+   * (#1356). Inside a transaction already, this is a savepoint.
    */
   transaction<T>(fn: () => Promise<T>): Promise<T> {
     return this.models.User.transaction(fn);
@@ -293,10 +289,8 @@ export class UserProvider<TSession = SessionWithUser> {
    *   taken as the transaction's first statement and held until it ends. A
    *   row lock would not do: after a conversion the old row is gone, and there
    *   is nothing left to lock.
-   * - **SQLite**: one writer at a time already, and Bun's client runs every
-   *   statement on one connection, where a second `BEGIN` while a transaction
-   *   is open fails outright. So these transactions queue in the process, one
-   *   after another per connection.
+   * - **SQLite**: one writer at a time already, and `Model.transaction`
+   *   queues transactions per connection in the process (#1362).
    * - **MySQL / MariaDB**: the transaction alone. The conversion deletes the old
    *   row before it writes the new one, and both sides' deletes of that row
    *   wait on each other's row lock.
@@ -306,24 +300,13 @@ export class UserProvider<TSession = SessionWithUser> {
   withLegacySessionLock<T>(token: string, fn: () => Promise<T>): Promise<T> {
     const name = this.models.User.$connection ?? currentConnectionName();
     const connection = app(DatabaseManager).connection(name);
-    const locked = () =>
-      this.transaction(async () => {
-        if (connection.dialect === "postgres") {
-          const key = `gemi:legacy-session:${token}`;
-          await currentTransaction()!`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
-        }
-        return fn();
-      });
-    // Inside a transaction already, this one is a savepoint and opens nothing
-    // for the queue to keep apart — and waiting on the queue there could wait
-    // on a transaction that cannot begin until this one's has ended.
-    if (connection.dialect !== "sqlite" || currentTransaction()) {
-      return locked();
-    }
-    const previous = sqliteLegacySessionQueues.get(connection) ?? Promise.resolve();
-    const result = previous.then(locked, locked);
-    sqliteLegacySessionQueues.set(connection, result.catch(() => {}));
-    return result;
+    return this.models.User.transaction(async () => {
+      if (connection.dialect === "postgres") {
+        const key = `gemi:legacy-session:${token}`;
+        await currentTransaction()!`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+      }
+      return fn();
+    });
   }
 
   /**
@@ -427,23 +410,19 @@ export class UserProvider<TSession = SessionWithUser> {
   async findSession(args: FindSessionArgs): Promise<TSession | null> {
     if (!args.token) return null;
 
-    // `findUnique` returns null on no match rather than raising, so the
-    // try/catch Prisma's adapter wraps this in is not needed for the
-    // not-found case. It is kept for the *connection* case — a sign-in path
-    // that throws on a database blip becomes a 500 where returning null is a
-    // redirect to the login page. The error is logged rather than swallowed
-    // silently.
-    try {
-      return await this.run(() =>
-        this.models.Session.findUnique({
-          where: { token: args.token },
-          select: this.sessionSelect(),
-        }),
-      );
-    } catch (error) {
-      console.error("findSession failed:", error);
-      return null;
-    }
+    // `findUnique` answers null when no row matches: that, and only that, is
+    // "no session". Anything it throws — a dropped connection, a pool timeout,
+    // a column the schema does not have — is left to propagate (#1120). It
+    // used to be caught and turned into null, so a database blip answered
+    // every `auth` API route with a 401 `authentication` and sent page
+    // navigations to the sign-in page: indistinguishable, to a client, from a
+    // session that really ended. Thrown, it is a 500, which `useQuery` retries.
+    return await this.run(() =>
+      this.models.Session.findUnique({
+        where: { token: args.token },
+        select: this.sessionSelect(),
+      }),
+    );
   }
 
   /**

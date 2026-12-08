@@ -26,10 +26,15 @@ import type {
   JobRelease,
   QueueDriver,
 } from "./QueueDriver";
+import { DatabaseSlots, createSlotTableStatements } from "./DatabaseSlots";
+import type { SlotRequest } from "./slots";
 import {
   DatabaseWorkflowStore,
+  createWorkflowItemTableStatements,
+  createWorkflowSourceTableStatements,
   createWorkflowTableStatements,
 } from "./workflow/DatabaseWorkflowStore";
+import { retriesSqliteBusy, warnIgnoredBusyTimeout } from "../../database/sqliteClient";
 
 export type DatabaseQueueDriverOptions = {
   /**
@@ -53,11 +58,34 @@ export type DatabaseQueueDriverOptions = {
   workflowTable?: string;
   workflowStepTable?: string;
   /**
+   * The table `step.each` keeps its item rows in. Default
+   * `gemi_workflow_items`, or `<table>_workflow_items` beside a jobs table of
+   * another name. Only touched by workflows that use `step.each`.
+   */
+  workflowItemTable?: string;
+  /**
+   * The table item sources (`ItemSource`, `step.source`) are kept in.
+   * Default `gemi_workflow_sources`, or `<table>_workflow_sources` beside a
+   * jobs table of another name. Only touched by what uses them.
+   */
+  workflowSourceTable?: string;
+  /**
+   * The table concurrency slots are kept in (#1319). Default
+   * `gemi_job_slots`, or `<table>_slots` beside a jobs table of another name.
+   * Only touched by jobs and workflows that declare `concurrency`.
+   */
+  slotTable?: string;
+  /**
    * SQLite only: how long, in milliseconds, a statement waits for another
    * process's write lock before failing with `SQLITE_BUSY`. Default `1000`.
    * Applied only to a connection whose busy timeout is still SQLite's `0`, so
    * one the application configured itself keeps its own; `0` here leaves the
-   * connection alone. See `configure` for what the wait costs.
+   * connection alone. See `configure` for what the wait costs.   *
+   * Ignored, with a warning, on a gemi connection to a SQLite file (#1375):
+   * there gemi waits for another process's lock in JS, for up to 5 seconds,
+   * and keeps `busy_timeout` at 0 because SQLite's own wait blocks the event
+   * loop. It applies to `:memory:` and to a client the application built
+   * itself.
    */
   busyTimeout?: number;
 };
@@ -170,7 +198,11 @@ export class DatabaseQueueDriver implements QueueDriver {
   readonly batchTable: string;
   readonly workflowTable: string;
   readonly workflowStepTable: string;
+  readonly workflowItemTable: string;
+  readonly workflowSourceTable: string;
+  readonly slotTable: string;
   private workflows: DatabaseWorkflowStore | undefined;
+  private slotLines: DatabaseSlots | undefined;
   private readonly sql: SQL;
   private readonly dialect: Dialect;
   /** The connection's name, when it came with one; see `transaction`. */
@@ -194,7 +226,22 @@ export class DatabaseQueueDriver implements QueueDriver {
     const workflowStepTable =
       options.workflowStepTable ??
       (defaults ? "gemi_workflow_steps" : `${table}_workflow_steps`);
-    for (const name of [table, batchTable, workflowTable, workflowStepTable]) {
+    const workflowItemTable =
+      options.workflowItemTable ??
+      (defaults ? "gemi_workflow_items" : `${table}_workflow_items`);
+    const workflowSourceTable =
+      options.workflowSourceTable ??
+      (defaults ? "gemi_workflow_sources" : `${table}_workflow_sources`);
+    const slotTable = options.slotTable ?? (defaults ? "gemi_job_slots" : `${table}_slots`);
+    for (const name of [
+      table,
+      slotTable,
+      batchTable,
+      workflowTable,
+      workflowStepTable,
+      workflowItemTable,
+      workflowSourceTable,
+    ]) {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
         throw new Error(
           `The queue table name "${name}" is not a plain identifier. Use ` +
@@ -212,10 +259,14 @@ export class DatabaseQueueDriver implements QueueDriver {
     this.batchTable = batchTable;
     this.workflowTable = workflowTable;
     this.workflowStepTable = workflowStepTable;
+    this.workflowItemTable = workflowItemTable;
+    this.workflowSourceTable = workflowSourceTable;
+    this.slotTable = slotTable;
     this.sql = connection.sql;
     this.dialect = connection.dialect;
     this.connection = connection.name;
     this.busyTimeout = busyTimeout;
+    warnIgnoredBusyTimeout(connection.sql, options.busyTimeout);
   }
 
   /**
@@ -248,7 +299,10 @@ export class DatabaseQueueDriver implements QueueDriver {
    * later one.
    */
   private configure(): Promise<void> {
-    if (this.dialect !== "sqlite" || this.busyTimeout === 0) return Promise.resolve();
+    // A SQLite file's client waits for the lock in JS instead (#1375).
+    if (this.dialect !== "sqlite" || this.busyTimeout === 0 || retriesSqliteBusy(this.sql)) {
+      return Promise.resolve();
+    }
     this.configured ??= (async () => {
       const [current] = (await this.sql.unsafe("PRAGMA busy_timeout")) as Array<{
         timeout: number | string;
@@ -263,7 +317,7 @@ export class DatabaseQueueDriver implements QueueDriver {
   }
 
   /**
-   * Creates the jobs table, the batches table, the two workflow tables and
+   * Creates the jobs table, the batches table, the four workflow tables and
    * their indexes if they do not exist — the same DDL Prisma generates for
    * the models in the docs, so
    * a table made either way is the table the other expects — and adds the
@@ -292,6 +346,21 @@ export class DatabaseQueueDriver implements QueueDriver {
       this.workflowTable,
       this.workflowStepTable,
     )) {
+      await this.sql.unsafe(statement);
+    }
+    for (const statement of createWorkflowItemTableStatements(
+      this.dialect,
+      this.workflowItemTable,
+    )) {
+      await this.sql.unsafe(statement);
+    }
+    for (const statement of createWorkflowSourceTableStatements(
+      this.dialect,
+      this.workflowSourceTable,
+    )) {
+      await this.sql.unsafe(statement);
+    }
+    for (const statement of createSlotTableStatements(this.dialect, this.slotTable)) {
       await this.sql.unsafe(statement);
     }
   }
@@ -645,9 +714,40 @@ export class DatabaseQueueDriver implements QueueDriver {
         cancelBatch: (q, id) => this.cancelBatchOn(q, id),
         quoted: (table) => this.quoted(table),
       },
-      { table: this.workflowTable, stepTable: this.workflowStepTable },
+      {
+        table: this.workflowTable,
+        stepTable: this.workflowStepTable,
+        itemTable: this.workflowItemTable,
+        sourceTable: this.workflowSourceTable,
+      },
     );
     return this.workflows;
+  }
+
+  /**
+   * Concurrency slots (#1319), in `slotTable`, shared by every process on
+   * this database; see `DatabaseSlots`.
+   */
+  acquireSlots(request: SlotRequest): Promise<boolean> {
+    return this.slots().acquire(request);
+  }
+
+  releaseSlots(holder: string): Promise<void> {
+    return this.slots().release(holder);
+  }
+
+  private slots(): DatabaseSlots {
+    this.slotLines ??= new DatabaseSlots(
+      {
+        sql: this.sql,
+        dialect: this.dialect,
+        configure: () => this.configure(),
+        atomically: (fn) => this.atomically(fn),
+        insertJob: (q, job) => this.insert(q, job),
+      },
+      { slots: this.slotTable, jobs: this.table, workflows: this.workflowTable },
+    );
+    return this.slotLines;
   }
 
   async reportProgress(job: ClaimedJob, progress: number): Promise<void> {

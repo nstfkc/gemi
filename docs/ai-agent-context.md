@@ -98,6 +98,80 @@ The same `context()` builds the context of a chat turn, a [server turn](./ai-ser
 
 TypeScript can't make an inherited method abstract for some agents only. So a controller that doesn't override `context()` at all still compiles, and its runs get gemi's default `{}` (or the `context` hook's answer). What an override returns is checked.
 
+## Tools per turn
+
+An agent's `tools` are fixed at `Agent.create`. A turn can change them (#1123):
+
+- `tools`: tools (or namespaces) for this run only, beside the agent's. They're lowered like the agent's own, after them and before skills, and a per-run `inputSchema` function on one is resolved per run as usual. A name the agent already uses throws.
+- `activeTools`: the names the model is offered in this run: tools, run tools, or namespaces (a namespace name offers all of it). The rest aren't sent, and a call to one is answered as a call to a tool that doesn't exist. Skills and memory tools aren't filtered. An unknown name throws.
+
+In a controller, `runTools()` decides both once per turn, after `context()`, whose answer it's handed:
+
+```ts
+export class PageChatController extends AgentController<typeof pageAgent, { pageId: string }> {
+  agent = pageAgent;
+
+  protected async runTools(req, { context }) {
+    const site = await Site.find(context.siteId);
+    return {
+      // The site's own integrations, as tools.
+      tools: site.integrations.map((integration) => integrationTool(integration)),
+      // Publishing is off on a site without a plan: the model is never shown it.
+      activeTools: site.plan ? undefined : ["edit", "drawPicture", "integrations"],
+    };
+  }
+}
+```
+
+The same hook is on [`hooks`](./ai-controller-hooks.md) as `runTools`. Running the agent yourself, pass `tools` and `activeTools` to `agent.stream()`.
+
+Things to know:
+
+- A call already pending from an earlier turn (an approval, a client tool) is still answered on a turn that no longer offers its tool, so turning a tool off never strands a question the user can see.
+- A run tool that asks for approval or is answered by the client has to be returned again on the turn that answers it: the answer is checked against the run's tools.
+- Run tools aren't part of the agent's type, so `useChat` sees their parts by name, untyped.
+- A different tool list is a different request prefix, which the provider's prompt cache keys on. Keep the list stable across a conversation where you can.
+- A sub-agent started with `ctx.runAgent` gets its own agent's tools, not the parent run's.
+
+## Text after the conversation
+
+Some things the model should know change on every turn but aren't part of the conversation: the screen the person is on, the time, a small note on the app's state. In `instructions()` they change the prompt the provider caches, so every turn misses the cache. As a message they fill the thread up. `trailingContext()` sends them after the last message on every model call of the turn instead:
+
+```typescript
+protected trailingContext(req: HttpRequest, { body }: { body: Body }) {
+  return `The person is looking at the page "${body.pageTitle}". It is ${new Date().toUTCString()}.`;
+}
+```
+
+- It is never stored and `contextWindow` doesn't count it: a large one adds to every call and never triggers compaction. Keep it short.
+- It is outside the cached prefix. The OpenAI and Azure OpenAI providers send it as a last developer message. The Anthropic providers add it after the last message's blocks and keep the cache breakpoint on the block before it. A provider that doesn't declare `capabilities.trailingContext` (a custom one) is sent it as a last user message, in the current turn (its `turn` is the turn's id), so `splitTurns` and `turnOf` still find the person's message. The [scripted provider](./ai-scripted-provider.md) declares it, and a test reads it as `call.trailingContext`.
+- A [recording](./ai-recordings.md) matches it like the rest of the request, so one that holds the time replays as changed unless the test pins the clock (`pinClock`).
+- It is called once per turn, after `context()`, on turns from `useChat`, `startTurn` and voice. Answer nothing to send none. `prepareStep` sees it as `trailingContext` and can answer another one for one call (`""` sends none).
+- It isn't handed down to a sub-agent.
+- `body` is client-controlled, as in `instructions()`: it says what the client claims, not what is true.
+
+The same hook is on [`hooks`](./ai-controller-hooks.md) as `trailingContext`. Running the agent yourself, pass `trailingContext` to `agent.stream()`.
+
+## Order of a step's tool calls
+
+When the model makes several tool calls in one step, their `execute` functions start at once. Tools that change shared state often depend on the calls before them in the same step (`add_container { id: "a" }`, then `add_child { parent: "a" }`), so an agent can ask for them to run one at a time, in the model's order (#1161):
+
+```typescript
+export const builder = Agent.create({
+  name: "builder",
+  provider,
+  tools: [addContainer, addChild],
+  toolExecution: "sequential", // default "parallel"
+});
+```
+
+- Each call starts once the one before it has settled: ok, error or timed out. A failed call doesn't stop the ones after it; the model sees every result.
+- Their `tool-result` events and results follow the model's order.
+- The model can still make several calls in one step; only their execution is ordered.
+- Input checks, approvals and usage limits are decided for all of the step's calls first, as before. A call that waits for an approval or the client doesn't hold back the ones after it.
+- A stop while a call runs: the calls after it never start.
+- `agent.stream({ toolExecution })` overrides it for one run. A sub-agent uses its own agent's setting.
+
 ## Running the agent yourself
 
 `agent.stream({ context })` takes the agent's context. It's required when the context has a required field, and optional otherwise.
@@ -159,6 +233,41 @@ export const illustrateTool = page.tool({
 ```
 
 Only the context changes. The sub-run still inherits the attachments, the request body, the run's subject, its memory scopes and its signal, because it still acts for the same caller. If the sub-agent asks the user something, the tool runs again from the top on the next turn and passes `context` again, so nothing about it is stored.
+
+## The run in progress
+
+`AgentRun.current()` answers the agent run the calling code is in, from anywhere inside it: a tool's `execute`, the helpers it calls however deep, and whatever they start with `await`, a timer or a promise. Outside a run (a job, a seed, a plain request) it answers `null`, so a helper shared with them can tell. Use it when a value is needed far below the tool and threading it through every call is the alternative, such as stamping each saved row with the turn that made it so one request can be undone as a whole:
+
+```ts
+// app/services/changes.ts
+import { AgentRun } from "gemi/ai";
+import { stateKey } from "gemi/http";
+
+type Change = { table: string; id: string };
+
+// The app's own value for the run, kept beside it like `req.state`.
+const changed = stateKey<Change[]>("changed");
+
+export async function saveChange(change: Change) {
+  const run = AgentRun.current();
+  // ... write the row, with `turnId: run?.turn?.id ?? null` ...
+  if (run) (run.state.get(changed) ?? run.state.set(changed, [])).push(change);
+}
+```
+
+What it answers:
+
+| Field | |
+|---|---|
+| `runId` | The run's id. A sub-run started with `ctx.runAgent` has its own. |
+| `threadId` | The thread the run writes to; a sub-run's is its parent's. |
+| `turn` | The turn the run answers, set before any tool runs: `turn.id` is the id of the turn's user message, the `AgentMessage.turn` every message of the run carries. A turn that only answers tool calls carries on the turn that asked them. A sub-run reads its root run's. `undefined` for a run started without a turn. |
+| `context` | What the run was started with, as `ctx.context`. |
+| `state` | The app's own values for the run, keyed by `stateKey` like `req.state`. Shared with the run's sub-runs, and gone with the run. |
+
+- It's held by the run, not by the request, so it holds once the request that started the run has ended, and two runs going at once each see their own.
+- Runs from `useChat`, `startTurn`, a voice call's delegated turns and `agent.stream` all have it. A voice call's own MCP tools run outside any agent run, so they see `null`.
+- Don't rely on it in the controller's hooks: most of them (`onMessage`, `onStreamComplete`) run after the run, outside it. They get the turn as `ctx.turn`. A queued job a tool starts runs later, outside the run too: pass it what it needs.
 
 ## Shared hooks and MCP
 

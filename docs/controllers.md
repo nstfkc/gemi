@@ -157,7 +157,7 @@ async show(req: HttpRequest<{ name: string }, { orgId: string }>) { /* ... */ }
 | `await req.input()` | `Promise<Input<Body>>` | Parses **and validates** the request body — see below. |
 | `await req.safeInput()` | `Promise<{ isValid, errors, input }>` | Same parsing, but returns validation errors instead of throwing. |
 | `req.locale()` | `string \| null` | The resolved request locale: the URL prefix, then the `i18n-locale` cookie, then `Accept-Language`. Server-side queries (`Query.prefetch`, `useQuery` during SSR) get the page's locale. `null` when the app configures no locales. |
-| `req.ctx()` | request context | Access to the per-request store (used by facades, `setHeaders`, etc.). |
+| `req.ctx()` | request context | Access to the per-request store (used by facades, `setHeaders`, etc.). On a view route, `setStatus(429, headers)` names the page's status, see [A page's status and headers](./views-and-layouts.md#a-pages-status-and-headers). |
 | `req.state` | `RequestState` | Typed values kept for this request: what a middleware resolved, read back with `req.state.require(key)`. See [Passing values to the handler](./middleware.md#passing-values-to-the-handler-reqstate). |
 
 ### Reading query params
@@ -207,7 +207,7 @@ async upload(req: HttpRequest<{ file: File | File[] }>) {
 }
 ```
 
-Nothing bounds the body's size but Bun's server-wide `maxRequestBodySize` unless the route sets a limit. On a route anyone can post to, add [`body-limit`](./middleware.md#body-limitsize--bodylimitmiddleware) (`.middleware("body-limit:64kb")`): a body over it is a `413` refusal, whether it declares its length or not, and is never buffered past the limit.
+A body over the route's limit is a `413` refusal, whether it declares its length or not, and is never buffered past the limit. The limit is the app-wide [`bodyLimit`](./middleware.md#an-app-wide-default), 1 MiB unless configured, and a multipart body whose schema has file rules (`file`, `fileType`, `fileSize`) gets the [upload default](./middleware.md#upload-routes), 50 MiB or its `fileSize` ceilings, whichever is larger. A route sets its own with [`body-limit`](./middleware.md#body-limitsize--bodylimitmiddleware): `.middleware("body-limit:64kb")` on a route anyone can post to, `.middleware("body-limit:upload")` or `"body-limit:500mb"` on one that reads a large body itself.
 
 ## ResourceController
 

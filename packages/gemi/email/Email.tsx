@@ -1,6 +1,5 @@
 import type { ComponentType } from "react";
 import { render } from "jsx-email";
-import open from "open";
 import { app } from "../foundation/app";
 import { MailManager } from "../services/email/MailManager";
 import { deliverThrough } from "../services/email/deliver";
@@ -14,6 +13,18 @@ import { writeDebugEmail } from "./debugEmail";
 interface SendEmailArgs<T> extends Partial<Omit<SendEmailParams, "html">> {
   data: Omit<T, "locale">;
   locale?: string;
+  /** A driver registered under `drivers` in the mail config, for this send. */
+  driver?: string;
+}
+
+function namedDriver(mail: MailManager, name: string) {
+  // A manager replaced by the app may predate named drivers.
+  if (typeof mail.driverFor !== "function") {
+    throw new Error(
+      `Can't send through mail driver "${name}": the bound MailManager has no \`driverFor\`.`,
+    );
+  }
+  return mail.driverFor(name);
 }
 
 export class Email {
@@ -25,6 +36,12 @@ export class Email {
   attachments = [];
   template: ComponentType<any>;
   headers: Record<string, string> = {};
+  replyTo?: string[];
+  /**
+   * A driver registered under `drivers` in the mail config. Unset, the class
+   * sends through the default `driver`.
+   */
+  driver?: string;
 
   static async send<T extends Email>(
     this: new () => T,
@@ -44,9 +61,16 @@ export class Email {
       cc = instance.cc,
       bcc = instance.bcc,
       attachments = instance.attachments,
+      replyTo = instance.replyTo,
       data,
       headers = {},
     } = args;
+
+    // Resolved before anything else so an unknown name fails in debug and
+    // tests too, not only in production.
+    const driverName = args.driver ?? instance.driver;
+    const driver =
+      driverName === undefined ? undefined : namedDriver(mail, driverName);
 
     const _headers = {
       ...(mail.headers ?? {}),
@@ -55,7 +79,9 @@ export class Email {
     };
 
     const debug = process.env.EMAIL_DEBUG === "true";
-    const provider = debug ? "debug" : (mail.driver?.provider ?? "custom");
+    const provider = debug
+      ? "debug"
+      : ((driver ?? mail.driver)?.provider ?? "custom");
 
     const recipients = await mail.filterRecipients(to);
 
@@ -81,6 +107,7 @@ export class Email {
       subject,
       // What `filterRecipients` kept, not what was asked for.
       to: recipients,
+      ...(replyTo?.length ? { replyTo } : {}),
       attachments,
       html,
       headers: _headers,
@@ -93,9 +120,16 @@ export class Email {
       const fileName = await writeDebugEmail(
         `${process.env.ROOT_DIR}/.debug/emails`,
         params,
-        { locale: args.locale },
+        { locale: args.locale, driver: driverName },
       );
-      if (process.env.CI !== "true") {
+      // `EMAIL_DEBUG_OPEN=false` keeps the file without opening it, without
+      // the rest of what `CI=true` changes (#1190).
+      if (process.env.CI !== "true" && process.env.EMAIL_DEBUG_OPEN !== "false") {
+        // Loaded here, and left out of the bundle (scripts/build.ts), so
+        // importing `gemi/email` never loads `open` (#1336). Bundled, its
+        // `node:url` became a bare `url`, which a happy-dom test resolves to
+        // the npm `url` polyfill: no `fileURLToPath`, and the import threw.
+        const { default: open } = await import("open");
         await open(fileName);
       }
       return { id: `debug_${crypto.randomUUID()}`, provider, status: "debug" };
@@ -104,7 +138,8 @@ export class Email {
     // A manager replaced by the app (see "Replacing the manager entirely")
     // that predates `deliver`, or only overrides `send`, is called through
     // `send`.
-    const result = await deliverThrough(mail, params);
+    // A named driver is called directly; the default goes through the manager.
+    const result = await deliverThrough(driver ?? mail, params);
 
     return result.ok
       ? { id: result.id, provider, status: "sent" }

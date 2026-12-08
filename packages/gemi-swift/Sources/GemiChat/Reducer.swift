@@ -122,6 +122,9 @@ extension ChatState {
     case "message-start":
       withMessage(event.string("messageId") ?? "", now: now) { message in
         message["role"] = event["role"]
+        if let turn = event.string("turn"), message["turn"]?.stringValue == nil {
+          message["turn"] = .string(turn)
+        }
       }
 
     case "text-delta":
@@ -136,7 +139,9 @@ extension ChatState {
       if isFinished(id) { return }
       withMessage(id, now: now) { message in
         message["content"] = .array(
-          appendReasoning(message.content, event.string("delta") ?? "", id: event["id"]))
+          appendReasoning(
+            message.content, event.string("delta") ?? "", id: event["id"],
+            providerMetadata: event["providerMetadata"]))
       }
 
     case "output-delta":
@@ -175,6 +180,18 @@ extension ChatState {
         }
         if let index { content[index] = .object(part) } else { content.append(.object(part)) }
         message["content"] = .array(content)
+      }
+
+    case "tool-call-discard":
+      // Partial calls of a model call the provider is asking again (gemi
+      // #1169). Only partials go: a completed call is never discarded.
+      let ids = event["toolCallIds"]?.arrayValue ?? []
+      withMessage(event.string("messageId") ?? "", now: now) { message in
+        message["content"] = .array(
+          message.content.filter {
+            !($0.string("type") == "tool-call" && $0["partial"]?.boolValue == true
+              && ids.contains($0["toolCallId"] ?? .null))
+          })
       }
 
     case "tool-search":
@@ -276,9 +293,12 @@ extension ChatState {
 
     case "awaiting-input":
       runId = event.string("runId")
-      pending = (event["pending"]?.arrayValue ?? []).map {
+      // The questions of this run's turn: another turn's, still waiting
+      // beside it, are kept.
+      let next = (event["pending"]?.arrayValue ?? []).map {
         PendingToolCall(json: $0.objectValue ?? [:])
       }
+      pending = othersTurns(messages: messages, pending: pending, next: next) + next
 
     case "message-end":
       withMessage(event.string("messageId") ?? "", now: now) { message in
@@ -329,7 +349,9 @@ extension ChatState {
 
     case "error":
       error = AgentError(json: event["error"]?.objectValue ?? [:])
-      pending = []
+      // Calls that name their turn are kept: other turns' questions, still
+      // open on the server. A run's own turn holds none by the time it fails.
+      pending = pending.filter { $0.turn != nil }
 
     case "run-end":
       let reason = event.string("finishReason").map { FinishReason(rawValue: $0) }
@@ -510,18 +532,23 @@ private func appendText(_ content: [JSONValue], _ delta: String) -> [JSONValue] 
 
 /// Joins the last part only when the reasoning-item id matches, as
 /// `appendReasoning` in `Agent.ts` does — a stateless client posts this back
-/// and the provider matches on the id.
-private func appendReasoning(_ content: [JSONValue], _ delta: String, id: JSONValue?)
-  -> [JSONValue]
-{
-  if var last = content.last?.objectValue, last.string("type") == "reasoning", last["id"] == id {
+/// and the provider matches on the id. A part that has `providerMetadata` is
+/// closed (#477): it comes on the part's last delta, and the next delta starts
+/// a new part.
+private func appendReasoning(
+  _ content: [JSONValue], _ delta: String, id: JSONValue?, providerMetadata: JSONValue?
+) -> [JSONValue] {
+  if var last = content.last?.objectValue, last.string("type") == "reasoning", last["id"] == id,
+    last["providerMetadata"] == nil
+  {
     last["text"] = .string((last.string("text") ?? "") + delta)
+    if let providerMetadata { last["providerMetadata"] = providerMetadata }
     return content.dropLast() + [.object(last)]
   }
-  if let id, truthy(id) {
-    return content + [["type": "reasoning", "id": id, "text": .string(delta)]]
-  }
-  return content + [["type": "reasoning", "text": .string(delta)]]
+  var part: [String: JSONValue] = ["type": "reasoning", "text": .string(delta)]
+  if let id, truthy(id) { part["id"] = id }
+  if let providerMetadata { part["providerMetadata"] = providerMetadata }
+  return content + [.object(part)]
 }
 
 private func truthy(_ value: JSONValue) -> Bool {
@@ -552,4 +579,56 @@ extension Dictionary where Key == String, Value == JSONValue {
 
 extension JSONValue {
   fileprivate func string(_ key: String) -> String? { self[key]?.stringValue }
+}
+
+/// The turn each tool call in `messages` was asked in, by `toolCallId`.
+private func callTurns(_ messages: [AgentMessage]) -> [String: String?] {
+  var turns: [String: String?] = [:]
+  for message in messages {
+    for part in message.json["content"]?.arrayValue ?? [] {
+      guard let object = part.objectValue, object["type"]?.stringValue == "tool-call",
+        let id = object["toolCallId"]?.stringValue
+      else { continue }
+      turns[id] = .some(message.turn)
+    }
+  }
+  return turns
+}
+
+/// The top-level call a pending one stands for: itself, or the call its
+/// sub-run is nested under.
+private func hostOf(_ call: PendingToolCall) -> String { call.path?.first ?? call.toolCallId }
+
+private func turnOf(_ call: PendingToolCall, _ turns: [String: String?]) -> String? {
+  call.turn ?? turns[hostOf(call)] ?? nil
+}
+
+/// The held calls in `pending` that belong to a turn none of `next` belongs
+/// to: what an `awaiting-input` for one turn leaves standing. None when a
+/// turn can't be told.
+func othersTurns(messages: [AgentMessage], pending: [PendingToolCall], next: [PendingToolCall])
+  -> [PendingToolCall]
+{
+  if pending.isEmpty { return [] }
+  let turns = callTurns(messages)
+  let asking = next.map { turnOf($0, turns) }
+  if asking.isEmpty || asking.contains(where: { $0 == nil }) { return [] }
+  let named = Set(asking.compactMap { $0 })
+  let replaced = Set(next.map(\.toolCallId))
+  return pending.filter { call in
+    guard let turn = turnOf(call, turns) else { return false }
+    return !named.contains(turn) && !replaced.contains(call.toolCallId)
+  }
+}
+
+/// The held calls an answer to the calls in `ids` settles: those calls, and
+/// the other questions of a sub-agent run one of them was asked in (its tool
+/// is re-entered once). Every other held call stays open: another turn's
+/// question (gemi #1355), and another question of the same reply (gemi #1380).
+func settledBy(pending: [PendingToolCall], ids: Set<String>) -> Set<String> {
+  let runs = Set(pending.filter { ids.contains($0.toolCallId) && !($0.path ?? []).isEmpty }.map(hostOf))
+  return Set(
+    pending.filter { call in
+      ids.contains(call.toolCallId) || (!(call.path ?? []).isEmpty && runs.contains(hostOf(call)))
+    }.map(\.toolCallId))
 }

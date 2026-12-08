@@ -30,10 +30,15 @@ export type ResponsesRequest = {
   instructions?: string;
   tools?: ResponsesTool[];
   parallel_tool_calls?: boolean;
+  tool_choice?:
+    | string
+    | { type: "function"; name: string }
+    | { type: "allowed_tools"; mode: "auto" | "required"; tools: { type: "function"; name: string }[] };
   text?: { format: Record<string, unknown> };
   reasoning?: { effort: string; summary?: "auto" };
   temperature?: number;
   max_output_tokens?: number;
+  prompt_cache_key?: string;
 };
 
 export function buildResponsesRequest(
@@ -48,12 +53,43 @@ export function buildResponsesRequest(
     stream: true,
   };
 
+  // After the conversation, so the prefix the cache holds ends before it
+  // (#1345). A developer message: it is the app speaking, not the user.
+  if (params.trailingContext) {
+    body.input.push({
+      role: "developer",
+      content: [{ type: "input_text", text: params.trailingContext }],
+    });
+  }
+
   if (params.systemPrompt) body.instructions = params.systemPrompt;
 
-  const tools = toResponsesTools(params.tools, capabilities);
+  // A step held to some of the tools (#1345): the full list goes out and
+  // `allowed_tools` names what this call may use, so the tool list (the
+  // start of the cached prefix) stays the same. It names functions only: a
+  // list with namespaces or tool search is narrowed instead, as before.
+  let tools = toResponsesTools(params.tools, capabilities);
+  let allowed: string[] | undefined;
+  if (params.allowedTools) {
+    if (tools.every((tool) => tool.type === "function")) {
+      allowed = params.allowedTools;
+    } else {
+      tools = toResponsesTools(narrowTools(params.tools ?? [], params.allowedTools), capabilities);
+    }
+  }
   if (tools.length > 0) {
     body.tools = tools;
     if (!capabilities.parallelToolCalls) body.parallel_tool_calls = false;
+    const choice = params.toolChoice;
+    if (allowed && choice !== "none" && typeof choice !== "object") {
+      body.tool_choice = {
+        type: "allowed_tools",
+        mode: choice === "required" ? "required" : "auto",
+        tools: allowed.map((name) => ({ type: "function", name })),
+      };
+    } else if (choice !== undefined) {
+      body.tool_choice = typeof choice === "string" ? choice : { type: "function", name: choice.name };
+    }
   }
 
   // Deliberately NOT gated on `capabilities.structuredOutput`. An agent that
@@ -92,6 +128,7 @@ export function buildResponsesRequest(
 
   if (typeof params.temperature === "number") body.temperature = params.temperature;
   if (typeof params.maxOutputTokens === "number") body.max_output_tokens = params.maxOutputTokens;
+  if (params.promptCacheKey) body.prompt_cache_key = params.promptCacheKey;
 
   return body;
 }
@@ -125,6 +162,7 @@ export function toResponsesInput(
 
   for (const message of messages) {
     const role = message.role;
+    const replayReasoning = !UNFINISHED_RESPONSE.has(message.finishReason);
     let buffer: Record<string, unknown>[] = [];
 
     const flush = () => {
@@ -177,22 +215,7 @@ export function toResponsesInput(
           // not depend on the answer — it is worth having on the shapes alone —
           // so this comment names the failure rather than a status code nobody
           // checked.)
-          if (part.fileId?.startsWith(ATTACHMENT_ID_PREFIX)) {
-            throw new Error(
-              `FilePart.fileId holds a gemi attachment id (${part.fileId}). That field is the *provider's* file id, from \`fileId\` on the upload response; the \`attachmentId\` goes in \`FilePart.attachmentId\`, is shown to the model as text, and is resolved by a tool through \`ctx.attachments\`.`,
-            );
-          }
-          // A storage-only upload has no provider id, and that is a legal part
-          // now: the model is told the file exists and is not shown it. What
-          // is still refused is a part with NEITHER id — nothing to show and
-          // nothing to name. The emptiness check is `!part.fileId` rather than
-          // a prefix test because `undefined?.startsWith` is `undefined`, and
-          // `file_id: undefined` reaches the vendor as surely as a wrong string.
-          if (!part.fileId && !attachmentId) {
-            throw new Error(
-              "FilePart.fileId is empty and there is no `attachmentId` either. `fileId` is the *provider's* file id and `attachmentId` is gemi's (`gemi_att_…`), both from the upload response; an upload always answers at least one, so a part with neither was built from something other than that answer.",
-            );
-          }
+          assertFilePart(part, attachmentId);
           // Refused once already (#684): the id would be refused again, and the
           // request with it. The model is told the file is there and was not
           // read, and is given the attachment id when there is one, since the
@@ -208,6 +231,7 @@ export function toResponsesInput(
         }
         case "reasoning": {
           flush();
+          if (!replayReasoning) break;
           const item = reasoningItem(part);
           if (item) items.push(item);
           break;
@@ -258,11 +282,31 @@ export function toResponsesInput(
     flush();
   }
 
-  return reconcileToolPairs(items);
+  return reconcileToolPairs(items, waitingOnUser(messages));
 }
 
 /** What is sent for a call whose result never made it into the history. */
 const NO_RESULT_RECORDED = "No result was recorded for this tool call. Assume it did not complete.";
+
+/**
+ * What is sent for a call still waiting on the user's answer (#1380): a
+ * question the turn asked beside one the user has answered, or another turn's.
+ */
+export const WAITING_ON_USER =
+  "No result yet: this is waiting for the user's answer, which they can still give. Do not ask it again or act as if it was answered.";
+
+/**
+ * The top-level calls a transcript is still waiting on the user for: the ones
+ * a message's `pending` stands for (the call itself, or the host of a
+ * sub-agent's question).
+ */
+export function waitingOnUser(messages: readonly AgentMessage[]): Set<string> {
+  const waiting = new Set<string>();
+  for (const message of messages) {
+    for (const call of message.pending ?? []) waiting.add(call.path?.[0] ?? call.toolCallId);
+  }
+  return waiting;
+}
 
 /**
  * Every `function_call` has exactly one `function_call_output`, and no output
@@ -280,7 +324,8 @@ const NO_RESULT_RECORDED = "No result was recorded for this tool call. Assume it
  * So the invariant is enforced here rather than assumed part-by-part: an
  * unpartnered output is dropped, a repeated one is dropped, and a call left
  * dangling by a crash between the call and its result gets a synthetic output
- * saying so. Fabricating that line is the lesser evil — it is true, the model
+ * saying so. A call still waiting on the user's answer (`waiting`, #1380) is
+ * told as that instead. Fabricating that line is the lesser evil — it is true, the model
  * can read it, and the alternative is a conversation that can never be
  * continued.
  *
@@ -291,7 +336,10 @@ const NO_RESULT_RECORDED = "No result was recorded for this tool call. Assume it
  * amended copy of a message instead of replacing it; the store contract now
  * says upsert, and this is the guard for a store that did not read it.
  */
-function reconcileToolPairs(items: ResponsesInputItem[]): ResponsesInputItem[] {
+function reconcileToolPairs(
+  items: ResponsesInputItem[],
+  waiting: ReadonlySet<string>,
+): ResponsesInputItem[] {
   const called = new Set<string>();
   const answered = new Set<string>();
   const kept: ResponsesInputItem[] = [];
@@ -320,7 +368,11 @@ function reconcileToolPairs(items: ResponsesInputItem[]): ResponsesInputItem[] {
     const callId = String(item.call_id);
     if (answered.has(callId)) continue;
     answered.add(callId);
-    out.push({ type: "function_call_output", call_id: callId, output: NO_RESULT_RECORDED });
+    out.push({
+      type: "function_call_output",
+      call_id: callId,
+      output: waiting.has(callId) ? WAITING_ON_USER : NO_RESULT_RECORDED,
+    });
   }
   return out;
 }
@@ -339,7 +391,7 @@ function textContent(role: AgentMessage["role"], text: string): Record<string, u
  * refusing it would fail every later turn of a conversation over a field the
  * model could not have used.
  */
-function attachmentIdOf(part: FilePart): string | undefined {
+export function attachmentIdOf(part: FilePart): string | undefined {
   const id = part.attachmentId;
   return typeof id === "string" && id.startsWith(ATTACHMENT_ID_PREFIX) ? id : undefined;
 }
@@ -367,7 +419,7 @@ function attachmentIdOf(part: FilePart): string | undefined {
  * unsaid, a line that names `photo.png` invites the model to describe a
  * picture it never saw.
  */
-function attachmentLine(part: FilePart, shown: boolean): string {
+export function attachmentLine(part: FilePart, shown: boolean): string {
   const fields = [`id=${JSON.stringify(part.attachmentId)}`];
   if (part.name) fields.push(`name=${JSON.stringify(part.name)}`);
   if (part.mimeType) fields.push(`mimeType=${JSON.stringify(part.mimeType)}`);
@@ -437,15 +489,42 @@ function attachmentLine(part: FilePart, shown: boolean): string {
  * where they agree.
  */
 function fileContent(part: FilePart): Record<string, unknown> {
+  return { type: isImageFile(part) ? "input_image" : "input_file", file_id: part.fileId };
+}
+
+/** Whether a file part goes to the image block. See `fileContent`. */
+export function isImageFile(part: FilePart): boolean {
   const mimeType = part.mimeType?.trim().toLowerCase() ?? "";
   // `""` rather than `undefined` is the shape to expect from a browser that
   // could not type the file: `useChat.uploadFile` writes `data.mimeType ??
   // file.type`, and `File.type` is the empty string, not absent. Both land on
   // the name.
-  const isImage = mimeType
+  return mimeType
     ? mimeType.startsWith("image/") && mimeType !== "image/svg+xml"
     : hasImageExtension(part.name);
-  return { type: isImage ? "input_image" : "input_file", file_id: part.fileId };
+}
+
+/**
+ * The two file parts no request can carry: a gemi attachment id in `fileId`,
+ * and a part with neither id. See the `file` case in `toResponsesInput`.
+ */
+export function assertFilePart(part: FilePart, attachmentId: string | undefined): void {
+  if (part.fileId?.startsWith(ATTACHMENT_ID_PREFIX)) {
+    throw new Error(
+      `FilePart.fileId holds a gemi attachment id (${part.fileId}). That field is the *provider's* file id, from \`fileId\` on the upload response; the \`attachmentId\` goes in \`FilePart.attachmentId\`, is shown to the model as text, and is resolved by a tool through \`ctx.attachments\`.`,
+    );
+  }
+  // A storage-only upload has no provider id, and that is a legal part now:
+  // the model is told the file exists and is not shown it. What is still
+  // refused is a part with NEITHER id — nothing to show and nothing to name.
+  // The emptiness check is `!part.fileId` rather than a prefix test because
+  // `undefined?.startsWith` is `undefined`, and `file_id: undefined` reaches
+  // the vendor as surely as a wrong string.
+  if (!part.fileId && !attachmentId) {
+    throw new Error(
+      "FilePart.fileId is empty and there is no `attachmentId` either. `fileId` is the *provider's* file id and `attachmentId` is gemi's (`gemi_att_…`), both from the upload response; an upload always answers at least one, so a part with neither was built from something other than that answer.",
+    );
+  }
 }
 
 function hasImageExtension(name: string | undefined): boolean {
@@ -506,6 +585,28 @@ function hasImageExtension(name: string | undefined): boolean {
  * there is a 400 that names the format, which is loud and fixes itself.
  */
 const IMAGE_EXTENSIONS = new Set(["jpeg", "jpg", "png", "gif", "webp"]);
+
+/**
+ * The finish reasons of a message whose model response may never have
+ * completed, and whose reasoning is therefore not replayed.
+ *
+ * A reasoning item goes back by id, and the API resolves that id against the
+ * response it stored. A response the stream broke off (a dropped socket,
+ * `streamMaxDurationMs`, a stop, a process that died mid-step) was never
+ * completed, so it was never stored: replaying its `rs_…` id is answered
+ * `400 Item with id 'rs_…' not found.`, and since the id is in the thread, so
+ * is every later turn. Measured in an app on Azure (gpt-6.1-sol): a main step
+ * cut by `streamMaxDurationMs` after its reasoning had started, then every
+ * following turn of that thread failed with exactly that 400.
+ *
+ * The text and tool calls of such a message still go back: they are sent by
+ * value, not by id. Only the reasoning, which is the one part the API looks
+ * up, is left out. When the step did complete and only the run failed later
+ * (a tool, a limit), this drops reasoning that was in fact retrievable, which
+ * costs one turn's prompt-cache hit on that item and nothing else. The other
+ * direction is a thread that can no longer be answered.
+ */
+const UNFINISHED_RESPONSE = new Set<string | undefined>(["error", "aborted", "interrupted"]);
 
 /**
  * Reasoning goes back exactly as it came.
@@ -586,6 +687,9 @@ export function toolResultOutput(part: ToolResultPart): string {
       // with nobody left to record the result. A model told it did not run
       // does it again.
       return `The run was interrupted (the server stopped) while this tool call was in progress, so its result was lost. It may have run in part or in full: check its effects before repeating it.${reason}`;
+    }
+    if (part.cause === "denied-earlier") {
+      return `The user already declined this tool call earlier in this conversation, so it did not run and they were not asked again. Do not ask for it again; carry on without it.${reason}`;
     }
     return `The user declined this tool call, so it did not run.${reason}`;
   }
@@ -735,6 +839,19 @@ export function toResponsesTools(
   if (anyDeferred) out.push({ type: "tool_search" });
 
   return out;
+}
+
+/** `tools` cut to the names in `allowed`: a namespace keeps the members named. */
+function narrowTools(
+  tools: (ProviderToolSpec | ProviderToolNamespace)[],
+  allowed: readonly string[],
+): (ProviderToolSpec | ProviderToolNamespace)[] {
+  const wanted = new Set(allowed);
+  return tools.flatMap((tool): (ProviderToolSpec | ProviderToolNamespace)[] => {
+    if (!isNamespace(tool)) return wanted.has(tool.name) ? [tool] : [];
+    const members = tool.tools.filter((member) => wanted.has(member.name));
+    return members.length > 0 ? [{ ...tool, tools: members }] : [];
+  });
 }
 
 function functionTool(tool: ProviderToolSpec, allowDeferred: boolean): ResponsesTool {

@@ -7,7 +7,44 @@ import type { ConnectionStore } from "./connections/ConnectionStore";
 import type { ProviderConnection } from "./connections/ConnectionManager";
 import type { OAuthConnectionProvider } from "./connections/OAuthConnectionProvider";
 import { SignUpRequest } from "./requests";
-import type { CodeRateLimits } from "./oneTimeCode";
+import { checkFixedSignInCode } from "./fixedCode";
+import type { AuthRateLimitKey, CodeRateLimits } from "./oneTimeCode";
+
+/** What a per-request switch (`AuthSwitch`) is handed (#1135). */
+export interface AuthSwitchContext {
+  req: HttpRequest<any, any>;
+}
+
+/**
+ * An auth flow switch: a boolean, or a function of the request for an app
+ * whose flows differ by host or tenant (#1135). The function is asked on each
+ * request the switch guards, before the body is read; a throw fails the
+ * request (500).
+ *
+ *     password: ({ req }) => req.headers.get("host") !== "app.example.com",
+ */
+export type AuthSwitch =
+  | boolean
+  | ((ctx: AuthSwitchContext) => boolean | Promise<boolean>);
+
+/**
+ * Whether `value` is on for `req`. A function is asked; anything else is read
+ * as a boolean (the config check refuses what is not one at boot).
+ */
+export async function authSwitchOn(
+  value: AuthSwitch | undefined,
+  req: HttpRequest<any, any>,
+): Promise<boolean> {
+  if (typeof value === "function") {
+    return (await value({ req })) === true;
+  }
+  return Boolean(value);
+}
+
+/** Whether `value` can be on for some request: `true`, or a function. */
+export function authSwitchMayBeOn(value: AuthSwitch | undefined): boolean {
+  return value === true || typeof value === "function";
+}
 
 /** What `emailCode.send` is handed. */
 export interface EmailCodeSendArgs {
@@ -33,8 +70,12 @@ export interface EmailCodeSendArgs {
  * are for `POST /auth/email-code` and `/auth/email-code/verify` only.
  */
 export interface EmailCodeConfig {
-  /** Serves `/auth/email-code` and `/auth/email-code/verify`. Default `false`: both answer 404. */
-  enabled?: boolean;
+  /**
+   * Serves `/auth/email-code` and `/auth/email-code/verify`. Default `false`:
+   * both answer 404. A function of the request turns them on per request
+   * (#1135); off, they answer the same 404.
+   */
+  enabled?: AuthSwitch;
   /**
    * Sign-up-or-sign-in: an address with no user gets a code too, and verifying
    * it creates the user (verified, inside the same transaction as
@@ -93,6 +134,76 @@ export interface EmailCodeConfig {
    * Unset, the code is logged outside production and dropped in it.
    */
   send?: (args: EmailCodeSendArgs) => Promise<void> | void;
+  /**
+   * A code `/auth/email-code/verify` accepts for any address, next to the one
+   * it issued: for development, e2e scripts and test servers (#1190). Unset
+   * (the default), `AUTH_FIXED_CODE` is used when that is set; `""` turns both
+   * off. Refused in production: with `NODE_ENV=production` the boot fails while
+   * either is set, unless `allowFixedCodeInProduction` opts in. A code is still requested and sent as before (the debug
+   * email is still written), and wrong guesses still count. `isFixedSignInCode`
+   * from `gemi/services` lets an app's own code flow honour it too.
+   */
+  fixedCode?: string | null;
+  /**
+   * `true` accepts `fixedCode` (or `AUTH_FIXED_CODE`) under
+   * `NODE_ENV=production`, for a local production-build test server (`gemi
+   * start` always sets it). Anyone who knows the code can then sign in as any
+   * user, so the boot logs a warning. Unset (the default),
+   * `AUTH_FIXED_CODE_ALLOW_PRODUCTION=1` opts in; any other value does not.
+   * Never set it on a real deployment.
+   */
+  allowFixedCodeInProduction?: boolean | null;
+}
+
+/**
+ * Rate limits on the email + password routes (#1136), through the same
+ * limiter and keys (`auth.rateLimitKey`) as the email-code limits. Each is
+ * `[count, windowSeconds]` per address and per IP, or `false` to turn one
+ * off. Over a limit: 429 `{ error: { kind: "rate_limit" } }`.
+ */
+export interface PasswordRateLimits {
+  /**
+   * Password guesses: `/auth/sign-in`, `/auth/sign-in-v2` and
+   * `/auth/change-password` (per signed-in address). Default
+   * `{ perEmail: [10, 900], perIp: [50, 900] }`.
+   */
+  signIn?: CodeRateLimits;
+  /** `/auth/sign-up`. Default `{ perEmail: false, perIp: [10, 3600] }`. */
+  signUp?: CodeRateLimits;
+  /**
+   * `/auth/forgot-password`, which mails a link. Default
+   * `{ perEmail: [5, 900], perIp: [20, 900] }`.
+   */
+  forgot?: CodeRateLimits;
+  /**
+   * `/auth/reset-password`, per IP (a reset token is 256 random bits and
+   * names no address). Default `{ perIp: [20, 900] }`.
+   */
+  reset?: CodeRateLimits;
+}
+
+/** `PasswordRateLimits` with every limit set, from the defaults where left out. */
+export function passwordLimitDefaults(
+  config: PasswordRateLimits = {},
+): Required<{ [K in keyof PasswordRateLimits]: Required<CodeRateLimits> }> {
+  return {
+    signIn: {
+      perEmail: config.signIn?.perEmail ?? [10, 900],
+      perIp: config.signIn?.perIp ?? [50, 900],
+    },
+    signUp: {
+      perEmail: config.signUp?.perEmail ?? false,
+      perIp: config.signUp?.perIp ?? [10, 3600],
+    },
+    forgot: {
+      perEmail: config.forgot?.perEmail ?? [5, 900],
+      perIp: config.forgot?.perIp ?? [20, 900],
+    },
+    reset: {
+      perEmail: config.reset?.perEmail ?? false,
+      perIp: config.reset?.perIp ?? [20, 900],
+    },
+  };
 }
 
 /** What `onConnected` is handed. */
@@ -104,7 +215,10 @@ export interface ConnectedArgs {
   /**
    * What the provider said about the account while connecting, when its
    * connection provider reports it (`InstagramConnectionProvider`: `id`,
-   * `user_id`, `username`, `name`, `account_type`, `profile_picture_url`).
+   * `user_id`, `username`, `name`, `account_type`, `profile_picture_url`;
+   * the Facebook, LinkedIn, TikTok, YouTube and X providers: a
+   * `ConnectedAccountProfile` with `id`, `name`, `username`, `avatarUrl` and
+   * the platform's extras, such as `FacebookProfile` or `LinkedInProfile`).
    * Not stored by gemi: keep what you need. `null` otherwise.
    */
   profile: Record<string, unknown> | null;
@@ -126,6 +240,22 @@ export interface UserCreatedContext {
    * carries nothing the application's form sent.
    */
   input: Record<string, unknown>;
+  /**
+   * The request that created the user (#1126): the sign-up, the email-code
+   * verify, or the OAuth callback. For the host, a header or a cookie, such as
+   * which tenant the user belongs to.
+   */
+  req: HttpRequest<any, any>;
+}
+
+/**
+ * What the positional lifecycle hooks (`onSignIn`, `onSignUp`, `onSignOut`,
+ * `onForgotPassword`, `onResetPassword`) are handed last (#1126): the request
+ * that triggered them. A hook written before it existed ignores the extra
+ * argument and keeps working.
+ */
+export interface AuthHookContext {
+  req: HttpRequest<any, any>;
 }
 
 /** What `onAuthenticated` is handed. */
@@ -155,7 +285,13 @@ export type LegacySessionMigrator = (
 // Config key: `auth`.
 export interface AuthConfig {
   basePath?: string;
-  verifyEmail?: boolean;
+  /**
+   * Password sign-in, forgot/reset and change password accept only a verified
+   * address. Default `true`. With `false`, sign-up stores no verification
+   * token and hands `onSignUp` `""`. A function of the request decides it per
+   * request (#1135).
+   */
+  verifyEmail?: AuthSwitch;
   /**
    * The email + password routes. Default `true`. `false` answers 404 on
    * `POST /auth/sign-in`, `sign-in-v2`, `sign-up`, `forgot-password`,
@@ -164,16 +300,29 @@ export interface AuthConfig {
    * Nothing else changes: sign-out, `/auth/me`, email codes and OAuth keep
    * working, and so do `verifyPassword` and `hashPassword` for an app that
    * calls them itself.
+   *
+   * A function of the request switches them per request, for an app serving
+   * several hosts or tenants (#1135): off, the same 404.
    */
-  password?: boolean;
+  password?: AuthSwitch;
+  /**
+   * Rate limits on the password routes (#1136): sign-in (and change
+   * password), sign-up, forgot and reset password. See `PasswordRateLimits`
+   * for the defaults; partitioned by `rateLimitKey` like the email-code limits.
+   */
+  passwordLimits?: PasswordRateLimits;
   /**
    * The magic-link + PIN pair. Default `true`. `false` answers 404 on
    * `POST /auth/magic-link`, `sign-in-with-pin` and `sign-in-with-pin-v2`
    * (#879). The `/auth/sign-in/magic-link` page (the `auth/MagicLinkSignIn`
    * view) stays while `emailCode.enabled` is on, since it takes the link
    * `emailCode.send` is handed; with both off it is not mounted (#1040).
+   *
+   * A function of the request switches them per request (#1135): off, the
+   * same 404. The `/auth/sign-in/magic-link` page answers 404 on a request
+   * where both this and `emailCode.enabled` are off.
    */
-  magicLink?: boolean;
+  magicLink?: AuthSwitch;
   /**
    * Where a signed-in user goes when there is no intended URL to return to —
    * the fallback of `Auth.intendedUrl()` and of the OAuth callback's
@@ -350,28 +499,54 @@ export interface AuthConfig {
    */
   onUserCreated?: (user: User, context: UserCreatedContext) => Promise<void>;
 
+  // Each hook below is handed the request that triggered it last (#1126):
+  // `{ req }` after the positional arguments, or `req` beside the fields of
+  // `onMagicLinkCreated`'s object.
   onSignUp?: (
     user: User,
     verificationToken: string,
     search: Record<string, string>,
+    context: AuthHookContext,
   ) => Promise<void> | void;
   onSignIn?: (
     session: any,
     search: Record<string, string>,
+    context: AuthHookContext,
   ) => Promise<void> | void;
-  onSignOut?: (session: any) => Promise<void> | void;
+  onSignOut?: (session: any, context: AuthHookContext) => Promise<void> | void;
   onForgotPassword?: (
     user: any,
     verificationToken: string,
+    context: AuthHookContext,
   ) => Promise<void> | void;
-  onResetPassword?: (session: any) => Promise<void> | void;
+  onResetPassword?: (session: any, context: AuthHookContext) => Promise<void> | void;
   onMagicLinkCreated?: (
     session: any,
-    args: { email: string; token: string; pin: string },
+    args: { email: string; token: string; pin: string; req: HttpRequest<any, any> },
   ) => Promise<void> | void;
 
   /** One-time email codes, and the limits on the magic-link PIN routes. See `EmailCodeConfig`. */
   emailCode?: EmailCodeConfig;
+
+  /**
+   * Partitions the keys of gemi's auth rate limits (#1125): the email-code and
+   * magic-link request, verify and link limits (`emailCode.requestLimit`,
+   * `emailCode.verifyLimit`) and the password limits (`passwordLimits`, #1136),
+   * per address and per IP. Answer a string derived
+   * from the request, such as the tenant the host names, and that counter is
+   * kept per partition, so the same address in two tenants does not share a
+   * budget. `args.limit` says which counter is asked about, so an app can
+   * partition the per-address counter and keep one per-IP budget across
+   * tenants. Answer nothing to keep the key as it is.
+   *
+   * Unset (the default), every key is exactly what it was.
+   *
+   *     rateLimitKey: ({ req, limit }) =>
+   *       limit === "perEmail" ? (req.headers.get("host") ?? undefined) : undefined,
+   *
+   * A throw fails the request (500), the limit unspent.
+   */
+  rateLimitKey?: AuthRateLimitKey;
 
   /**
    * The code to issue for `email`, on `/auth/magic-link`, `Auth.createMagicLink`
@@ -413,15 +588,23 @@ function checkEmailCodeNumber(name: string, value: number, min: number, max = In
 }
 
 /**
- * Throws on a `password` or `magicLink` that is not a boolean: `"false"` would
+ * Throws on a `password`, `magicLink`, `verifyEmail` or `emailCode.enabled`
+ * that is neither a boolean nor a function of the request: `"false"` would
  * leave the routes on. Run at boot by `AuthServiceProvider`, and again when
  * the config is merged.
  */
 export function checkAuthFlowSwitches(config: AuthConfig | null = {}) {
-  for (const name of ["password", "magicLink"] as const) {
-    const value: unknown = config?.[name];
-    if (value !== undefined && typeof value !== "boolean") {
-      throw new Error(`auth.${name} must be true or false, got ${JSON.stringify(value)}`);
+  const switches: Array<[string, unknown]> = [
+    ["password", config?.password],
+    ["magicLink", config?.magicLink],
+    ["verifyEmail", config?.verifyEmail],
+    ["emailCode.enabled", config?.emailCode?.enabled],
+  ];
+  for (const [name, value] of switches) {
+    if (value !== undefined && typeof value !== "boolean" && typeof value !== "function") {
+      throw new Error(
+        `auth.${name} must be true, false or a function of the request, got ${JSON.stringify(value)}`,
+      );
     }
   }
 }
@@ -437,6 +620,7 @@ export function emailCodeDefaults(config: EmailCodeConfig = {}): Required<EmailC
   checkEmailCodeNumber("linkExpiresInMinutes", linkExpiresInMinutes, 1);
   checkEmailCodeNumber("maxAttempts", maxAttempts, 1);
   checkEmailCodeNumber("activeCodes", activeCodes, 1, 5);
+  checkFixedSignInCode(config);
   return {
     enabled: config.enabled ?? false,
     createUser: config.createUser ?? false,
@@ -461,6 +645,8 @@ export function emailCodeDefaults(config: EmailCodeConfig = {}): Required<EmailC
           console.info(`[gemi] email code for ${email}: ${code} (set auth.emailCode.send to deliver it)`);
         }
       }),
+    fixedCode: config.fixedCode ?? null,
+    allowFixedCodeInProduction: config.allowFixedCodeInProduction ?? null,
   };
 }
 
@@ -491,8 +677,8 @@ export async function verifyPasswordHash(
 }
 
 /**
- * One `oauthProviders` entry: a provider, or a provider behind a feature flag.
- * See `AuthConfig.oauthProviders`.
+ * One `oauthProviders` entry: a provider, or a provider behind a feature flag
+ * or a per-request switch. See `AuthConfig.oauthProviders`.
  */
 export type OAuthProviderEntry =
   | OAuthProvider
@@ -504,19 +690,35 @@ export type OAuthProviderEntry =
        * leaves it out.
        */
       feature?: FeatureKey;
+      /**
+       * Whether the provider is offered, as a boolean or a function of the
+       * request (#1135), such as whether the tenant the host names has
+       * configured its own client. Off answers like an off `feature`. Both
+       * set, both must be on. Default `true`.
+       */
+      enabled?: AuthSwitch;
     };
 
-/** Splits an `oauthProviders` entry into its provider and its feature gate. */
+/** Splits an `oauthProviders` entry into its provider and its gates. */
 export function oauthProviderEntry(entry: OAuthProviderEntry | undefined): {
   provider: OAuthProvider;
   feature?: string;
+  enabled?: AuthSwitch;
 } | null {
   if (!entry) return null;
   if (typeof (entry as OAuthProvider).getRedirectUrl === "function") {
     return { provider: entry as OAuthProvider };
   }
-  const { provider, feature } = entry as { provider: OAuthProvider; feature?: string };
-  return { provider, ...(feature !== undefined ? { feature } : {}) };
+  const { provider, feature, enabled } = entry as {
+    provider: OAuthProvider;
+    feature?: string;
+    enabled?: AuthSwitch;
+  };
+  return {
+    provider,
+    ...(feature !== undefined ? { feature } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+  };
 }
 
 /**
@@ -526,10 +728,21 @@ export function oauthProviderEntry(entry: OAuthProviderEntry | undefined): {
 export function checkOAuthProviders(providers: Record<string, OAuthProviderEntry> | undefined) {
   for (const [name, entry] of Object.entries(providers ?? {})) {
     if (typeof (entry as OAuthProvider)?.getRedirectUrl === "function") continue;
-    const wrapped = entry as { provider?: OAuthProvider; feature?: unknown } | null;
+    const wrapped = entry as
+      | { provider?: OAuthProvider; feature?: unknown; enabled?: unknown }
+      | null;
     if (typeof wrapped?.provider?.getRedirectUrl !== "function") {
       throw new Error(
-        `auth.oauthProviders.${name} must be an OAuthProvider, or { provider, feature } with an OAuthProvider.`,
+        `auth.oauthProviders.${name} must be an OAuthProvider, or { provider, feature, enabled } with an OAuthProvider.`,
+      );
+    }
+    if (
+      wrapped.enabled !== undefined &&
+      typeof wrapped.enabled !== "boolean" &&
+      typeof wrapped.enabled !== "function"
+    ) {
+      throw new Error(
+        `auth.oauthProviders.${name}.enabled must be true, false or a function of the request.`,
       );
     }
     if (
@@ -563,6 +776,7 @@ export function authConfigDefaults(
     basePath: "/auth",
     verifyEmail: true,
     password: true,
+    passwordLimits: passwordLimitDefaults(config.passwordLimits),
     magicLink: true,
     redirectPath: "/dashboard",
     signInPath: "/auth/sign-in",
@@ -587,7 +801,9 @@ export function authConfigDefaults(
     // choose and the millisecond is within a second of their own request.
     generateForgotPasswordToken: async () => randomBytes(32).toString("hex"),
     generateEmailVerificationToken: () => {
-      if (!(config.verifyEmail ?? true)) {
+      // A per-request `verifyEmail` is decided by `signUp`, which has the
+      // request; this only knows the static switch.
+      if (config.verifyEmail === false) {
         return "";
       }
       return randomBytes(32).toString("hex");
@@ -607,6 +823,7 @@ export function authConfigDefaults(
     onMagicLinkCreated: () => {},
     emailCode: emailCodeDefaults(config.emailCode),
     generateCode: () => undefined,
+    rateLimitKey: () => undefined,
     onAuthenticated: () => {},
   };
 }

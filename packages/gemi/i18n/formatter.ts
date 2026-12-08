@@ -14,6 +14,8 @@
  * sides print the same text.
  */
 
+import { isolate, needsIsolation, textDirection, type TextDirection } from "./direction";
+
 export type DateInput = Date | number | string;
 
 export interface FormatterInit {
@@ -21,11 +23,15 @@ export interface FormatterInit {
   locale: string;
   /** IANA time zone, such as `UTC` or `Europe/Istanbul`. */
   timeZone: string;
+  /** The direction `locale` is written in; derived from `locale` when omitted. */
+  dir?: TextDirection;
 }
 
 export interface Formatter {
   readonly locale: string;
   readonly timeZone: string;
+  /** The direction the locale is written in, `"ltr"` or `"rtl"`. */
+  readonly dir: TextDirection;
   /** A date, `{ dateStyle: "medium" }` unless options are given. */
   date(value: DateInput, options?: Intl.DateTimeFormatOptions): string;
   /** A time of day, `{ timeStyle: "short" }` unless options are given. */
@@ -38,7 +44,18 @@ export interface Formatter {
     unit: Intl.RelativeTimeFormatUnit,
     options?: Intl.RelativeTimeFormatOptions,
   ): string;
+  /**
+   * A list ("a, b and c"). Items are bidi-isolated (FSI…PDI) in a
+   * right-to-left locale, and in any locale when the item holds
+   * right-to-left text, so a Hebrew name cannot swap places with its comma.
+   */
   list(values: Iterable<string>, options?: Intl.ListFormatOptions): string;
+  /**
+   * `value` wrapped in FSI…PDI, for concatenating a formatted price, date or
+   * user-supplied name into text by hand. Interpolating through a dictionary
+   * does this already. For JSX, prefer `<bdi>`.
+   */
+  isolate(value: string | number | bigint): string;
   /** The CLDR plural category for `count`: `one`, `few`, `other`, … */
   plural(count: number, options?: Intl.PluralRulesOptions): Intl.LDMLPluralRule;
   /**
@@ -113,6 +130,7 @@ function hasDateTimeFields(options: Intl.DateTimeFormatOptions): boolean {
 
 export function createFormatter(init: FormatterInit): Formatter {
   const { locale, timeZone } = init;
+  const dir = init.dir ?? textDirection(locale);
 
   const dateTimeFormat = (options: Intl.DateTimeFormatOptions = {}) => {
     // `??`, not a spread: `{ timeZone: undefined }` would otherwise drop the
@@ -139,6 +157,7 @@ export function createFormatter(init: FormatterInit): Formatter {
   return {
     locale,
     timeZone,
+    dir,
     date(value, options) {
       return dateTimeFormat(withDefaults(options, { dateStyle: "medium" })).format(
         toDate(value),
@@ -167,11 +186,26 @@ export function createFormatter(init: FormatterInit): Formatter {
       ).format(value, unit);
     },
     list(values, options = {}) {
+      const items = Array.from(values);
+      // The items are put back from `formatToParts` rather than formatted
+      // pre-isolated: newer ICU (Bun's) isolates right-to-left items itself and
+      // older ICU (most browsers today) does not, so the same list would print
+      // differently on the server and in the hydrating browser — or isolated
+      // twice. Taking only the separators from `Intl` gives one answer.
+      let index = 0;
       return cached(
         `l|${locale}|${JSON.stringify(options)}`,
         () => new Intl.ListFormat(locale, options),
-      ).format(values);
+      )
+        .formatToParts(items)
+        .map((part) => {
+          if (part.type !== "element") return part.value;
+          const item = items[index++] ?? part.value;
+          return needsIsolation(item, dir) ? isolate(item) : item;
+        })
+        .join("");
     },
+    isolate,
     plural(count, options = {}) {
       return cached(
         `p|${locale}|${JSON.stringify(options)}`,

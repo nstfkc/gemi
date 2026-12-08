@@ -5,13 +5,20 @@ import { ClientRouter } from "./ClientRouter";
 import type { QueryConfig } from "./QueryManagerContext";
 import { ErrorBoundary } from "react-error-boundary";
 import { initialViewModulesReady } from "./ComponentContext";
+import { documentElement } from "./documentTree";
+import { describeCaughtError } from "./describeCaughtError";
 import {
   configureChunkLoadRecovery,
   recoverFromChunkLoadError,
   type ChunkLoadRecoveryOptions,
 } from "./chunkLoadRecovery";
 import { configureRealtime } from "./realtime/loader";
+import { loadURLPattern } from "./urlPattern";
 import type { RealtimeOptions } from "./realtime/RealtimeClient";
+import {
+  configureAuthenticationErrors,
+  type OnAuthenticationError,
+} from "./authenticationErrors";
 
 export interface InitOptions {
   /**
@@ -35,6 +42,20 @@ export interface InitOptions {
    * 60 000).
    */
   realtime?: RealtimeOptions;
+  /**
+   * What happens when an `/api` query or mutation on an open page is refused
+   * because nobody is signed in any more (an `authentication` 401 — a session
+   * that ended while the tab stayed open). Off by default: the query keeps its
+   * error and the mutation's caller gets it, as before.
+   *
+   * gemi first asks `/auth/me` once, uncached, a second later; only when that
+   * is refused as well does it act, once per incident. `"redirect"` sends the
+   * tab to the sign-in page with the current page as `?redirect=`; a function
+   * gets `{ source, path, error, signInUrl, redirect }` and decides. When
+   * `/auth/me` still has a user, the failed queries are fetched again instead.
+   * `authorization` and `permission` refusals are never reported.
+   */
+  onAuthenticationError?: OnAuthenticationError;
 }
 
 /**
@@ -75,6 +96,7 @@ export function init(
   options: InitOptions = {},
 ) {
   configureChunkLoadRecovery(options.chunkLoadRecovery);
+  configureAuthenticationErrors(options.onAuthenticationError);
   if (options.realtime) configureRealtime(options.realtime);
   if (typeof window !== "undefined" && options.chunkLoadRecovery !== false) {
     installPreloadErrorRecovery();
@@ -93,7 +115,9 @@ export function init(
     // reached that handler. Deferring it past a `.then` puts the throw in a
     // rejection no `window.onerror` reporter sees, and the page sits
     // permanently unhydrated with nothing raised.
-    void initialViewModulesReady
+    // And until `URLPattern` exists: native almost everywhere, else the
+    // polyfill, loaded only for the browsers that need it (#1162).
+    void Promise.all([initialViewModulesReady, loadURLPattern()])
       .then(() => hydrate(RootLayout, options))
       .catch((e) => {
         setTimeout(() => {
@@ -106,9 +130,8 @@ export function init(
 function hydrate(RootLayout: ComponentType<any>, options: InitOptions) {
   hydrateRoot(
     document,
-    <>
-      <></>
-      <></>
+    // The server's shape, so `useId` agrees (#1200).
+    documentElement(
       <ErrorBoundary fallback={<div />}>
         <ServerDataProvider>
           <ClientRouter
@@ -116,18 +139,23 @@ function hydrate(RootLayout: ComponentType<any>, options: InitOptions) {
             queryConfig={options.queryConfig}
           />
         </ServerDataProvider>
-      </ErrorBoundary>
-    </>,
+      </ErrorBoundary>,
+    ),
     {
-      onCaughtError: (error) => {
+      onCaughtError: (error, errorInfo) => {
         console.error(error);
         // @ts-ignore
         if (import.meta.env.DEV) {
+          // The value alone can print as `{}` (#1407); this line always says
+          // what was thrown and where.
+          const description = describeCaughtError(error, errorInfo?.componentStack);
+          console.error(description);
           const ErrorOverlay = customElements.get("vite-error-overlay");
           if (ErrorOverlay) {
             const overlay = new ErrorOverlay({
-              message: (error as any).message,
-              stack: (error as any).stack || "",
+              message:
+                error instanceof Error ? error.message : description.split("\n", 1)[0],
+              stack: (error as any)?.stack || "",
             });
             document.body.appendChild(overlay);
           }
@@ -160,9 +188,14 @@ export function create(
     prefetchedData,
     pageData: {},
   };
-  createRoot(document.getElementById("root")).render(
-    <ServerDataProvider>
-      <ClientRouter viewImportMap={viewImportMap} RootLayout={RootLayout} />
-    </ServerDataProvider>,
-  );
+  const render = () =>
+    createRoot(document.getElementById("root")).render(
+      <ServerDataProvider>
+        <ClientRouter viewImportMap={viewImportMap} RootLayout={RootLayout} />
+      </ServerDataProvider>,
+    );
+  // Synchronous where `URLPattern` is native, as before (#1162).
+  const loading = loadURLPattern();
+  if (loading) void loading.then(render);
+  else render();
 }

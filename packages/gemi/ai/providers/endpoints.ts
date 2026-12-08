@@ -21,11 +21,52 @@
  * here knows about Responses, files or images.
  */
 
+import { assertRetryPolicy, type ProviderRetryPolicy } from "./http";
+
 export type ProviderConfig = {
   apiKey?: string;
   baseURL?: string;
   timeoutMs?: number;
+  /**
+   * The longest a streamed answer may go without sending anything (an event or
+   * a keepalive) once its response has started. Every chunk resets it. When it
+   * runs out the attempt is aborted with a retryable `ProviderTimeoutError`:
+   * before the first content event it is asked again like any other dropped
+   * stream, after it the call ends with an error. Default
+   * `DEFAULT_STREAM_IDLE_TIMEOUT_MS` (120 s); `0` turns it off.
+   */
+  streamIdleTimeoutMs?: number;
+  /**
+   * The longest one attempt's stream may run, from its response headers to its
+   * last event, however steadily it keeps sending (#1169). No chunk resets it.
+   * When it runs out the attempt is aborted with a retryable `provider_error`.
+   * Default `DEFAULT_STREAM_MAX_DURATION_MS` (300 s); `0` turns it off.
+   */
+  streamMaxDurationMs?: number;
+  /**
+   * The most argument text one tool call may stream without finishing (#1169),
+   * in characters. Past it the attempt is aborted with a retryable
+   * `provider_error`, as a runaway generation. Default `0`, off: how large a
+   * legitimate call gets depends entirely on the app's tools.
+   */
+  maxToolArgumentChars?: number;
+  /**
+   * The longest run of white space, outside strings, that one tool call's
+   * arguments may end in while they stream (#1334), in characters. Past it the
+   * call is a runaway: whole JSON is finished as written (trimmed) and the
+   * answer ends there; otherwise the call is cut like one past
+   * `maxToolArgumentChars` (retried, then answered with the tool's error under
+   * `onToolArgumentsTooLong`). Default `DEFAULT_MAX_TOOL_ARGUMENT_WHITESPACE`
+   * (1,000); `0` turns it off. White space inside strings never counts.
+   */
+  maxToolArgumentWhitespace?: number;
   maxRetries?: number;
+  /**
+   * A patience budget for retryable failures, beyond the quick `maxRetries`
+   * (#1258): `{ patienceMs, initialWaitMs?, maxWaitMs? }`. See
+   * `ProviderRetryPolicy`. Absent: the quick retries only, as before.
+   */
+  retry?: ProviderRetryPolicy;
   headers?: Record<string, string>;
 };
 
@@ -72,16 +113,82 @@ export type ProviderTarget = {
   /** Called per request. See the Azure branch for why that is not an accident. */
   headers: () => Promise<Record<string, string>>;
   timeoutMs: number;
+  /** See `ProviderConfig.streamIdleTimeoutMs`. `0` is off. */
+  streamIdleTimeoutMs: number;
+  /** See `ProviderConfig.streamMaxDurationMs`. `0` is off. */
+  streamMaxDurationMs: number;
+  /** See `ProviderConfig.maxToolArgumentChars`. `0` is off. */
+  maxToolArgumentChars: number;
+  /** See `ProviderConfig.maxToolArgumentWhitespace`. `0` is off. */
+  maxToolArgumentWhitespace: number;
   maxRetries: number;
+  /** See `ProviderConfig.retry`. */
+  retry?: ProviderRetryPolicy;
 };
 
 /** Long enough for a reasoning model to think before it says anything, short
  *  enough that a hung connection is not mistaken for a slow one. For a streamed
- *  call it only covers getting a response; the stream that follows has no
- *  deadline. For a one-shot call it is the whole deadline — which is why the
+ *  call it only covers getting a response; the stream that follows is bounded
+ *  by `streamIdleTimeoutMs` instead. For a one-shot call it is the whole deadline — which is why the
  *  images path sets its own, and why `retryTimeouts` exists. */
 export const DEFAULT_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_RETRIES = 2;
+
+/**
+ * How long a streamed answer may stay silent once it has started (#1167).
+ *
+ * `timeoutMs` stops at the response headers, and a Responses stream sends its
+ * headers (and `response.created`) within a second or so, so before this
+ * nothing bounded a stream that went quiet: a stalled step waited for the
+ * run's `maxRunDurationMs`. Seen on an Azure deployment: completed steps took
+ * 1–12 s with the first event after 1–5 s, and the one that stalled sent
+ * nothing more for ten minutes.
+ *
+ * WHY NOT SHORTER. The cost of the two mistakes is not symmetric. Too long, and
+ * a rare stall takes two minutes to notice instead of one. Too short, and a
+ * reasoning model at a high effort, which can think for a long while between
+ * two events, is cut off mid-thought on every hard request, retried (and billed)
+ * up to `maxRetries` times, and fails anyway. So the default matches the
+ * header timeout, which already had to be long enough for a model to think
+ * before saying anything. An app on low effort can set it lower.
+ */
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000;
+
+/**
+ * How long one attempt's stream may run in all, however steadily it sends
+ * (#1169).
+ *
+ * `streamIdleTimeoutMs` cannot see a stream that keeps trickling: seen on an
+ * Azure deployment, one function call whose argument deltas kept coming for
+ * 500 s (1,228 deltas against 20–60 normally), each one resetting the idle
+ * clock, until the run's `maxRunDurationMs` ended the whole run. Completed
+ * calls of the same agent took 4 s at p50 and 43 s at most.
+ *
+ * WHY 300 S. The same asymmetry as the idle limit, sharper. A limit that cuts a
+ * legitimate call does not just cost a retry: the retry is the same long call
+ * and is cut again, so a request that used to work now always fails. Five
+ * minutes leaves room for a reasoning model at a high effort that thinks for
+ * minutes before writing, and for a long answer or a large tool call (about
+ * 15–30k output tokens at common streaming rates). And it is half the default
+ * `maxRunDurationMs` (ten minutes), so a run that hits a runaway early still
+ * has the time to ask again and finish. An app whose calls are short (a low
+ * reasoning effort, small tools) can set it much lower.
+ */
+export const DEFAULT_STREAM_MAX_DURATION_MS = 300_000;
+
+/**
+ * How much white space a tool call's arguments may end in, outside strings,
+ * before the call counts as a runaway (#1334).
+ *
+ * Seen on an Azure deployment: a call wrote its arguments whole (1,764 and
+ * 6,287 characters) and then streamed about 150,000 characters of line breaks
+ * and spaces, an event every 0.1–0.5 s, so neither the idle limit nor anything
+ * but `streamMaxDurationMs` ended it, five minutes later. Real JSON, even
+ * pretty-printed and deeply nested, has a few dozen characters of white space
+ * between two tokens; white space inside strings (code, prose) is not counted
+ * at all, so 1,000 is far from anything a legitimate call writes.
+ */
+export const DEFAULT_MAX_TOOL_ARGUMENT_WHITESPACE = 1_000;
 
 export function env(name: string): string | undefined {
   return typeof process === "undefined" ? undefined : process.env?.[name];
@@ -180,7 +287,12 @@ export function openAITarget(
       };
     },
     timeoutMs: config.timeoutMs ?? defaults.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    streamIdleTimeoutMs: config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    streamMaxDurationMs: config.streamMaxDurationMs ?? DEFAULT_STREAM_MAX_DURATION_MS,
+    maxToolArgumentChars: config.maxToolArgumentChars ?? 0,
+    maxToolArgumentWhitespace: config.maxToolArgumentWhitespace ?? DEFAULT_MAX_TOOL_ARGUMENT_WHITESPACE,
     maxRetries: config.maxRetries ?? DEFAULT_MAX_RETRIES,
+    ...retryPolicy(config),
   };
 }
 
@@ -218,7 +330,123 @@ export function azureTarget(config: AzureConfig, defaults: TargetDefaults = {}):
       return { ...(apiKey ? { "api-key": apiKey } : {}), ...config.headers };
     },
     timeoutMs: config.timeoutMs ?? defaults.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    streamIdleTimeoutMs: config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    streamMaxDurationMs: config.streamMaxDurationMs ?? DEFAULT_STREAM_MAX_DURATION_MS,
+    maxToolArgumentChars: config.maxToolArgumentChars ?? 0,
+    maxToolArgumentWhitespace: config.maxToolArgumentWhitespace ?? DEFAULT_MAX_TOOL_ARGUMENT_WHITESPACE,
     maxRetries: config.maxRetries ?? DEFAULT_MAX_RETRIES,
+    ...retryPolicy(config),
+  };
+}
+
+/**
+ * The Messages API version sent as `anthropic-version`. `2026-10-21` is the
+ * version the current SDKs send: on it `temperature`, `top_p` and `top_k` are a
+ * 400 on every model, which is why `buildMessagesRequest` never sends them.
+ */
+export const ANTHROPIC_VERSION = "2026-10-21";
+
+/** `AnthropicProvider`'s config. */
+export type AnthropicConfig = ProviderConfig & {
+  /**
+   * The workspace to bill and scope requests to, sent as
+   * `anthropic-workspace-id` on every request (Messages and Files). Needed for
+   * an API key that is not scoped to a workspace, which the API otherwise
+   * answers with a 400. Else `ANTHROPIC_WORKSPACE_ID`; unset sends no header.
+   */
+  workspaceId?: string;
+};
+
+/**
+ * Anthropic's API, `https://api.anthropic.com` unless `baseURL` (or
+ * `ANTHROPIC_BASE_URL`) names a gateway in front of it. The base is the host,
+ * as the SDKs take it; a trailing `/v1` is accepted too and not doubled.
+ *
+ * Authenticates with `x-api-key` (`apiKey`, else `ANTHROPIC_API_KEY`), or
+ * with `ANTHROPIC_AUTH_TOKEN` as a bearer when there is no key (the SDKs'
+ * order), read per request like the others. `workspaceId` (else
+ * `ANTHROPIC_WORKSPACE_ID`) adds `anthropic-workspace-id`.
+ */
+export function anthropicTarget(config: AnthropicConfig, defaults: TargetDefaults = {}): ProviderTarget {
+  const host = config.baseURL ?? env("ANTHROPIC_BASE_URL") ?? "https://api.anthropic.com";
+  return messagesTarget(host, config, defaults, async () => {
+    const workspaceId = config.workspaceId ?? env("ANTHROPIC_WORKSPACE_ID");
+    const workspace = workspaceId ? { "anthropic-workspace-id": workspaceId } : {};
+    const apiKey = config.apiKey ?? env("ANTHROPIC_API_KEY");
+    if (apiKey) return { "x-api-key": apiKey, ...workspace };
+    const token = env("ANTHROPIC_AUTH_TOKEN");
+    return token ? { authorization: `Bearer ${token}`, ...workspace } : workspace;
+  });
+}
+
+/** `AzureAnthropicProvider`'s config: the Azure OpenAI fields that apply. */
+export type FoundryConfig = ProviderConfig & {
+  /**
+   * The resource's Anthropic base, `https://<resource>.services.ai.azure.com/anthropic`
+   * (the deployment's Target URI without `/v1/messages`). `baseURL` works too.
+   */
+  endpoint?: string;
+  /** Just the resource name; expanded to the base above. */
+  resourceName?: string;
+  /** The deployment to call, when it is not named after the model. */
+  deployment?: string;
+  /** For Entra ID instead of a key, called per request (tokens expire). */
+  getToken?: () => Promise<string>;
+};
+
+/**
+ * Claude on Azure AI Foundry: the same Messages API under the resource's
+ * `/anthropic` path. The settings and their environment variables are the
+ * ones Anthropic's Foundry SDK clients read: `endpoint`/`baseURL` or
+ * `ANTHROPIC_FOUNDRY_BASE_URL`, else `resourceName` or
+ * `ANTHROPIC_FOUNDRY_RESOURCE`; the key in `api-key` (`apiKey`, else
+ * `ANTHROPIC_FOUNDRY_API_KEY`), or an Entra token from `getToken` as a bearer
+ * (scope `https://ai.azure.com/.default`).
+ */
+export function foundryTarget(config: FoundryConfig, defaults: TargetDefaults = {}): ProviderTarget {
+  const resource = config.resourceName ?? env("ANTHROPIC_FOUNDRY_RESOURCE");
+  const host =
+    config.baseURL ??
+    config.endpoint ??
+    env("ANTHROPIC_FOUNDRY_BASE_URL") ??
+    (resource ? `https://${resource.trim()}.services.ai.azure.com/anthropic` : "");
+  // Without one, every request would go to a relative `/v1/messages` and fail
+  // as a network error that names nothing.
+  if (!host.trim()) {
+    throw new Error(
+      "AzureAnthropicProvider has no Foundry endpoint. Set `endpoint` (the deployment's Target URI without `/v1/messages`, e.g. `https://<resource>.services.ai.azure.com/anthropic`) or `resourceName`, or the ANTHROPIC_FOUNDRY_BASE_URL or ANTHROPIC_FOUNDRY_RESOURCE environment variable.",
+    );
+  }
+  return messagesTarget(host, config, defaults, async () => {
+    if (config.getToken) return { authorization: `Bearer ${await config.getToken()}` };
+    const apiKey = config.apiKey ?? env("ANTHROPIC_FOUNDRY_API_KEY");
+    return apiKey ? { "api-key": apiKey } : {};
+  });
+}
+
+/** What Anthropic and Foundry share: `/v1` under the host, and the version. */
+function messagesTarget(
+  host: string,
+  config: ProviderConfig,
+  defaults: TargetDefaults,
+  auth: () => Promise<Record<string, string>>,
+): ProviderTarget {
+  const base = host.trim().replace(/\/+$/, "").replace(/\/v1$/, "");
+  return {
+    base: `${base}/v1`,
+    query: "",
+    headers: async () => ({
+      ...(await auth()),
+      "anthropic-version": ANTHROPIC_VERSION,
+      ...config.headers,
+    }),
+    timeoutMs: config.timeoutMs ?? defaults.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    streamIdleTimeoutMs: config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    streamMaxDurationMs: config.streamMaxDurationMs ?? DEFAULT_STREAM_MAX_DURATION_MS,
+    maxToolArgumentChars: config.maxToolArgumentChars ?? 0,
+    maxToolArgumentWhitespace: config.maxToolArgumentWhitespace ?? DEFAULT_MAX_TOOL_ARGUMENT_WHITESPACE,
+    maxRetries: config.maxRetries ?? DEFAULT_MAX_RETRIES,
+    ...retryPolicy(config),
   };
 }
 
@@ -246,4 +474,10 @@ export function azureRealtimeTarget(
 ): ProviderTarget {
   const target = azureTarget(config, defaults);
   return { ...target, base: `${azureResourceBase(config)}/v1`, query: "" };
+}
+
+/** `ProviderConfig.retry`, checked, for a target. */
+function retryPolicy(config: ProviderConfig): { retry?: ProviderRetryPolicy } {
+  assertRetryPolicy(config.retry);
+  return config.retry ? { retry: config.retry } : {};
 }

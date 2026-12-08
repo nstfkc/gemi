@@ -26,6 +26,10 @@ export {
   assertDeletablePrefix,
 } from "./file-storage/drivers/FileStorageDriver";
 export {
+  StorageFetchTimeoutError,
+  type StorageFetchTimeoutLimit,
+} from "./file-storage/fetchTimeouts";
+export {
   type PutFromUrlOptions,
   type PutFromUrlResult,
 } from "./file-storage/putFromUrl";
@@ -68,6 +72,10 @@ export {
   type RedisRateLimiterFailureMode,
   type RateLimiterRedisClient,
 } from "./rate-limiter/drivers/RedisRateLimiterDriver";
+export {
+  DatabaseRateLimiter,
+  type DatabaseRateLimiterOptions,
+} from "./rate-limiter/drivers/DatabaseRateLimiterDriver";
 export { RateLimiterDriver } from "./rate-limiter/drivers/RateLimiterDriver";
 export type { ConsumeParams, RateLimitResult } from "./rate-limiter/types";
 export type { ConsumeOptions, RateLimitMessage } from "./rate-limiter/RateLimiter";
@@ -77,6 +85,12 @@ export { MailServiceProvider } from "./email/MailServiceProvider";
 export { MailManager } from "./email/MailManager";
 export { EmailDriver } from "./email/drivers/EmailDriver";
 export { ResendDriver } from "./email/drivers/ResendDriver";
+export {
+  AcsDriver,
+  type AcsDriverConfig,
+  type AcsEmailClientLike,
+  type AcsEmailMessage,
+} from "./email/drivers/AcsDriver";
 export type {
   EmailAttachment,
   EmailDeliveryResult,
@@ -94,6 +108,7 @@ export {
 export { ViewRouteDispatcher } from "./router/ViewRouteDispatcher";
 export { ISLAND_LOADER_CSP_HASH, STATIC_NAVIGATION_CSP_HASH } from "./router/staticDocument";
 export { documentScriptCspHash } from "./router/documentScript";
+export { strictCspPolicy, type StrictCspOptions } from "./router/contentSecurityPolicy";
 // What `onStreamComplete` receives when a response body closes.
 export type {
   StreamSummary,
@@ -112,6 +127,7 @@ export {
   type McpCaller,
   type McpCallContext,
   type McpExecuteOptions,
+  type McpImageContent,
   type McpRegistryOptions,
   type McpRemoteFileOptions,
   type McpRemotePrincipal,
@@ -188,11 +204,13 @@ export type {
   JobRelease,
   EnqueueBatch,
 } from "./queue/QueueDriver";
+export type { SlotLimit, SlotRequest } from "./queue/slots";
 export type { BatchStatus, BatchCallbacks, JobCall } from "./queue/batch";
 export {
   Job,
   type JobThrottle,
   type JobConcurrency,
+  type JobConcurrencyResult,
   type JobBatch,
   type JobCallArgs,
 } from "./queue/Job";
@@ -204,20 +222,38 @@ export {
   type WorkflowClass,
   type WorkflowStatus,
   type WorkflowStepStatus,
+  type WorkflowUpdate,
 } from "./queue/workflow/Workflow";
+export { workflowEnded } from "./queue/workflow/wire";
+export {
+  ItemSource,
+  ITEM_SOURCE_ITEM_LIMIT,
+  type ItemSourceInput,
+  type SourceRef,
+} from "./queue/workflow/ItemSource";
 export {
   Step,
   StepFailedError,
   StepTimeoutError,
   WaitTimeoutError,
   WorkflowCancelledError,
+  type EachProblem,
+  type EachProgress,
+  type EachSummary,
+  type ItemContext,
   type StepBatchOptions,
   type StepContext,
+  type ChunkContext,
+  type EachThrottle,
+  type StepEachInput,
+  type StepEachOptions,
   type StepRunOptions,
   type StepWaitOptions,
 } from "./queue/workflow/Step";
 export type { Duration } from "./queue/workflow/duration";
 export type {
+  ItemRecord,
+  ItemRunStatus,
   StepRecord,
   StepRunStatus,
   WorkflowRecord,
@@ -378,7 +414,12 @@ export {
   isSessionToken,
   mintSessionToken,
 } from "../auth/sessionToken";
+// For an app with a sign-in code flow of its own, so it honours the same
+// development code as `/auth/email-code/verify` (#1190).
+export { fixedSignInCode, isFixedSignInCode } from "../auth/isFixedSignInCode";
 export { GoogleOAuthProvider } from "../auth/oauth/GoogleOAuthProvider";
+export { GitHubOAuthProvider } from "../auth/oauth/GitHubOAuthProvider";
+export type { GitHubOAuthProviderConfig } from "../auth/oauth/GitHubOAuthProvider";
 export { XOAuthProvider } from "../auth/oauth/XOAuthProvider";
 export { InstagramOAuthProvider } from "../auth/oauth/InstagramOAuthProvider";
 export type { InstagramOAuthProviderConfig } from "../auth/oauth/InstagramOAuthProvider";
@@ -392,10 +433,59 @@ export type {
   OAuthCallbackContext,
   OAuthProfile,
 } from "../auth/oauth/OAuthProvider";
+export type {
+  OAuthClient,
+  OAuthClientContext,
+  OAuthClientResolver,
+  ResolvedOAuthClient,
+} from "../auth/oauth/client";
 // OAuth connections (#845): calling a provider's API on a user's behalf.
 export { OAuthConnectionProvider } from "../auth/connections/OAuthConnectionProvider";
 export { InstagramConnectionProvider } from "../auth/connections/InstagramConnectionProvider";
 export type { InstagramConnectionProviderConfig } from "../auth/connections/InstagramConnectionProvider";
+export {
+  FacebookConnectionProvider,
+  FacebookPage,
+  FACEBOOK_DEFAULT_SCOPES,
+} from "../auth/connections/FacebookConnectionProvider";
+export type {
+  FacebookConnectionProviderConfig,
+  FacebookPageSummary,
+  FacebookProfile,
+} from "../auth/connections/FacebookConnectionProvider";
+export {
+  LinkedInConnectionProvider,
+  LINKEDIN_DEFAULT_SCOPES,
+  LINKEDIN_ORGANIZATION_SCOPES,
+} from "../auth/connections/LinkedInConnectionProvider";
+export type {
+  LinkedInConnectionProviderConfig,
+  LinkedInOrganization,
+  LinkedInProfile,
+} from "../auth/connections/LinkedInConnectionProvider";
+export { TikTokConnectionProvider, TIKTOK_DEFAULT_SCOPES } from "../auth/connections/TikTokConnectionProvider";
+export type { TikTokConnectionProviderConfig, TikTokProfile } from "../auth/connections/TikTokConnectionProvider";
+export { YouTubeConnectionProvider, YOUTUBE_DEFAULT_SCOPES } from "../auth/connections/YouTubeConnectionProvider";
+export type { YouTubeConnectionProviderConfig, YouTubeProfile } from "../auth/connections/YouTubeConnectionProvider";
+export { XConnectionProvider, X_DEFAULT_SCOPES } from "../auth/connections/XConnectionProvider";
+export type { XConnectionProviderConfig, XProfile } from "../auth/connections/XConnectionProvider";
+export type { ConnectedAccountProfile, SocialConnectionProviderConfig } from "../auth/connections/social";
+export { Instagram, InstagramPublisher, InstagramPublishError, INSTAGRAM_LIMITS } from "../auth/connections/InstagramPublisher";
+export type {
+  InstagramCarouselItem,
+  InstagramCarouselPost,
+  InstagramContainerStatus,
+  InstagramContainerStatusCode,
+  InstagramImagePost,
+  InstagramPublished,
+  InstagramPublisherOptions,
+  InstagramPublishErrorCode,
+  InstagramPublishingLimit,
+  InstagramPublishOptions,
+  InstagramReelPost,
+  InstagramStoryPost,
+  InstagramUserTag,
+} from "../auth/connections/InstagramPublisher";
 export type {
   ConnectionRefreshContext,
   ConnectionRefreshStrategy,
@@ -549,6 +639,7 @@ export {
   logConfigDefaults,
   type LogConfig,
   type LogConsoleFormat,
+  type LogRequestField,
 } from "./logging/config";
 export {
   defineQueueConfig,
@@ -605,12 +696,21 @@ export {
   authConfigDefaults,
   type AuthConfig,
   type AuthenticatedArgs,
+  type AuthHookContext,
+  type AuthSwitch,
+  type AuthSwitchContext,
   type EmailCodeConfig,
   type EmailCodeSendArgs,
   type LegacySessionMigrator,
   type OAuthProviderEntry,
+  type PasswordRateLimits,
   type UserCreatedContext,
 } from "../auth/config";
+export type {
+  AuthRateLimitKey,
+  AuthRateLimitKeyArgs,
+  AuthRateLimitScope,
+} from "../auth/oneTimeCode";
 export {
   defineTranslationConfig,
   translationConfigDefaults,

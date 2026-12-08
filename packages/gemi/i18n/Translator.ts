@@ -2,6 +2,7 @@ import type { HttpRequest } from "../http/HttpRequest";
 import type { Dictionary } from "./Dictionary";
 import type { TranslationConfig } from "./config";
 import { negotiateLocale, resolveLocale } from "./resolveLocale";
+import { textDirection, type TextDirection } from "./direction";
 import {
   createFormatter,
   isValidTimeZone,
@@ -98,10 +99,20 @@ export class Translator {
    * locale and zone.
    */
   formatter(locale?: string, timeZone?: string): Formatter {
+    const resolved = locale || this.defaultLocale;
     return createFormatter({
-      locale: locale || this.defaultLocale,
+      locale: resolved,
       timeZone: isValidTimeZone(timeZone) ? timeZone : this.timeZone,
+      dir: this.direction(resolved),
     });
+  }
+
+  /**
+   * The direction `locale` (the default locale when omitted) is written in:
+   * `translation.directions` first, then the script the locale is written in.
+   */
+  direction(locale?: string | null): TextDirection {
+    return textDirection(locale || this.defaultLocale, this.config.directions);
   }
 
   onLocaleChange(locale: string): Promise<void> | void {
@@ -138,10 +149,12 @@ export class Translator {
     return fallbackLocale;
   }
 
+  /**
+   * The legacy `prefetch` dictionaries for `locale` on `scope`, or `{}` when
+   * there are none: an app without translations, a locale it has none for, or
+   * a page no dictionary is prefetched for (#1199).
+   */
   getPageTranslations(locale: string, scope: string) {
-    if (this.translations[locale][scope]) {
-      return this.translations[locale][scope];
-    }
-    return {};
+    return this.translations[locale]?.[scope] ?? {};
   }
 }

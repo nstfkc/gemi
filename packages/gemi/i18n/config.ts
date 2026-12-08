@@ -1,6 +1,7 @@
 import { DEFAULT_TIME_ZONE } from "./formatter";
 import type { Dictionary } from "./Dictionary";
 import type { HttpRequest } from "../http/HttpRequest";
+import type { TextDirection } from "./direction";
 
 // Config key: `translation`. Derived from `I18nServiceProvider`.
 export interface TranslationConfig {
@@ -34,6 +35,15 @@ export interface TranslationConfig {
    * to `timeZone`. Runs on the server; the result ships with the page.
    */
   detectTimeZone?: (req: HttpRequest) => string | null;
+  /**
+   * The direction a locale is written in, where gemi's own answer is not the
+   * one you want: keyed by the full tag or its primary language, such as
+   * `{ "ku-IQ": "rtl" }` for Kurdish as written in Iraq (Arabic script), or
+   * `{ "en-XA": "rtl" }` for a right-to-left pseudo-locale. Every other
+   * locale's direction comes from its script (`ar`, `he`, `fa`, `ur`, `pa-Arab`
+   * are right to left).
+   */
+  directions?: Record<string, TextDirection>;
 }
 
 export function defineTranslationConfig(
@@ -54,5 +64,6 @@ export function translationConfigDefaults(): Required<TranslationConfig> {
     },
     timeZone: DEFAULT_TIME_ZONE,
     detectTimeZone: () => null,
+    directions: {},
   };
 }

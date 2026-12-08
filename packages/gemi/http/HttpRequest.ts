@@ -9,13 +9,15 @@ import {
   type ProgressUpdate,
 } from "./modelOriginated";
 import { parseRangeHeader } from "./range";
+import { cspNonceOf } from "./cspNonce";
 import { RequestContext } from "./requestContext";
 import { app } from "../foundation/app";
 import { Translator } from "../i18n/Translator";
 import { requestDomain } from "./requestDomain";
 import { RequestState } from "./requestState";
 import { ValidationError } from "./Router";
-import { InvalidValidationRuleError, validate } from "./validate";
+import { InvalidValidationRuleError, uploadBytesOf, validate } from "./validate";
+import { raiseDefaultBodyLimitForUpload } from "./bodyLimit";
 import type { ResolvedDomain } from "../services/router/DomainResolver";
 import { isSchema, type SchemaIssue } from "../ai/Schema";
 
@@ -267,6 +269,16 @@ export class HttpRequest<T extends Body = Record<string, never>, Params = Record
   }
 
   /**
+   * This request's Content Security Policy nonce (#1195): the one gemi puts on
+   * the inline scripts and styles of the page it renders for this request,
+   * for a CSP header and the app's own inline scripts. The same as
+   * `cspNonce()` from `gemi/http`; see there.
+   */
+  cspNonce(): string {
+    return cspNonceOf(this.rawRequest);
+  }
+
+  /**
    * Reports how far a long route has got, to a remote MCP client that asked
    * to be told (#762): it reaches the client as `notifications/progress` on
    * the tool call's stream. Answers whether anyone was listening — `false`
@@ -339,6 +351,14 @@ export class HttpRequest<T extends Body = Record<string, never>, Params = Record
     }
 
     if (type === "application/x-www-form-urlencoded" || type === "multipart/form-data") {
+      if (type === "multipart/form-data" && !isSchema(this.schema)) {
+        // An upload route, by its schema: the app-wide default body limit
+        // (1 MiB unless configured) makes room for its files.
+        const fileBytes = uploadBytesOf(this.schema ?? {});
+        if (fileBytes !== null) {
+          raiseDefaultBodyLimitForUpload(this.rawRequest, fileBytes);
+        }
+      }
       let body: FormData;
       try {
         body = await this.rawRequest.formData();
