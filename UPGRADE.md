@@ -1,4 +1,4 @@
-# 0.258.0
+# 0.260.0
 
 ## View route parameters are decoded once (#1322)
 
