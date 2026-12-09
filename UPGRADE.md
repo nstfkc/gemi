@@ -1,3 +1,34 @@
+# Unreleased
+
+## McpEndpoint: `resources/templates/list`, and a resource's `_meta` per request (#1455)
+
+An `McpEndpoint` with `resources` now answers `resources/templates/list` with
+`{ resourceTemplates: [] }` instead of `Method not found`. Without resources it
+still answers `Method not found`.
+
+A resource's `_meta` may now be a function of the context and the request,
+sync or async, for values that depend on the host the endpoint was reached on
+(`ui.domain`, `ui.csp.resourceDomains`):
+
+```ts
+resources = {
+  "ui://shop/card.html": {
+    name: "card",
+    mimeType: "text/html;profile=mcp-app",
+    _meta: (shop, req) => ({
+      ui: { csp: { resourceDomains: [`https://${new URL(req.rawRequest.url).host}`] } },
+    }),
+    read: (shop) => renderCard(shop),
+  },
+};
+```
+
+It runs once a request per offered resource, and its answer is used in both
+`resources/list` and the `resources/read` content item; `undefined` leaves
+`_meta` out. A throw is handled like a throw in `read` (reported, a 500
+`Internal error.`). A plain object `_meta` works as before; nothing to change.
+See [A `_meta` per request](docs/mcp.md#a-meta-per-request).
+
 # 0.260.0
 
 ## View route parameters are decoded once (#1322)
