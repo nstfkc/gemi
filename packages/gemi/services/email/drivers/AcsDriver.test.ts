@@ -137,11 +137,19 @@ describe("AcsDriver", () => {
       error,
     });
     expect(await new AcsDriver({ client }).send(params())).toBe(false);
+    expect(spy.mock.calls[0]).toEqual([
+      "[gemi] Email delivery failed",
+      { provider: "acs", status: 400, name: "Error" },
+    ]);
     spy.mockRestore();
   });
 
   test("reports an operation that already failed", async () => {
-    const error = { code: "Denied" };
+    const error = {
+      code: "EmailDroppedAllRecipientsSuppressed",
+      message: "Recipient ada@example.com is suppressed.",
+      target: "ada@example.com",
+    };
     const { client, calls } = fakeClient({
       getOperationState: () => ({ status: "failed", error }),
     });
@@ -149,6 +157,12 @@ describe("AcsDriver", () => {
 
     const result = await new AcsDriver({ client }).deliver(params());
     expect(result).toEqual({ ok: false, id: calls[0].options?.operationId, error });
+    // The log carries closed fields only, never the recipient.
+    expect(spy.mock.calls[0]).toEqual([
+      "[gemi] Email delivery failed",
+      { provider: "acs", code: "EmailDroppedAllRecipientsSuppressed" },
+    ]);
+    expect(JSON.stringify(spy.mock.calls)).not.toContain("ada@example.com");
     spy.mockRestore();
   });
 
