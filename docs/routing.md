@@ -509,6 +509,14 @@ Layouts nest arbitrarily deep — a child route inside a layout can itself be an
 
 `this.redirect(...)` declares a route that resolves to a redirect. The handler returns `{ destination, permanent?, status? }`.
 
+```typescript
+routes = {
+  "/pricing-old": this.redirect(() => ({ destination: "/pricing", permanent: true })),
+};
+```
+
+The redirect answers `307` by default and `308` with `permanent: true`; both keep the request method. An explicit `status` (for example `301`) wins over `permanent`.
+
 > **Gotcha:** The [`Redirect`](./facades.md) facade works by throwing, which the framework catches to perform the redirect. Never wrap a `Redirect` call in `try/catch` — it swallows the throw and breaks the redirect.
 
 ### Files

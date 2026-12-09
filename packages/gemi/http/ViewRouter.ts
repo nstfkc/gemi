@@ -84,7 +84,7 @@ export class RedirectRoute<Input, Output, Params> {
   }
 
   async run(req: HttpRequest<Input, Params>, path: string) {
-    const { destination, permanent = false, status = 307 } = await this.handler(req);
+    const { destination, permanent = false, status } = await this.handler(req);
 
     if (!destination) {
       throw new Error(`Redirect destination is required see ${path}`);
