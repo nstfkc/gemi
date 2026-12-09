@@ -52,3 +52,35 @@ describe("Redirect.to with decoded route params (#1322)", () => {
   });
 });
 
+
+describe("Redirect.to status (#1440)", () => {
+  test("defaults to 307", () => {
+    expect(locationOf(() => Redirect.to("/invoices" as never)).status).toBe(307);
+  });
+
+  test("permanent: true answers 308", () => {
+    const result = locationOf(() =>
+      Redirect.to("/invoices" as never, { permanent: true } as never),
+    );
+    expect(result.status).toBe(308);
+    expect(result.location).toBe("/invoices");
+  });
+
+  test("an explicit status wins over permanent", () => {
+    expect(
+      locationOf(() => Redirect.to("/invoices" as never, { permanent: true, status: 301 } as never))
+        .status,
+    ).toBe(301);
+    expect(
+      locationOf(() => Redirect.to("/invoices" as never, { status: 302 } as never)).status,
+    ).toBe(302);
+  });
+
+  test("an undefined status falls back as if it were left out", () => {
+    expect(
+      locationOf(() =>
+        Redirect.to("/invoices" as never, { permanent: true, status: undefined } as never),
+      ).status,
+    ).toBe(308);
+  });
+});
