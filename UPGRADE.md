@@ -10,6 +10,23 @@ app logs. A failed send now logs `[gemi] Email delivery failed` with
 report it from there if you need it, minding what it contains. Log alerts that
 matched the old raw error text need the new line.
 
+## `permanent: true` redirects answer 308 (#1440)
+
+**Behaviour change.** A redirect route (`this.redirect(() => ({ destination,
+permanent: true }))`) and `Redirect.to(path, { permanent: true })` now answer
+`308 Permanent Redirect`. The route used to answer `307` whatever `permanent`
+said, because it defaulted `status` to 307 before `permanent` was read; the
+facade did the same, so its documented `301` never happened either.
+
+- 308 keeps the request method, as 307 does, so a POST still arrives as a POST.
+  Browsers and search engines treat it as moved for good.
+- An explicit `status` still wins: `{ permanent: true, status: 301 }` answers
+  301, and `{ status: 302 }` answers 302.
+- Redirects without `permanent` are unchanged (307).
+- Nothing to do unless an app relied on `permanent: true` being temporary. An
+  app that worked around this with an explicit `status: 301` keeps answering
+  301; it can drop the `status` to get 308 instead.
+
 # 0.260.0
 
 ## View route parameters are decoded once (#1322)

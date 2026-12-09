@@ -2356,6 +2356,14 @@ Layouts nest arbitrarily deep — a child route inside a layout can itself be an
 
 `this.redirect(...)` declares a route that resolves to a redirect. The handler returns `{ destination, permanent?, status? }`.
 
+```typescript
+routes = {
+  "/pricing-old": this.redirect(() => ({ destination: "/pricing", permanent: true })),
+};
+```
+
+The redirect answers `307` by default and `308` with `permanent: true`; both keep the request method. An explicit `status` (for example `301`) wins over `permanent`.
+
 > **Gotcha:** The [`Redirect`](./facades.md) facade works by throwing, which the framework catches to perform the redirect. Never wrap a `Redirect` call in `try/catch` — it swallows the throw and breaks the redirect.
 
 ### Files
@@ -8633,7 +8641,8 @@ import { Redirect } from "gemi/facades";
 ```
 
 `Redirect.to(path, options?)` takes a typed view path with `params` / `search`, plus
-`status` / `permanent`. There is also `Redirect.external(url, status?)` for
+`status` / `permanent` (`307` by default, `308` when permanent; an explicit
+`status` wins). There is also `Redirect.external(url, status?)` for
 off-site URLs.
 
 > **Gotcha — never wrap the `Redirect` facade in try/catch.** The facade works by
@@ -20894,7 +20903,7 @@ See [Authentication](./authentication.md) for the full auth flow, sessions, and 
 
 `Redirect` performs a server-side redirect from a controller, view data loader, provider, or middleware.
 
-- `Redirect.to(path, options?)` — redirect to an internal route. `path` is a typed view path; `options` accepts `params`, `search`, `status`, and `permanent`. Routes with URL params require `params`. Defaults to a `307` (or `301` when `permanent: true`).
+- `Redirect.to(path, options?)` — redirect to an internal route. `path` is a typed view path; `options` accepts `params`, `search`, `status`, and `permanent`. Routes with URL params require `params`. Defaults to a `307`, or a `308` when `permanent: true`. Both keep the request method; pass `status: 301` for a permanent redirect that may turn a POST into a GET. An explicit `status` always wins over `permanent`.
 - `Redirect.external(url, status?)` — redirect to an absolute external URL. Defaults to `307`.
 
 ```typescript

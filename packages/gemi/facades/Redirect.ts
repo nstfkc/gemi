@@ -52,7 +52,8 @@ export class Redirect {
       status,
     } = {
       params: {},
-      status: 307,
+      // No default status here: it would hide `permanent` (#1440).
+      status: undefined as number | undefined,
       permanent: false,
       ...options,
     };
@@ -65,7 +66,9 @@ export class Redirect {
       [applyParams(path, params) || "/", searchParams.toString()]
         .filter(Boolean)
         .join("?"),
-      status ?? (permanent ? 301 : 307),
+      // 308, not 301: a permanent redirect keeps the method, as the default
+      // 307 does. An explicit `status` wins over `permanent`.
+      status ?? (permanent ? 308 : 307),
     );
   }
 
