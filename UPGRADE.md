@@ -1,5 +1,15 @@
 # Unreleased
 
+## Mail drivers log only closed fields of provider errors (#1460)
+
+`ResendDriver` and `AcsDriver` used to pass the raw provider error to
+`console.error`. Its message can quote the recipient's address, so it reached
+app logs. A failed send now logs `[gemi] Email delivery failed` with
+`{ provider, status, name, code }` only. The full error is unchanged on the
+`error` field of what `Email.send` (and the driver's `deliver`) returns: log or
+report it from there if you need it, minding what it contains. Log alerts that
+matched the old raw error text need the new line.
+
 ## `permanent: true` redirects answer 308 (#1440)
 
 **Behaviour change.** A redirect route (`this.redirect(() => ({ destination,

@@ -4,6 +4,7 @@ import type {
   SendEmailParams,
 } from "./types";
 import { EmailDriver } from "./EmailDriver";
+import { logDeliveryError } from "./logDeliveryError";
 
 /**
  * The slice of `@azure/communication-email` this driver uses. Declared
@@ -220,12 +221,12 @@ export class AcsDriver extends EmailDriver {
       const poller = await client.beginSend(message, { operationId });
       const state = poller.getOperationState?.();
       if (state?.status === "failed" || state?.status === "canceled") {
-        console.error(state.error);
+        logDeliveryError(this.provider, state.error);
         return { ok: false, id: operationId, error: state.error };
       }
       return { ok: true, id: poller.getResult?.()?.id ?? operationId };
     } catch (error) {
-      console.error(error);
+      logDeliveryError(this.provider, error);
       return { ok: false, id: null, error };
     }
   }

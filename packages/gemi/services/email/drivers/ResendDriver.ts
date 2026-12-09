@@ -1,5 +1,6 @@
 import type { EmailDeliveryResult, SendEmailParams } from "./types";
 import { EmailDriver } from "./EmailDriver";
+import { logDeliveryError } from "./logDeliveryError";
 
 export class ResendDriver extends EmailDriver {
   override readonly provider = "resend";
@@ -31,7 +32,7 @@ export class ResendDriver extends EmailDriver {
     );
 
     if (error) {
-      console.error(error);
+      logDeliveryError(this.provider, error);
       return { ok: false, id: null, error };
     }
 
