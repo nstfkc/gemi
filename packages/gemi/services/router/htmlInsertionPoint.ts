@@ -36,6 +36,20 @@
  * So the scanner also counts template and foreign-content nesting, and reports
  * safe only at depth zero.
  *
+ * Executing is not enough, though: the document is hydrated, and hydration
+ * walks the server's DOM child by child. A script that lands between two
+ * siblings React rendered is read as a node React did not render ("Hydration
+ * failed… expected <style>, found <script>"), and React regenerates that whole
+ * tree on the client. React steps over nodes it does not expect in exactly
+ * one kind of place: the children of the root and of the singletons `<html>`,
+ * `<head>` and `<body>`, provided they are not inside a Suspense or Activity
+ * boundary's comment range (a boundary's content is hydrated like any other
+ * element's). `isHydrationSafe` is that stricter answer, and it is the one
+ * `scanToInsertionPoint` stops at. React's own streamed output stays out of
+ * the tree in the same way — every `<div hidden id="S:n">` segment and every
+ * reveal script is a child of `<body>` — so a payload deferred to one of these
+ * points still goes out ahead of the reveal that needs it.
+ *
  * Scanning bytes rather than decoded text is sound because every byte it keys
  * on (`<`, `>`, `"`, `'`, `/`, `!`, `-`) is ASCII, and no ASCII byte can appear
  * inside a multi-byte UTF-8 sequence. A chunk that splits a character mid-way
@@ -82,6 +96,34 @@ const RAW_TEXT_ELEMENTS = new Set([
  */
 const FOREIGN_ROOTS = new Set(["svg", "math"]);
 
+/**
+ * Elements with no end tag: they never contain anything, so they never put a
+ * splice point inside a hydrated element.
+ */
+const VOID_ELEMENTS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "keygen",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
+/**
+ * The parents whose stray children hydration skips. Their tags open and close
+ * without changing the nesting the hydration check counts.
+ */
+const SINGLETONS = new Set(["html", "head", "body"]);
+
 type State =
   | "data"
   | "tagOpen"
@@ -112,10 +154,10 @@ function toLower(byte: number): number {
 
 export interface HtmlInsertionScanner {
   /**
-   * Consume `chunk`, stopping at the first byte offset where the output is in
-   * the DATA state, and return that offset. Returns `chunk.length` if the whole
-   * chunk was consumed without reaching DATA — the caller then forwards it
-   * whole and asks again with the next one.
+   * Consume `chunk`, stopping at the first byte offset that is
+   * hydration-safe (see `isHydrationSafe`), and return that offset. Returns
+   * `chunk.length` if the whole chunk was consumed without reaching one — the
+   * caller then forwards it whole and asks again with the next one.
    *
    * The scanner's state always reflects exactly the bytes it consumed, so a
    * caller that stops short resumes by calling again with the remainder.
@@ -128,6 +170,12 @@ export interface HtmlInsertionScanner {
    * parsed as an executable HTML script element?
    */
   isSafe(): boolean;
+  /**
+   * `isSafe`, and also out of hydration's way: a child of the root or of
+   * `<html>`, `<head>` or `<body>`, outside every Suspense or Activity
+   * boundary. The only points `scanToInsertionPoint` stops at.
+   */
+  isHydrationSafe(): boolean;
 }
 
 export function createHtmlInsertionScanner(): HtmlInsertionScanner {
@@ -147,9 +195,37 @@ export function createHtmlInsertionScanner(): HtmlInsertionScanner {
   let templateDepth = 0;
   /** Open `<svg>`/`<math>` elements: their content is not in the HTML namespace. */
   let foreignDepth = 0;
+  /**
+   * Open elements other than the singletons: past any of them, a spliced
+   * script is a child hydration does not skip. Raw-text elements are left out —
+   * their content is scanned past whole, so they never hold a splice point.
+   */
+  let elementDepth = 0;
+  /** Open `<!--$…-->`/`<!--&-->` ranges: React hydrates their content as a tree. */
+  let boundaryDepth = 0;
+  /** The first bytes of the comment being read, enough to tell React's markers. */
+  let commentHead = "";
 
   const isSafe = () =>
     state === "data" && templateDepth === 0 && foreignDepth === 0;
+
+  const isHydrationSafe = () => isSafe() && elementDepth === 0 && boundaryDepth === 0;
+
+  /**
+   * React's boundary markers: `<!--$-->`, `<!--$?-->`, `<!--$!-->` (and any
+   * later `$` variant) open a Suspense boundary, `<!--/$-->` closes one; `&`
+   * and `/&` are the same for Activity. Anything else — the `<!-- -->` text
+   * separators among them — leaves the count alone.
+   */
+  const finishComment = () => {
+    const c0 = commentHead[0];
+    if (c0 === "$" || c0 === "&") {
+      boundaryDepth += 1;
+    } else if (c0 === "/" && (commentHead[1] === "$" || commentHead[1] === "&")) {
+      boundaryDepth = Math.max(0, boundaryDepth - 1);
+    }
+    commentHead = "";
+  };
 
   const finishTag = () => {
     if (!isEndTag && RAW_TEXT_ELEMENTS.has(tagName)) {
@@ -163,6 +239,15 @@ export function createHtmlInsertionScanner(): HtmlInsertionScanner {
       return;
     }
     state = "data";
+    // The empty name is the tail of a raw-text end tag (`</script >`): its
+    // element was never counted. Foreign content honours `/>`; HTML does not.
+    if (tagName !== "" && !SINGLETONS.has(tagName) && !VOID_ELEMENTS.has(tagName)) {
+      if (isEndTag) {
+        elementDepth = Math.max(0, elementDepth - 1);
+      } else if (!(selfClosing && (foreignDepth > 0 || FOREIGN_ROOTS.has(tagName)))) {
+        elementDepth += 1;
+      }
+    }
     if (tagName === "template") {
       // `<template/>` is not self-closing in the HTML namespace, so the flag is
       // only honoured for the foreign roots below.
@@ -256,6 +341,7 @@ export function createHtmlInsertionScanner(): HtmlInsertionScanner {
           if (dashes === 2) {
             state = "comment";
             dashes = 0;
+            commentHead = "";
           }
         } else if (byte === GT) {
           state = "data";
@@ -269,12 +355,16 @@ export function createHtmlInsertionScanner(): HtmlInsertionScanner {
         return;
 
       case "comment":
+        if (commentHead.length < 2) {
+          commentHead += String.fromCharCode(byte);
+        }
         if (byte === DASH) {
           // `--->` closes too, so the count saturates rather than resetting.
           dashes = dashes < 2 ? dashes + 1 : 2;
         } else if (byte === GT && dashes >= 2) {
           state = "data";
           dashes = 0;
+          finishComment();
         } else {
           dashes = 0;
         }
@@ -310,7 +400,7 @@ export function createHtmlInsertionScanner(): HtmlInsertionScanner {
   return {
     scanToInsertionPoint(chunk) {
       for (let i = 0; i < chunk.length; i++) {
-        if (isSafe()) return i;
+        if (isHydrationSafe()) return i;
         step(chunk[i]!);
       }
       return chunk.length;
@@ -321,5 +411,6 @@ export function createHtmlInsertionScanner(): HtmlInsertionScanner {
       }
     },
     isSafe,
+    isHydrationSafe,
   };
 }

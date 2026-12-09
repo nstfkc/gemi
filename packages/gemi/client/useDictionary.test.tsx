@@ -645,6 +645,147 @@ describe("a dictionary inside a dynamically imported component", () => {
   });
 });
 
+/**
+ * A dictionary first read inside a `lazy()` component that renders in the
+ * shell, not behind a Suspense reveal of its own. The shell streams as several
+ * of React's 2048-byte chunks, and the payload used to go out at the first
+ * between-elements offset after the first one — inside the hydrated tree, as a
+ * sibling of the component's own markup. Hydration then met a `<script>` where
+ * it expected the next element ("Hydration failed… expected <style>, found
+ * <script>") and regenerated the whole tree on the client.
+ *
+ * Found in an app's consent banner: a lazy chunk inside its theme root, with
+ * an inline `<style>` right after it.
+ */
+describe("a lazy component in the shell", () => {
+  const CONSENT = {
+    accept: { "en-US": "Accept", "tr-TR": "Kabul et" },
+    decline: { "en-US": "Decline", "tr-TR": "Reddet" },
+  } as const;
+
+  // Enough markup ahead of the lazy component that React's first chunk ends
+  // inside the body's tree rather than in `<head>`.
+  const filler = Array.from({ length: 60 }, (_, i) => (
+    <p key={i} className="filler">
+      Paragraph {i} of the published page, long enough to fill a chunk.
+    </p>
+  ));
+
+  function documentFor(locale: string, sink: ReturnType<typeof createDictionarySink> | null) {
+    const Consent = lazy(async () => {
+      // Registered mid-render, as the chunk's module scope would.
+      const dict = __gemi_dict__(dictionaryId(CONSENT), {
+        "en-US": async () => ({ default: localeStrings(CONSENT, "en-US") }),
+        "tr-TR": async () => ({ default: localeStrings(CONSENT, "tr-TR") }),
+      });
+      return {
+        default: function Consent() {
+          const t = useDictionary(dict);
+          return (
+            <aside id="consent">
+              <button>{t("accept")}</button>
+              <button>{t("decline")}</button>
+            </aside>
+          );
+        },
+      };
+    });
+    return (
+      <html lang={locale}>
+        <head>
+          <title>Published</title>
+        </head>
+        <body>
+          <DictionarySinkContext.Provider value={sink}>
+            <RouteStateProvider
+              state={{ i18n: { currentLocale: locale } } as unknown as RouteState & PageData}
+            >
+              <div id="theme-root">
+                <section>{filler}</section>
+                <Consent />
+                <style>{".theme{color:red}"}</style>
+                <footer>end</footer>
+              </div>
+            </RouteStateProvider>
+          </DictionarySinkContext.Provider>
+        </body>
+      </html>
+    );
+  }
+
+  test("its payload stays out of the hydrated tree and hydration recovers nothing", async () => {
+    const sink = createDictionarySink();
+    const html = await render(documentFor("tr-TR", sink), sink);
+
+    expect(html).toContain("Kabul et");
+    const payload = dictionaryScripts(html);
+    expect(payload).toHaveLength(1);
+    // Not a child of any element hydration walks: the payload sits after the
+    // theme root has closed.
+    expect(html.indexOf("__GEMI_DICT__")).toBeGreaterThan(html.indexOf("</div>"));
+
+    const { errors, recoverable } = await hydrateDocument(html, documentFor("tr-TR", null));
+    expect(recoverable).toEqual([]);
+    expect(errors.filter((e) => /hydrat/i.test(e))).toEqual([]);
+  });
+});
+
+/**
+ * Hydrates `element` over `html` in a JSDOM window, the way the client entry
+ * hydrates the document, and reports what React recovered from. Scripts are not
+ * run — the registry already holds the strings in this process — so what is
+ * checked is the tree hydration walks.
+ */
+async function hydrateDocument(html: string, element: React.ReactNode) {
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM(html);
+  const g = globalThis as Record<string, unknown>;
+  const keys = [
+    "window",
+    "document",
+    "navigator",
+    "HTMLElement",
+    "Node",
+    "IS_REACT_ACT_ENVIRONMENT",
+  ];
+  const saved = new Map(keys.map((k) => [k, Object.getOwnPropertyDescriptor(g, k)]));
+  const set = (k: string, v: unknown) =>
+    Object.defineProperty(g, k, { value: v, configurable: true, writable: true });
+  set("window", dom.window);
+  set("document", dom.window.document);
+  set("navigator", dom.window.navigator);
+  set("HTMLElement", dom.window.HTMLElement);
+  set("Node", dom.window.Node);
+  set("IS_REACT_ACT_ENVIRONMENT", true);
+
+  const recoverable: string[] = [];
+  const errors: string[] = [];
+  const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    errors.push(args.map(String).join(" "));
+  });
+  try {
+    const { hydrateRoot } = await import("react-dom/client");
+    const { act } = await import("react");
+    let root: ReturnType<typeof hydrateRoot> | undefined;
+    await act(async () => {
+      root = hydrateRoot(dom.window.document, element, {
+        onRecoverableError: (error) => {
+          recoverable.push(String((error as Error)?.message ?? error));
+        },
+      });
+    });
+    await act(async () => root?.unmount());
+  } finally {
+    spy.mockRestore();
+    for (const [k, d] of saved) {
+      if (d) Object.defineProperty(g, k, d);
+      else delete g[k];
+    }
+    dom.window.close();
+  }
+  return { recoverable, errors };
+}
+
 /** The `__GEMI_DICT__` payload scripts in a rendered document, in order. */
 function dictionaryScripts(html: string): string[] {
   return Array.from(

@@ -103,6 +103,20 @@ export interface StreamLifecycleHooks {
  *    the earliest safe offset is at worst the end of the one tag straddling
  *    the boundary.
  *
+ * 4. Never inside the hydrated tree. Between elements is not enough: a payload
+ *    spliced among the children of an element React rendered is a node
+ *    hydration did not expect, and React throws that tree away and renders it
+ *    again on the client. A dictionary first read in a `lazy()` component of
+ *    the shell did exactly that — the shell goes out as several chunks, and
+ *    its payload landed after the first one, beside the component's own
+ *    markup. So the offset must also be one hydration skips: a child of
+ *    `<html>`, `<head>` or `<body>` (or the root), outside every Suspense
+ *    boundary (`isHydrationSafe`). Within the shell that is where the shell's
+ *    tree closes, still ahead of React's bootstrap scripts; after it, every
+ *    chunk React streams starts at one, since a segment travels in a
+ *    `<div hidden>` child of `<body>`. Guarantee 1 holds: the payload still
+ *    precedes the hidden segment and the reveal script after it.
+ *
  * `nonce` is the response's CSP nonce, put on every script injected (#1195).
  */
 export function injectQueryPayloads(
@@ -150,7 +164,7 @@ export function injectQueryPayloads(
     while (queue.length > 0) {
       const script = encoder.encode(queue.shift()!);
       // Scanned like any other output so the state stays continuous. A payload
-      // script is balanced markup, so this always lands back in DATA.
+      // script is balanced markup, so this always lands back where it began.
       scanner.write(script);
       forward(controller, script);
     }
@@ -174,10 +188,11 @@ export function injectQueryPayloads(
     if (at > 0) {
       forward(controller, chunk.subarray(0, at));
     }
-    // False only when the whole chunk was consumed without ever reaching DATA
-    // (one very long tag or raw-text element), in which case the payload waits
-    // for the next chunk — or, failing that, for the stream-end flush.
-    if (scanner.isSafe()) {
+    // False when the whole chunk was consumed without reaching a safe offset
+    // (one very long tag or raw-text element, or the inside of the shell's
+    // tree), in which case the payload waits for the next chunk — or, failing
+    // that, for the stream-end flush.
+    if (scanner.isHydrationSafe()) {
       flush(controller);
     }
     const rest = chunk.subarray(at);
@@ -217,7 +232,7 @@ export function injectQueryPayloads(
         // goes out behind it — and only if that chunk ended cleanly. A settled
         // (`no-stream`) document arrives with its whole backlog already queued,
         // which is why this boundary was the one that broke deterministically.
-        if (scanner.isSafe()) {
+        if (scanner.isHydrationSafe()) {
           flush(controller);
         }
         return;
