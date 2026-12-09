@@ -1,4 +1,4 @@
-# Unreleased
+# 0.260.0
 
 ## McpEndpoint: `resources/templates/list`, and a resource's `_meta` per request (#1455)
 
@@ -56,7 +56,6 @@ facade did the same, so its documented `301` never happened either.
   app that worked around this with an explicit `status: 301` keeps answering
   301; it can drop the `status` to get 308 instead.
 
-# 0.260.0
 
 ## View route parameters are decoded once (#1322)
 
