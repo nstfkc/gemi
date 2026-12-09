@@ -24,8 +24,10 @@ export function decodePathParams(
  * `/u/john%40x.com`, as `applyParams` builds it, compare equal. Works per
  * segment, so `%2F` stays inside its segment, and leaves a search or hash after
  * the path alone. For comparing only: view data is keyed by the path as sent.
+ * A missing href (no router, so no current pathname) reads as "" (#1464).
  */
-export function canonicalPath(href: string): string {
+export function canonicalPath(href: string | null | undefined): string {
+  if (!href) return "";
   const end = href.search(/[?#]/);
   const path = end === -1 ? href : href.slice(0, end);
   const canonical = path
