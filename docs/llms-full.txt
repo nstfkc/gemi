@@ -22344,7 +22344,7 @@ The argument shape:
 }
 ```
 
-`status` is `skipped` when `filterRecipients` left nobody to send to, and `failed` when the driver rejected the message (`send` does not throw for that, as before). Store `id` if you track delivery, for example against Resend webhooks.
+`status` is `skipped` when `filterRecipients` left nobody to send to, and `failed` when the driver rejected the message (`send` does not throw for that, as before). On a failure the built-in drivers log only `[gemi] Email delivery failed` with the provider and the error's HTTP status, name and code; the provider's message, which can quote the recipient's address, is never logged. Read `error` on the result for the full detail. Store `id` if you track delivery, for example against Resend webhooks.
 
 Key points:
 
