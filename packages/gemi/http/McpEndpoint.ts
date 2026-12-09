@@ -128,13 +128,26 @@ export type McpEndpointTool<C, A = any> = {
  * `resources/list` and `resources/read` (#1432): the HTML of an MCP Apps UI
  * (`ui://...`, MIME `text/html;profile=mcp-app`, `_meta.ui.csp`), say.
  */
+export type McpEndpointResourceMeta = Record<string, unknown>;
+
 export type McpEndpointResource<C> = {
   name: string;
   title?: string;
   description?: string;
   mimeType: string;
-  /** Listed in `resources/list` and answered with the contents of `resources/read`. */
-  _meta?: Record<string, unknown>;
+  /**
+   * Listed in `resources/list` and answered with the contents of
+   * `resources/read`. A function of the context and the request answers the
+   * `_meta` of that request (#1455): a host's own `ui.domain` or CSP domains,
+   * when one endpoint answers on many hosts. It runs once a request, for an
+   * offered resource only; `undefined` leaves `_meta` out.
+   */
+  _meta?:
+    | McpEndpointResourceMeta
+    | ((
+        context: C,
+        req: HttpRequest<any, any>,
+      ) => McpEndpointResourceMeta | undefined | Promise<McpEndpointResourceMeta | undefined>);
   /**
    * Whether this request offers the resource, as a tool's `offered`: one not
    * offered is left out of the list, and reading it is answered as reading a
@@ -284,8 +297,9 @@ export abstract class McpEndpoint<C = undefined> {
 
   /**
    * Static resources, by URI (#1432). When there are any, the endpoint
-   * declares the `resources` capability and answers `resources/list` and
-   * `resources/read`; no subscriptions, templates or list changes.
+   * declares the `resources` capability and answers `resources/list`,
+   * `resources/read` and `resources/templates/list` (always empty); no
+   * subscriptions, templates or list changes.
    */
   resources?: Record<string, McpEndpointResource<C>>;
 
@@ -381,6 +395,9 @@ export abstract class McpEndpoint<C = undefined> {
         }
         if (resource.offered !== undefined && typeof resource.offered !== "function") {
           throw new Error(`${at}: offered must be a function.`);
+        }
+        if (resource._meta !== undefined && typeof resource._meta !== "function" && !isObject(resource._meta)) {
+          throw new Error(`${at}: _meta must be an object or a function of the context and the request.`);
         }
       }
     }
@@ -556,10 +573,18 @@ export abstract class McpEndpoint<C = undefined> {
         if (!this.hasResources()) break;
         const resources: Record<string, unknown>[] = [];
         for (const [uri, resource] of Object.entries(this.resources!)) {
-          if (await this.offers(resource, context, req)) resources.push(resourceJson(uri, resource));
+          if (!(await this.offers(resource, context, req))) continue;
+          const _meta = await this.guard(req, uri, () => resourceMeta(resource, context, req));
+          resources.push(resourceJson(uri, resource, _meta));
         }
         return modern ? { resources, ttlMs: 60_000, cacheScope: "private" } : { resources };
       }
+      case "resources/templates/list":
+        if (!this.hasResources()) break;
+        // Only static resources are served: the list is always empty (#1455).
+        return modern
+          ? { resourceTemplates: [], ttlMs: 60_000, cacheScope: "private" }
+          : { resourceTemplates: [] };
       case "resources/read":
         if (!this.hasResources()) break;
         return await this.read(req, context, params);
@@ -641,23 +666,31 @@ export abstract class McpEndpoint<C = undefined> {
         typeof uri === "string" ? { uri: uri.slice(0, 2048) } : undefined,
       );
     }
-    let text: unknown;
-    try {
-      text = await resource.read(context, req);
+    const text = await this.guard(req, uri as string, async () => {
+      const text: unknown = await resource.read(context, req);
       if (typeof text !== "string") {
         throw new Error(`read() must answer a string, and answered ${text === null ? "null" : typeof text}.`);
       }
+      return text;
+    });
+    const _meta = await this.guard(req, uri as string, () => resourceMeta(resource, context, req));
+    return { contents: [{ uri, mimeType: resource.mimeType, text, ...(_meta ? { _meta } : {}) }] };
+  }
+
+  /**
+   * Runs a resource's own code (`read`, a `_meta` function): an
+   * `McpEndpointError` is its answer, anything else is reported, logged and
+   * answered as an internal error.
+   */
+  private async guard<T>(req: HttpRequest<any, any>, uri: string, run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
     } catch (error) {
       if (error instanceof McpEndpointError || error instanceof JsonRpcError) throw error;
       this.report(req, error);
       console.error(`[gemi/mcp] ${this.checked}: resource "${uri}" failed:`, error);
       throw new JsonRpcError(ErrorCode.InternalError, "Internal error.", undefined, 500);
     }
-    return {
-      contents: [
-        { uri, mimeType: resource.mimeType, text, ...(resource._meta ? { _meta: resource._meta } : {}) },
-      ],
-    };
   }
 
   private hasResources() {
@@ -796,14 +829,34 @@ function toolJson(name: string, tool: McpEndpointTool<any>): Record<string, unkn
   };
 }
 
-function resourceJson(uri: string, resource: McpEndpointResource<any>): Record<string, unknown> {
+/** A resource's `_meta` for this request: as written, or what its function answers. */
+async function resourceMeta<C>(
+  resource: McpEndpointResource<C>,
+  context: C,
+  req: HttpRequest<any, any>,
+): Promise<McpEndpointResourceMeta | undefined> {
+  const meta = resource._meta;
+  if (typeof meta !== "function") return meta;
+  const value: unknown = await meta(context, req);
+  if (value !== undefined && !isObject(value)) {
+    const got = value === null ? "null" : Array.isArray(value) ? "an array" : typeof value;
+    throw new Error(`_meta(context, req) must answer an object or undefined, and answered ${got}.`);
+  }
+  return value as McpEndpointResourceMeta | undefined;
+}
+
+function resourceJson(
+  uri: string,
+  resource: McpEndpointResource<any>,
+  _meta: McpEndpointResourceMeta | undefined,
+): Record<string, unknown> {
   return {
     uri,
     name: resource.name,
     ...(resource.title ? { title: resource.title } : {}),
     ...(resource.description ? { description: resource.description } : {}),
     mimeType: resource.mimeType,
-    ...(resource._meta ? { _meta: resource._meta } : {}),
+    ...(_meta ? { _meta } : {}),
   };
 }
 

@@ -22,7 +22,11 @@ type Shop = { slug: string; cards: boolean };
 const SHOPS: Record<string, Shop> = {
   acme: { slug: "acme", cards: true },
   bare: { slug: "bare", cards: false },
+  // Offered the HostMcp resources whose _meta fails.
+  faulty: { slug: "faulty", cards: true },
 };
+
+const faultyOnly = (shop: Shop) => shop.slug === "faulty";
 
 const failed: { path: string; error: unknown }[] = [];
 const reads: { uri: string; shop: string; host: string }[] = [];
@@ -87,6 +91,64 @@ class ShopMcp extends McpEndpoint<Shop> {
   };
 }
 
+const metaCalls: { uri: string; shop: string; host: string }[] = [];
+
+/** `_meta` as a function of the context and the request (#1455). */
+class HostMcp extends McpEndpoint<Shop> {
+  caller = "anonymous" as const;
+
+  context(req: HttpRequest<any, any>) {
+    return SHOPS[req.domain?.params.shop ?? ""] ?? null;
+  }
+
+  tools = {};
+
+  resources = {
+    "ui://shop/card.html": {
+      name: "card",
+      mimeType: "text/html;profile=mcp-app",
+      _meta: async (shop: Shop, req: HttpRequest<any, any>) => {
+        const host = new URL(req.rawRequest.url).host;
+        metaCalls.push({ uri: "ui://shop/card.html", shop: shop.slug, host });
+        return { ui: { domain: `${shop.slug}.sandbox.test`, csp: { resourceDomains: [`https://${host}`] } } };
+      },
+      offered: (shop: Shop) => shop.cards,
+      read: (shop: Shop) => `<!doctype html><title>${shop.slug}</title>`,
+    },
+    "text://shop/none": {
+      name: "none",
+      mimeType: "text/plain",
+      _meta: () => undefined,
+      read: () => "none",
+    },
+    "text://shop/meta-broken": {
+      name: "meta-broken",
+      mimeType: "text/plain",
+      offered: faultyOnly,
+      _meta: (): Record<string, unknown> => {
+        throw new Error("database password is hunter2");
+      },
+      read: () => "never seen",
+    },
+    "text://shop/meta-refused": {
+      name: "meta-refused",
+      mimeType: "text/plain",
+      offered: faultyOnly,
+      _meta: (): Record<string, unknown> => {
+        throw new McpEndpointError(-32002, "Resource not found", { data: { uri: "text://shop/meta-refused" } });
+      },
+      read: () => "never seen",
+    },
+    "text://shop/meta-string": {
+      name: "meta-string",
+      mimeType: "text/plain",
+      offered: faultyOnly,
+      _meta: () => "nope" as never,
+      read: () => "never seen",
+    },
+  };
+}
+
 class NoResources extends McpEndpoint {
   caller = "anonymous" as const;
   tools = {};
@@ -96,6 +158,7 @@ class ShopApi extends ApiRouter {
   routes = {
     "/mcp": this.mcp(ShopMcp),
     "/bare-mcp": this.mcp(NoResources),
+    "/host-mcp": this.mcp(HostMcp),
   };
 }
 
@@ -146,6 +209,7 @@ const read = (uri: unknown, host = "acme.shop.test") => rpc(host, "resources/rea
 beforeEach(() => {
   failed.length = 0;
   reads.length = 0;
+  metaCalls.length = 0;
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
@@ -299,6 +363,110 @@ describe("resources/read", () => {
   });
 });
 
+describe("resources/templates/list", () => {
+  test("answers an empty list when the endpoint has resources", async () => {
+    const { status, body } = await rpc("acme.shop.test", "resources/templates/list");
+    expect(status).toBe(200);
+    expect(body.result).toEqual({ resourceTemplates: [] });
+  });
+
+  test("and Method not found when it has none", async () => {
+    const { body } = await rpc("acme.shop.test", "resources/templates/list", undefined, "/api/bare-mcp");
+    expect(body.error.code).toBe(-32601);
+  });
+
+  test("a modern request gets a complete result", async () => {
+    const response = (await app.fetch(
+      new Request("https://acme.shop.test/api/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "mcp-protocol-version": "2026-07-28",
+          "mcp-method": "resources/templates/list",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "resources/templates/list",
+          params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } },
+        }),
+      }),
+    )) as Response;
+    const body = (await response.json()) as any;
+    expect(body.result.resultType).toBe("complete");
+    expect(body.result.resourceTemplates).toEqual([]);
+  });
+});
+
+describe("_meta as a function of the request", () => {
+  const hostRpc = (host: string, method: string, params?: Record<string, unknown>) =>
+    rpc(host, method, params, "/api/host-mcp");
+  const cardMeta = (slug: string, host: string) => ({
+    ui: { domain: `${slug}.sandbox.test`, csp: { resourceDomains: [`https://${host}`] } },
+  });
+
+  test("resources/list answers each host its own _meta", async () => {
+    const { body } = await hostRpc("acme.shop.test", "resources/list", undefined);
+    const card = body.result.resources.find((r: any) => r.uri === "ui://shop/card.html");
+    expect(card._meta).toEqual(cardMeta("acme", "acme.shop.test"));
+    // undefined leaves _meta out.
+    const none = body.result.resources.find((r: any) => r.uri === "text://shop/none");
+    expect(none).not.toHaveProperty("_meta");
+  });
+
+  test("resources/read answers the request's _meta on the content item, evaluated once", async () => {
+    const { status, body } = await hostRpc("acme.shop.test", "resources/read", { uri: "ui://shop/card.html" });
+    expect(status).toBe(200);
+    expect(body.result.contents).toEqual([
+      {
+        uri: "ui://shop/card.html",
+        mimeType: "text/html;profile=mcp-app",
+        text: "<!doctype html><title>acme</title>",
+        _meta: cardMeta("acme", "acme.shop.test"),
+      },
+    ]);
+    expect(metaCalls).toEqual([{ uri: "ui://shop/card.html", shop: "acme", host: "acme.shop.test" }]);
+  });
+
+  test("a resource not offered never runs its _meta", async () => {
+    const list = await hostRpc("bare.shop.test", "resources/list", undefined);
+    expect(list.body.result.resources.map((r: any) => r.uri)).not.toContain("ui://shop/card.html");
+    const read = await hostRpc("bare.shop.test", "resources/read", { uri: "ui://shop/card.html" });
+    expect(read.body.error.code).toBe(-32002);
+    expect(metaCalls).toEqual([]);
+  });
+
+  test("a throw in _meta is reported and answered as an internal error", async () => {
+    const { status, body } = await hostRpc("faulty.shop.test", "resources/read", { uri: "text://shop/meta-broken" });
+    expect(status).toBe(500);
+    expect(body.error).toEqual({ code: -32603, message: "Internal error." });
+    expect(JSON.stringify(body)).not.toContain("hunter2");
+    expect(failed).toHaveLength(1);
+    expect((failed[0].error as Error).message).toBe("database password is hunter2");
+
+    // The list needs every offered resource's _meta, so it fails the same way.
+    const list = await hostRpc("faulty.shop.test", "resources/list", undefined);
+    expect(list.status).toBe(500);
+    expect(failed).toHaveLength(2);
+  });
+
+  test("an McpEndpointError from _meta is its answer, not a failure", async () => {
+    const { body } = await hostRpc("faulty.shop.test", "resources/read", { uri: "text://shop/meta-refused" });
+    expect(body.error).toEqual({
+      code: -32002,
+      message: "Resource not found",
+      data: { uri: "text://shop/meta-refused" },
+    });
+    expect(failed).toEqual([]);
+  });
+
+  test("a _meta that answers no object is an internal error", async () => {
+    const { status } = await hostRpc("faulty.shop.test", "resources/read", { uri: "text://shop/meta-string" });
+    expect(status).toBe(500);
+    expect((failed[0].error as Error).message).toMatch(/must answer an object or undefined, and answered string/);
+  });
+});
+
 describe("mounting", () => {
   test("refuses a resource without a read, a name or a MIME type", () => {
     const mount = (resources: unknown) => {
@@ -317,5 +485,9 @@ describe("mounting", () => {
     );
     expect(mount({ "not a uri": { name: "a", mimeType: "text/html", read: () => "" } })).toThrow(/URI/);
     expect(mount([])).toThrow(/resources must be an object/);
+    expect(mount({ "ui://a": { name: "a", mimeType: "text/html", read: () => "", _meta: "ui" } })).toThrow(
+      /_meta must be an object or a function/,
+    );
+    expect(mount({ "ui://a": { name: "a", mimeType: "text/html", read: () => "", _meta: () => ({}) } })).not.toThrow();
   });
 });

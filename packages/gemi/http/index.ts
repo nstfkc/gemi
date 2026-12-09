@@ -48,6 +48,7 @@ export {
   type McpEndpointCaller,
   type McpEndpointTool,
   type McpEndpointResource,
+  type McpEndpointResourceMeta,
   type McpServerIcon,
   type McpServerInfo,
 } from "./McpEndpoint";
