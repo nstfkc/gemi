@@ -27,4 +27,9 @@ describe("canonicalPath()", () => {
     expect(canonicalPath("/")).toBe("/");
     expect(canonicalPath("/u/")).toBe("/u/");
   });
+
+  test("reads a missing href as empty (#1464)", () => {
+    expect(canonicalPath(undefined)).toBe("");
+    expect(canonicalPath(null)).toBe("");
+  });
 });
