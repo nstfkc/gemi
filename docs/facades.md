@@ -97,7 +97,7 @@ See [Authentication](./authentication.md) for the full auth flow, sessions, and 
 
 `Redirect` performs a server-side redirect from a controller, view data loader, provider, or middleware.
 
-- `Redirect.to(path, options?)` — redirect to an internal route. `path` is a typed view path; `options` accepts `params`, `search`, `status`, and `permanent`. Routes with URL params require `params`. Defaults to a `307` (or `301` when `permanent: true`).
+- `Redirect.to(path, options?)` — redirect to an internal route. `path` is a typed view path; `options` accepts `params`, `search`, `status`, and `permanent`. Routes with URL params require `params`. Defaults to a `307`, or a `308` when `permanent: true`. Both keep the request method; pass `status: 301` for a permanent redirect that may turn a POST into a GET. An explicit `status` always wins over `permanent`.
 - `Redirect.external(url, status?)` — redirect to an absolute external URL. Defaults to `307`.
 
 ```typescript

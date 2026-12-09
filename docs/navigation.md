@@ -346,7 +346,8 @@ import { Redirect } from "gemi/facades";
 ```
 
 `Redirect.to(path, options?)` takes a typed view path with `params` / `search`, plus
-`status` / `permanent`. There is also `Redirect.external(url, status?)` for
+`status` / `permanent` (`307` by default, `308` when permanent; an explicit
+`status` wins). There is also `Redirect.external(url, status?)` for
 off-site URLs.
 
 > **Gotcha — never wrap the `Redirect` facade in try/catch.** The facade works by
