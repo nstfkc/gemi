@@ -63,6 +63,8 @@ export class TurnJournal {
   finish(message: AgentMessage): void {
     if (this.closed) return;
     this.done.add(message.id);
+    // Not stored (#1466): `persistRun` removes its in-progress copy.
+    if (isEmptyAnswer(message)) return;
     this.write(() => [snapshot(message)]);
   }
 
@@ -143,6 +145,25 @@ export class TurnJournal {
       .then(() => this.store.appendMessages(this.threadId, messages))
       .catch((error) => this.report(error));
   }
+}
+
+/**
+ * A finished assistant message that says nothing: no text, no tool call or
+ * result, no file, no output (#1466). A run whose last step closes with nothing
+ * to say makes one; storing it leaves the thread with a blank answer bubble.
+ * Reasoning alone does not count as saying something. Only a message that
+ * ended normally (`stop`): an empty `aborted`, `error`, `length` or
+ * `max-steps` message still tells the reader and the model how the run ended.
+ */
+export function isEmptyAnswer(message: AgentMessage): boolean {
+  return (
+    message.role === "assistant" &&
+    message.finishReason === "stop" &&
+    message.content.every(
+      (part) =>
+        part.type === "reasoning" || (part.type === "text" && part.text.trim() === ""),
+    )
+  );
 }
 
 /**

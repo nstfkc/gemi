@@ -713,10 +713,21 @@ for (const backend of backends) {
     test("AgentController.storeScope keeps a turn inside its scope; startTurn and readThread take one", async () => {
       const agent = Agent.create({
         name: "chat",
-        provider: fakeProvider([
-          { type: "text-delta", delta: "hello" },
-          { type: "finish", reason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
-        ]),
+        provider: fakeProvider(
+          [
+            { type: "text-delta", delta: "hello" },
+            { type: "finish", reason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ],
+          // The later turns' answers: an empty one is not stored (#1466).
+          [
+            { type: "text-delta", delta: "hello again" },
+            { type: "finish", reason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ],
+          [
+            { type: "text-delta", delta: "noted" },
+            { type: "finish", reason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ],
+        ),
       });
       const threadStore = store;
       class Chat extends AgentController<{ org?: string }> {
