@@ -2719,6 +2719,58 @@ describe("a turn written as it runs", () => {
     expect(shape(threaded)).toEqual(shape(stateless));
     expect(JSON.stringify(threaded)).not.toMatch(/interrupted/);
   });
+
+  test("a finished assistant message with nothing in it is not stored, and its in-progress copy goes (#1466)", async () => {
+    const buildPage = AgentTool.create({
+      name: "buildPage",
+      description: "Builds the page",
+      inputSchema: s.object({ title: s.string() }),
+      outputSchema: s.object({ ok: s.boolean() }),
+      execute: async () => ({ ok: true }),
+    });
+    // The last step closes with nothing to say.
+    const provider = fakeProvider(
+      [
+        { type: "tool-call", toolCallId: "c1", name: "buildPage", args: '{"title":"Home"}' },
+        finish(),
+      ],
+      [finish()],
+    );
+    const agent = Agent.create({ name: "builder", provider, tools: [buildPage] });
+    const store = new MemoryAgentStore();
+    const { threadId } = await store.createThread({});
+    const seen: AgentMessage[] = [];
+    class Chat extends controllerFor(agent, store) {
+      protected onMessage(m: AgentMessage) {
+        seen.push(m);
+      }
+    }
+
+    await eventsOf(await new Chat().stream(jsonRequest({ threadId, text: "build my page" })));
+    await settle();
+    await settle();
+
+    const thread = (await store.loadThread(threadId))!;
+    expect(thread.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(thread[1]!.content.some((part) => part.type === "tool-call")).toBe(true);
+    expect(thread.every((m) => m.finishReason !== undefined)).toBe(true);
+    expect(seen.map((m) => m.role)).toEqual(["user", "assistant"]);
+  });
+
+  test("an answer with only an empty text part is not stored either (#1466)", async () => {
+    const provider = fakeProvider([{ type: "text-delta", delta: "" }, finish()]);
+    const agent = Agent.create({ name: "quiet", provider });
+    const store = new MemoryAgentStore();
+    const { threadId } = await store.createThread({});
+    const Chat = controllerFor(agent, store);
+
+    await eventsOf(await new Chat().stream(jsonRequest({ threadId, text: "hi" })));
+    await settle();
+    await settle();
+
+    const thread = (await store.loadThread(threadId))!;
+    expect(thread.map((m) => m.role)).toEqual(["user"]);
+  });
 });
 
 /**

@@ -87,7 +87,7 @@ import type { ErrorRedactionInfo } from "./redact";
 import { encodeFrame, sseHeaders, sseKeepalive, sseResponse } from "./store/sse";
 import type { RelayedRun, RunRelay, ThreadLease } from "./store/RunRelay";
 import { decodeSSE } from "./client/sse";
-import { settleInterrupted, TurnJournal } from "./store/TurnJournal";
+import { isEmptyAnswer, settleInterrupted, TurnJournal } from "./store/TurnJournal";
 import { AgentJobs } from "./jobs/AgentJob";
 import { markOrphans, overlayJobs } from "./jobs/overlay";
 import { DEFAULT_JOBS_CONTEXT_MAX, renderJobsBlock } from "./jobs/contextBlock";
@@ -5121,17 +5121,28 @@ export abstract class AgentController<
         return;
       }
 
-      const messages = result.messages as AgentMessage[];
+      // A finished answer with nothing in it is not stored or handed to the
+      // hooks (#1466); the in-progress copy the journal wrote is removed below.
+      const all = result.messages as AgentMessage[];
+      const messages = all.filter((message) => !isEmptyAnswer(message));
+      const empty = all.filter(isEmptyAnswer).map((message) => message.id);
 
       // The writes made while it ran land first, then the transcript whole: the
       // same messages under the same ids, now final, so this replaces every
       // in-progress copy rather than adding to them.
-      journal?.close(messages);
+      journal?.close(all);
       await journal?.settled();
 
       if (ctx.threadId && messages.length > 0) {
         try {
           await this.store.appendMessages(ctx.threadId, messages);
+        } catch (err) {
+          this.reportHookFailure(err);
+        }
+      }
+      if (ctx.threadId && empty.length > 0 && journal && this.store.removeMessages) {
+        try {
+          await this.store.removeMessages(ctx.threadId, empty);
         } catch (err) {
           this.reportHookFailure(err);
         }
