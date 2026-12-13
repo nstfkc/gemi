@@ -61,6 +61,23 @@ export type McpOAuthServerOptions = {
          */
         allowRedirectUri?(uri: URL): boolean;
       };
+  /**
+   * The user signed in in the browser at the consent step. Default: the
+   * app's session cookie. A per-host `McpEndpoint` passes the host's own.
+   */
+  sessionUser?(req: Request): Promise<User | null>;
+  /**
+   * Where a signed-out user is sent from gemi's consent page, given the path
+   * to come back to. Default: `signInPath` with `?redirect=`.
+   */
+  signInUrl?(returnTo: string): string;
+  /**
+   * `"origin"` (default): the issuer is the endpoint's origin, its metadata
+   * at the origin's `/.well-known/…`. `"resource"`: the issuer is the
+   * endpoint's URL, for an endpoint that shares its origin with others (a
+   * per-host `McpEndpoint`); its metadata is also served under the endpoint.
+   */
+  issuer?: "origin" | "resource";
 };
 
 /** What the consent page shows and posts, from `McpOAuthServer.consent`. */
@@ -101,6 +118,8 @@ type Ticket = {
   cc: string;
   st: string | null;
   n: string;
+  /** The resource the request is for: a ticket from one host is refused on another. */
+  rs: string;
   exp: number;
 };
 
@@ -140,6 +159,7 @@ export class McpOAuthServer implements McpCallerResolver {
   readonly name = "oauth";
   private context!: McpResolveContext;
   private issuer!: string;
+  private origin!: string;
   private base!: string;
   private readonly accessTtl: number;
   private readonly refreshTtl: number;
@@ -168,7 +188,8 @@ export class McpOAuthServer implements McpCallerResolver {
   boot(context: McpResolveContext) {
     this.context = context;
     const url = new URL(context.resource);
-    this.issuer = url.origin;
+    this.origin = url.origin;
+    this.issuer = this.options.issuer === "resource" ? context.resource : url.origin;
     this.base = `${url.pathname}/oauth`;
   }
 
@@ -208,10 +229,23 @@ export class McpOAuthServer implements McpCallerResolver {
   async handle(req: Request): Promise<Response | null> {
     const path = new URL(req.url).pathname;
     const endpoint = new URL(this.context.resource).pathname;
-    const routes: Record<string, { methods: string[]; cors: boolean; run: () => Promise<Response> | Response }> = {
-      [`/.well-known/oauth-protected-resource${endpoint}`]: { methods: ["GET"], cors: true, run: () => this.resourceMetadata() },
-      ["/.well-known/oauth-protected-resource"]: { methods: ["GET"], cors: true, run: () => this.resourceMetadata() },
-      ["/.well-known/oauth-authorization-server"]: { methods: ["GET"], cors: true, run: () => this.serverMetadata() },
+    const resourceMetadata = { methods: ["GET"], cors: true, run: () => this.resourceMetadata() };
+    const serverMetadata = { methods: ["GET"], cors: true, run: () => this.serverMetadata() };
+    const routes: Record<string, { methods: string[]; cors: boolean; run: () => Promise<Response> | Response }> =
+      this.options.issuer === "resource"
+        ? {
+            // RFC 9728 / RFC 8414 path insertion, and the same under the endpoint.
+            [`/.well-known/oauth-protected-resource${endpoint}`]: resourceMetadata,
+            [`/.well-known/oauth-authorization-server${endpoint}`]: serverMetadata,
+            [`${endpoint}/.well-known/oauth-protected-resource`]: resourceMetadata,
+            [`${endpoint}/.well-known/oauth-authorization-server`]: serverMetadata,
+          }
+        : {
+            [`/.well-known/oauth-protected-resource${endpoint}`]: resourceMetadata,
+            ["/.well-known/oauth-protected-resource"]: resourceMetadata,
+            ["/.well-known/oauth-authorization-server"]: serverMetadata,
+          };
+    Object.assign(routes, {
       [`${this.base}/register`]: { methods: ["POST"], cors: true, run: () => this.register(req) },
       [`${this.base}/authorize`]: { methods: ["GET"], cors: false, run: () => this.authorize(req) },
       [`${this.base}/consent`]: {
@@ -221,7 +255,7 @@ export class McpOAuthServer implements McpCallerResolver {
       },
       [`${this.base}/token`]: { methods: ["POST"], cors: true, run: () => this.token(req) },
       [`${this.base}/revoke`]: { methods: ["POST"], cors: true, run: () => this.revoke(req) },
-    };
+    });
     const route = routes[path];
     if (!route) return null;
     if (path === `${this.base}/register` && this.options.registration === false) return null;
@@ -269,7 +303,7 @@ export class McpOAuthServer implements McpCallerResolver {
   async consent(request: unknown, user: User | null | undefined): Promise<McpConsent | null> {
     if (!user) return null;
     const ticket = verify<Ticket>(TICKET, "gat1", request);
-    if (!ticket) return null;
+    if (!ticket || ticket.rs !== this.context.resource) return null;
     const client = await this.store.findClient(ticket.c);
     if (!client || !client.redirectUris.some((uri) => redirectMatches(uri, ticket.r))) return null;
     const userId = String(user.id);
@@ -280,7 +314,7 @@ export class McpOAuthServer implements McpCallerResolver {
       scopes: ticket.s.map((name) => ({ name, description: described.get(name) ?? name })),
       user: { id: userId, label: this.userLabel(user) },
       form: {
-        action: `${this.issuer}${this.base}/consent`,
+        action: `${this.origin}${this.base}/consent`,
         method: "POST",
         fields: { request: request as string, csrf },
       },
@@ -299,10 +333,10 @@ export class McpOAuthServer implements McpCallerResolver {
   private serverMetadata(): Response {
     return json({
       issuer: this.issuer,
-      authorization_endpoint: `${this.issuer}${this.base}/authorize`,
-      token_endpoint: `${this.issuer}${this.base}/token`,
-      ...(this.options.registration === false ? {} : { registration_endpoint: `${this.issuer}${this.base}/register` }),
-      revocation_endpoint: `${this.issuer}${this.base}/revoke`,
+      authorization_endpoint: `${this.origin}${this.base}/authorize`,
+      token_endpoint: `${this.origin}${this.base}/token`,
+      ...(this.options.registration === false ? {} : { registration_endpoint: `${this.origin}${this.base}/register` }),
+      revocation_endpoint: `${this.origin}${this.base}/revoke`,
       scopes_supported: this.scopeNames(),
       response_types_supported: ["code"],
       response_modes_supported: ["query"],
@@ -441,10 +475,11 @@ export class McpOAuthServer implements McpCallerResolver {
       cc: challenge,
       st: state,
       n: randomBytes(16).toString("base64url"),
+      rs: this.context.resource,
       exp: Date.now() + TICKET_TTL,
     } satisfies Ticket);
     const consent = this.options.consentPath ?? `${this.base}/consent`;
-    return redirect(`${this.issuer}${consent}?request=${encodeURIComponent(ticket)}`, 302);
+    return redirect(`${this.origin}${consent}?request=${encodeURIComponent(ticket)}`, 302);
   }
 
   /** gemi's own consent page, for an app without a `consentPath`. */
@@ -453,12 +488,13 @@ export class McpOAuthServer implements McpCallerResolver {
     const user = await this.sessionUser(req);
     if (!user) {
       const back = `${this.base}/consent?request=${encodeURIComponent(request ?? "")}`;
+      if (this.options.signInUrl) return redirect(this.options.signInUrl(back), 302);
       const signIn = this.options.signInPath ?? app(AuthManager).config.signInPath;
       return redirect(`${signIn}${signIn.includes("?") ? "&" : "?"}redirect=${encodeURIComponent(back)}`, 302);
     }
     const consent = await this.consent(request, user);
     if (!consent) return htmlError("This authorization request has expired or is not valid. Start again from the application.");
-    return new Response(consentPage(consent, { name: this.options.appName ?? new URL(this.issuer).host }), {
+    return new Response(consentPage(consent, { name: this.options.appName ?? new URL(this.origin).host }), {
       status: 200,
       headers: CONSENT_PAGE_HEADERS,
     });
@@ -475,7 +511,7 @@ export class McpOAuthServer implements McpCallerResolver {
     // with `Origin: null`: then `Sec-Fetch-Site`, which only the browser writes, decides.
     const origin = req.headers.get("origin");
     const sameOrigin =
-      origin !== null && origin !== "null" ? origin === this.issuer : req.headers.get("sec-fetch-site") === "same-origin";
+      origin !== null && origin !== "null" ? origin === this.origin : req.headers.get("sec-fetch-site") === "same-origin";
     if (!sameOrigin) return htmlError("This decision did not come from this site's consent page.", 403);
     if (!/^application\/x-www-form-urlencoded\s*(;|$)/i.test(req.headers.get("content-type") ?? "")) {
       return htmlError("The decision must be a form post.");
@@ -490,7 +526,7 @@ export class McpOAuthServer implements McpCallerResolver {
     const ticket = verify<Ticket>(TICKET, "gat1", request);
     const csrf = verify<ConsentToken>(CSRF, "gcs1", form.get("csrf"));
     const user = await this.sessionUser(req);
-    if (!ticket || !csrf || !user || csrf.t !== digest(request!) || csrf.u !== String(user.id)) {
+    if (!ticket || ticket.rs !== this.context.resource || !csrf || !user || csrf.t !== digest(request!) || csrf.u !== String(user.id)) {
       return htmlError("This authorization request has expired or is not valid. Start again from the application.", 403);
     }
     const client = await this.store.findClient(ticket.c);
@@ -536,7 +572,7 @@ export class McpOAuthServer implements McpCallerResolver {
       case "authorization_code": {
         const code = form.get("code") ?? "";
         const record = code.startsWith(CODE_PREFIX) ? await this.store.findCode(hash(code)) : null;
-        if (!record || record.clientId !== client.clientId) {
+        if (!record || record.clientId !== client.clientId || record.resource !== this.context.resource) {
           throw new OAuthError("invalid_grant", "The authorization code is not valid.");
         }
         if (!(await this.store.use(record.hash, record.expiresAt + CODE_TTL))) {
@@ -565,14 +601,16 @@ export class McpOAuthServer implements McpCallerResolver {
           throw new OAuthError("invalid_grant", "The refresh token is not valid.");
         }
         if (record.expiresAt <= Date.now()) throw new OAuthError("invalid_grant", "The refresh token expired.");
+        // Before it is spent: a token sent to another resource's endpoint is
+        // refused there, and still works where it was issued.
+        if (record.resource !== this.context.resource) {
+          throw new OAuthError("invalid_grant", "The refresh token was not issued for this server.");
+        }
         if (!(await this.store.use(record.hash, record.expiresAt))) {
           // Rotation means a refresh token works once. A second use is a
           // stolen copy, or the thief's — either way the grant is done.
           await this.store.revokeFamily(record.familyId);
           throw new OAuthError("invalid_grant", "The refresh token was already used.");
-        }
-        if (record.resource !== this.context.resource) {
-          throw new OAuthError("invalid_grant", "The refresh token was not issued for this server.");
         }
         let scopes = record.scopes;
         const asked = form.get("scope");
@@ -668,6 +706,7 @@ export class McpOAuthServer implements McpCallerResolver {
 
   /** The user signed in to this app in the browser: the session cookie only. */
   private async sessionUser(req: Request): Promise<User | null> {
+    if (this.options.sessionUser) return await this.options.sessionUser(req);
     const cookies = new HttpRequest(req, {}, "api", this.base).cookies;
     return await sessionUser(app(AuthManager), {
       cookies,
@@ -686,6 +725,7 @@ export class McpOAuthServer implements McpCallerResolver {
   }
 
   private resourceMetadataUrl(): string {
+    if (this.options.issuer === "resource") return `${this.context.resource}/.well-known/oauth-protected-resource`;
     return `${this.issuer}/.well-known/oauth-protected-resource${new URL(this.context.resource).pathname}`;
   }
 }

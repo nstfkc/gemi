@@ -46,6 +46,8 @@ export {
   McpEndpointRoute,
   type McpEndpointCall,
   type McpEndpointCaller,
+  type McpEndpointOAuth,
+  type McpEndpointUser,
   type McpEndpointTool,
   type McpEndpointResource,
   type McpEndpointResourceMeta,
