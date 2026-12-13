@@ -526,9 +526,15 @@ export class DomainResolver {
    * reaches the app over plain http, so reading the scheme is what keeps a
    * cross-host URL from coming out `http://` on an `https://` page.
    */
-  publicOrigin(req: Request): string {
+  publicOrigin(req: Request, options: { trustedSchemeOnly?: boolean } = {}): string {
     const url = new URL(req.url);
-    const forwardedProto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+    // `trustedSchemeOnly`: for an origin that is a security value (an MCP
+    // endpoint's OAuth issuer and token audience, #1469), the scheme is read
+    // from the proxy only under `trustProxy`, its secret matching.
+    const forwardedProto =
+      options.trustedSchemeOnly && !this.trustOf(req)
+        ? undefined
+        : req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
     // An allowlist, not the header's text: it is spliced into an origin, and
     // `javascript` there would build a URL that is typed absolute but that
     // nothing treats as one.

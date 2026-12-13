@@ -68,6 +68,12 @@ export type McpEndpointCaller<C = any> = "anonymous" | { oauth: McpEndpointOAuth
  * authorization server up at the origin (`/.well-known/oauth-authorization-server/mcp`):
  * mount `this.mcpWellKnown(Endpoint, "/mcp")` at `"/.well-known"` in the host
  * group's `unprefixedRouter` so they find it.
+ *
+ * Rate limits: registration (20 an hour per address) and the token endpoint
+ * (60 a minute per client) have gemi's own budgets; the endpoint's
+ * `rateLimit` covers MCP POSTs only. `.middleware()` on the route reaches the
+ * MCP route only, so put an app-level limit on the OAuth routes with a
+ * router `middlewares` around the mount if you want one.
  */
 export type McpEndpointOAuth<C> = {
   /** Clients, codes and tokens. One store may serve every host. */
@@ -83,14 +89,16 @@ export type McpEndpointOAuth<C> = {
    */
   sessionUser?(context: C, req: HttpRequest<any, any>): User | null | Promise<User | null>;
   /**
-   * Where a signed-out user is sent, given the path on this host to come back
-   * to. Default: `auth.signInPath?redirect=<path>`.
+   * Where a signed-out user is sent. `returnTo` is a host-relative path
+   * (`/mcp/oauth/consent?request=…`), never a full URL: send the user back to
+   * it on this host. Default: `auth.signInPath?redirect=<path>`.
    */
   signInUrl?(returnTo: string, context: C, req: HttpRequest<any, any>): string;
   /**
    * The scopes a client may ask for, by name, with what the consent page says
    * of each. Default `{ mcp: "Use this app's tools as you." }`. A tool's
-   * `scopes` name the ones that reach it.
+   * `scopes` name the ones that reach it. A tool or resource without
+   * `scopes` is open to every valid token of the host, whatever it carries.
    */
   scopes?: Record<string, string>;
   /** The app's name on the consent page. Default: the host. */
@@ -225,19 +233,26 @@ export type McpEndpointResource<C> = {
     | ((
         context: C,
         req: HttpRequest<any, any>,
+        caller: McpEndpointUser | null,
       ) => McpEndpointResourceMeta | undefined | Promise<McpEndpointResourceMeta | undefined>);
   /**
    * Whether this request offers the resource, as a tool's `offered`: one not
    * offered is left out of the list, and reading it is answered as reading a
    * URI there is nothing at (-32002). Without it the resource is always offered.
    */
-  offered?: (context: C, req: HttpRequest<any, any>) => boolean | Promise<boolean>;
+  offered?: (context: C, req: HttpRequest<any, any>, caller: McpEndpointUser | null) => boolean | Promise<boolean>;
+  /**
+   * On an `{ oauth }` endpoint: the scopes that reach the resource, any one
+   * of them enough, checked on list and read as a tool's. Without it, every
+   * signed-in caller may list and read it.
+   */
+  scopes?: string[];
   /**
    * The resource's text. Throw an `McpEndpointError` to answer a JSON-RPC
    * error of your own; anything else thrown is reported and logged, and
    * answered as an internal error.
    */
-  read: (context: C, req: HttpRequest<any, any>) => string | Promise<string>;
+  read: (context: C, req: HttpRequest<any, any>, caller: McpEndpointUser | null) => string | Promise<string>;
 };
 
 /**
@@ -444,6 +459,15 @@ export abstract class McpEndpoint<C = undefined> {
     return Object.entries(scopes).map(([name, description]) => ({ name, description }));
   }
 
+  private checkScopes(at: string, scopes: unknown) {
+    if (scopes === undefined) return;
+    if (!this.oauth()) throw new Error(`${at}: scopes are for an endpoint with caller = { oauth }.`);
+    const known = this.scopeList().map((scope) => scope.name);
+    if (!Array.isArray(scopes) || scopes.length === 0 || scopes.some((scope) => !known.includes(scope))) {
+      throw new Error(`${at}: scopes must list scopes of caller.oauth.scopes (${known.join(", ")}).`);
+    }
+  }
+
   private check(where: string) {
     this.checked = where;
     const oauth = this.oauth();
@@ -484,13 +508,7 @@ export abstract class McpEndpoint<C = undefined> {
       if (tool.offered !== undefined && typeof tool.offered !== "function") {
         throw new Error(`${at}: offered must be a function.`);
       }
-      if (tool.scopes !== undefined) {
-        if (!oauth) throw new Error(`${at}: scopes are for an endpoint with caller = { oauth }.`);
-        const known = this.scopeList().map((scope) => scope.name);
-        if (!Array.isArray(tool.scopes) || tool.scopes.length === 0 || tool.scopes.some((scope) => !known.includes(scope))) {
-          throw new Error(`${at}: scopes must list scopes of caller.oauth.scopes (${known.join(", ")}).`);
-        }
-      }
+      this.checkScopes(at, tool.scopes);
       const limit = tool.rateLimit;
       if (typeof limit === "string") {
         if (!TWIN.test(limit)) {
@@ -521,6 +539,7 @@ export abstract class McpEndpoint<C = undefined> {
         if (resource.offered !== undefined && typeof resource.offered !== "function") {
           throw new Error(`${at}: offered must be a function.`);
         }
+        this.checkScopes(at, resource.scopes);
         if (resource._meta !== undefined && typeof resource._meta !== "function" && !isObject(resource._meta)) {
           throw new Error(`${at}: _meta must be an object or a function of the context and the request.`);
         }
@@ -585,7 +604,8 @@ export abstract class McpEndpoint<C = undefined> {
       const resolution = bearerToken(raw) === null ? null : await server.resolve(raw);
       if (resolution === null || resolution.ok === false) {
         const description = resolution?.ok === false ? resolution.description : null;
-        const challenge = server.challenge() + (description ? `, error="invalid_token", error_description="${description}"` : "");
+        const challenge =
+          server.challenge() + (description ? `, error="invalid_token", error_description=${quoted(description)}` : "");
         return json(
           errorResponse(null, new JsonRpcError(ErrorCode.InvalidRequest, description ?? "Sign in to use this server.")),
           401,
@@ -665,7 +685,7 @@ export abstract class McpEndpoint<C = undefined> {
    */
   private oauthServer(req: HttpRequest<any, any>, context: C, base: string): McpOAuthServer {
     const oauth = this.oauth()!;
-    const resource = `${requestPublicOrigin(req.rawRequest)}${base}`;
+    const resource = `${requestPublicOrigin(req.rawRequest, { trustedSchemeOnly: true })}${base}`;
     const scopes = this.scopeList();
     const server = new McpOAuthServer({
       store: oauth.store,
@@ -767,8 +787,8 @@ export abstract class McpEndpoint<C = undefined> {
         if (!this.hasResources()) break;
         const resources: Record<string, unknown>[] = [];
         for (const [uri, resource] of Object.entries(this.resources!)) {
-          if (!(await this.offers(resource, context, req))) continue;
-          const _meta = await this.guard(req, uri, () => resourceMeta(resource, context, req));
+          if (!(await this.offersTool(resource, context, req, caller))) continue;
+          const _meta = await this.guard(req, uri, () => resourceMeta(resource, context, req, caller));
           resources.push(resourceJson(uri, resource, _meta));
         }
         return modern ? { resources, ttlMs: 60_000, cacheScope: "private" } : { resources };
@@ -781,7 +801,7 @@ export abstract class McpEndpoint<C = undefined> {
           : { resourceTemplates: [] };
       case "resources/read":
         if (!this.hasResources()) break;
-        return await this.read(req, context, params);
+        return await this.read(req, context, caller, params);
     }
     throw new JsonRpcError(ErrorCode.MethodNotFound, `Method not found: ${method.slice(0, 100)}`);
   }
@@ -849,13 +869,14 @@ export abstract class McpEndpoint<C = undefined> {
   private async read(
     req: HttpRequest<any, any>,
     context: C,
+    caller: McpEndpointUser | null,
     params: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     const uri = params.uri;
     const resource =
       typeof uri === "string" && Object.hasOwn(this.resources!, uri) ? this.resources![uri] : undefined;
     // A resource this host does not offer is answered as one there is none of.
-    if (!resource || !(await this.offers(resource, context, req))) {
+    if (!resource || !(await this.offersTool(resource, context, req, caller))) {
       throw new JsonRpcError(
         RESOURCE_NOT_FOUND,
         "Resource not found",
@@ -863,13 +884,13 @@ export abstract class McpEndpoint<C = undefined> {
       );
     }
     const text = await this.guard(req, uri as string, async () => {
-      const text: unknown = await resource.read(context, req);
+      const text: unknown = await resource.read(context, req, caller);
       if (typeof text !== "string") {
         throw new Error(`read() must answer a string, and answered ${text === null ? "null" : typeof text}.`);
       }
       return text;
     });
-    const _meta = await this.guard(req, uri as string, () => resourceMeta(resource, context, req));
+    const _meta = await this.guard(req, uri as string, () => resourceMeta(resource, context, req, caller));
     return { contents: [{ uri, mimeType: resource.mimeType, text, ...(_meta ? { _meta } : {}) }] };
   }
 
@@ -893,23 +914,18 @@ export abstract class McpEndpoint<C = undefined> {
     return this.resources !== undefined && Object.keys(this.resources).length > 0;
   }
 
-  /** A tool is offered when its scopes reach the caller, and its `offered` says so. */
+  /**
+   * A tool or resource is offered when its scopes reach the caller, and its
+   * `offered` says so.
+   */
   private async offersTool(
-    tool: McpEndpointTool<C>,
+    tool: Pick<McpEndpointTool<C>, "scopes" | "offered">,
     context: C,
     req: HttpRequest<any, any>,
     caller: McpEndpointUser | null,
   ) {
     if (tool.scopes && !tool.scopes.some((scope) => caller?.scopes.includes(scope))) return false;
     return tool.offered ? (await tool.offered(context, req, caller)) === true : true;
-  }
-
-  private async offers(
-    offer: { offered?: (context: C, req: HttpRequest<any, any>) => boolean | Promise<boolean> },
-    context: C,
-    req: HttpRequest<any, any>,
-  ) {
-    return offer.offered ? (await offer.offered(context, req)) === true : true;
   }
 
   /** The tool's budget: the seconds to wait when it is spent, else `null`. */
@@ -1091,10 +1107,11 @@ async function resourceMeta<C>(
   resource: McpEndpointResource<C>,
   context: C,
   req: HttpRequest<any, any>,
+  caller: McpEndpointUser | null,
 ): Promise<McpEndpointResourceMeta | undefined> {
   const meta = resource._meta;
   if (typeof meta !== "function") return meta;
-  const value: unknown = await meta(context, req);
+  const value: unknown = await meta(context, req, caller);
   if (value !== undefined && !isObject(value)) {
     const got = value === null ? "null" : Array.isArray(value) ? "an array" : typeof value;
     throw new Error(`_meta(context, req) must answer an object or undefined, and answered ${got}.`);
@@ -1179,6 +1196,11 @@ async function readBody(req: Request, max: number): Promise<string> {
     chunks.push(value);
   }
   return Buffer.concat(chunks).toString("utf8");
+}
+
+/** An RFC 9110 quoted-string: `"` and `\\` escaped, controls dropped. */
+function quoted(value: string): string {
+  return `"${value.replace(/[\x00-\x1f\x7f]/g, "").replace(/["\\]/g, "\\$&")}"`;
 }
 
 function json(body: unknown, status: number, headers: Record<string, string> = {}) {

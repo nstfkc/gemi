@@ -601,14 +601,16 @@ export class McpOAuthServer implements McpCallerResolver {
           throw new OAuthError("invalid_grant", "The refresh token is not valid.");
         }
         if (record.expiresAt <= Date.now()) throw new OAuthError("invalid_grant", "The refresh token expired.");
+        // Before it is spent: a token sent to another resource's endpoint is
+        // refused there, and still works where it was issued.
+        if (record.resource !== this.context.resource) {
+          throw new OAuthError("invalid_grant", "The refresh token was not issued for this server.");
+        }
         if (!(await this.store.use(record.hash, record.expiresAt))) {
           // Rotation means a refresh token works once. A second use is a
           // stolen copy, or the thief's — either way the grant is done.
           await this.store.revokeFamily(record.familyId);
           throw new OAuthError("invalid_grant", "The refresh token was already used.");
-        }
-        if (record.resource !== this.context.resource) {
-          throw new OAuthError("invalid_grant", "The refresh token was not issued for this server.");
         }
         let scopes = record.scopes;
         const asked = form.get("scope");

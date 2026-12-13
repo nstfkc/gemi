@@ -56,9 +56,11 @@ export interface ResolvedOAuthClient {
  * one: `route.domains`' resolver when the app has one, else the request URL's
  * host with `X-Forwarded-Proto`'s scheme (TLS is nearly always terminated
  * before the app, and a forged scheme only spoils the forger's own links).
+ * `trustedSchemeOnly` reads the scheme only from a trusted proxy, for an
+ * origin that is a security value (an OAuth issuer).
  */
-export function requestPublicOrigin(request: Request): string {
-  let resolver: { publicOrigin(req: Request): string } | null = null;
+export function requestPublicOrigin(request: Request, options: { trustedSchemeOnly?: boolean } = {}): string {
+  let resolver: { publicOrigin(req: Request, options?: { trustedSchemeOnly?: boolean }): string } | null = null;
   try {
     const container = app() as { bound?: (key: unknown) => boolean };
     if (typeof container?.bound === "function" && container.bound(DomainRouter)) {
@@ -67,8 +69,10 @@ export function requestPublicOrigin(request: Request): string {
   } catch {
     resolver = null;
   }
-  if (resolver) return resolver.publicOrigin(request);
+  if (resolver) return resolver.publicOrigin(request, options);
   const url = new URL(request.url);
+  // Without a router there is no `trustProxy` to vouch for the header.
+  if (options.trustedSchemeOnly) return url.origin;
   const forwarded = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
   const proto = forwarded === "http" || forwarded === "https" ? forwarded : url.protocol.slice(0, -1);
   return `${proto}://${url.host}`;

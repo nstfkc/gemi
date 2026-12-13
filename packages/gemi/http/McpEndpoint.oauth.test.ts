@@ -60,6 +60,15 @@ class ShopMcp extends McpEndpoint<Shop> {
       run: () => ({ ok: true }),
     }),
   };
+  resources = {
+    "ui://shop/orders.html": {
+      name: "orders",
+      mimeType: "text/html",
+      scopes: ["write"],
+      read: (shop: Shop, _req: HttpRequest<any, any>, caller: any) => `<p>${shop.slug} ${caller?.user.email}</p>`,
+    },
+    "ui://shop/public.html": { name: "public", mimeType: "text/html", read: () => "<p>hi</p>" },
+  };
 }
 
 class ShopRoot extends ApiRouter {
@@ -167,7 +176,11 @@ async function signIn(host: string, scope = "read write") {
     }).toString(),
   });
   expect(token.status).toBe(200);
-  return { ...((await token.json()) as { access_token: string; scope: string }), client_id, request };
+  return {
+    ...((await token.json()) as { access_token: string; refresh_token: string; scope: string }),
+    client_id,
+    request,
+  };
 }
 
 describe("McpEndpoint caller = { oauth }", () => {
@@ -236,6 +249,53 @@ describe("McpEndpoint caller = { oauth }", () => {
     expect(called.error.message).toMatch(/Unknown tool/);
   });
 
+  test("resources follow scopes on list and read, and read as the caller", async () => {
+    const write = await signIn("acme.shop.test");
+    const listed = (await (await mcp("acme.shop.test", write.access_token, "resources/list")).json()) as any;
+    expect(listed.result.resources.map((r: { name: string }) => r.name)).toEqual(["orders", "public"]);
+    const read = (await (
+      await mcp("acme.shop.test", write.access_token, "resources/read", { uri: "ui://shop/orders.html" })
+    ).json()) as any;
+    expect(read.result.contents[0].text).toBe("<p>acme ann@acme.test</p>");
+
+    const readOnly = await signIn("acme.shop.test", "read");
+    const narrow = (await (await mcp("acme.shop.test", readOnly.access_token, "resources/list")).json()) as any;
+    expect(narrow.result.resources.map((r: { name: string }) => r.name)).toEqual(["public"]);
+    const refused = (await (
+      await mcp("acme.shop.test", readOnly.access_token, "resources/read", { uri: "ui://shop/orders.html" })
+    ).json()) as any;
+    expect(refused.error.code).toBe(-32002);
+  });
+
+  test("a spoofed X-Forwarded-Proto does not change the issuer or the resource", async () => {
+    const res = await send("acme.shop.test", "/mcp/.well-known/oauth-protected-resource", {
+      headers: { "x-forwarded-proto": "http" },
+    });
+    const body = (await res.json()) as any;
+    expect(body.resource).toBe("https://acme.shop.test/mcp");
+    expect(body.authorization_servers).toEqual(["https://acme.shop.test/mcp"]);
+  });
+
+  test("a refresh token sent to another host is refused there and still works on its own", async () => {
+    const { refresh_token, client_id } = await signIn("acme.shop.test");
+    const refresh = (host: string) =>
+      send(host, "/mcp/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ grant_type: "refresh_token", refresh_token, client_id }).toString(),
+      });
+    const elsewhere = await refresh("bolt.shop.test");
+    expect(elsewhere.status).toBe(400);
+    expect(((await elsewhere.json()) as any).error).toBe("invalid_grant");
+    const home = await refresh("acme.shop.test");
+    expect(home.status).toBe(200);
+  });
+
+  test("the error_description in WWW-Authenticate is a quoted string", async () => {
+    const res = await mcp("acme.shop.test", "gmcp_at_nope", "tools/list");
+    expect(res.headers.get("www-authenticate")).toMatch(/error_description="[^"\\]*"$/);
+  });
+
   test("refuses tool scopes the endpoint does not declare, and scopes on an anonymous endpoint", () => {
     class Unknown extends McpEndpoint {
       caller = { oauth: { store, findUser: () => null, scopes: { read: "r" } } };
@@ -248,5 +308,11 @@ describe("McpEndpoint caller = { oauth }", () => {
     }
     expect(() => new (class extends ApiRouter {})().mcp(Anonymous)).toThrow(/caller = \{ oauth \}/);
     expect(() => new (class extends ApiRouter {})().mcpWellKnown(Anonymous, "/mcp")).toThrow(/caller = \{ oauth \}/);
+    class AnonymousResource extends McpEndpoint {
+      caller = "anonymous" as const;
+      tools = {};
+      resources = { "ui://a/b.html": { name: "b", mimeType: "text/html", scopes: ["read"], read: () => "" } };
+    }
+    expect(() => new (class extends ApiRouter {})().mcp(AnonymousResource)).toThrow(/caller = \{ oauth \}/);
   });
 });
