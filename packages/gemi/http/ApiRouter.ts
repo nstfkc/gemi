@@ -692,6 +692,24 @@ export class ApiRouter {
     }
     return mount.call(Endpoint);
   }
+
+  /**
+   * The OAuth metadata of an `McpEndpoint` with `caller = { oauth }`, where
+   * MCP clients look it up (#1468): mount it at `"/.well-known"` in the host
+   * group's `unprefixedRouter`, with the endpoint's full path.
+   *
+   * ```ts
+   * "/mcp": this.mcp(AppMcp),
+   * "/.well-known": this.mcpWellKnown(AppMcp, "/mcp"),
+   * ```
+   */
+  public mcpWellKnown(Endpoint: new () => McpEndpoint<any>, path: string): typeof ApiRouter {
+    const mount = (Endpoint as unknown as { __wellKnown?: (path: string) => typeof ApiRouter }).__wellKnown;
+    if ((Endpoint as { __brand?: unknown }).__brand !== "McpEndpoint" || typeof mount !== "function") {
+      throw new TypeError(`this.mcpWellKnown() takes an McpEndpoint class, and got ${describeController(Endpoint)}.`);
+    }
+    return mount.call(Endpoint, path);
+  }
 }
 
 function describeController(candidate: unknown) {
