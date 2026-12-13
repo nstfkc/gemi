@@ -496,6 +496,19 @@ export interface DomainsConfig {
    */
   trustProxy?: boolean | TrustProxyConfig | TrustedProxyConfig[];
 
+  /**
+   * Trust the proxy in front for the scheme only: `X-Forwarded-Proto` is
+   * honoured even where gemi otherwise reads it only under `trustProxy` (an
+   * MCP endpoint's OAuth issuer and resource). The host and the client's
+   * address are untouched: `X-Forwarded-Host` and `X-Forwarded-For` follow
+   * `trustProxy` alone.
+   *
+   * Set it behind a platform that terminates TLS and always overwrites
+   * `X-Forwarded-Proto`, such as Railway, when no proxy in front can send
+   * `trustProxy` a secret. Off by default.
+   */
+  trustProxyScheme?: boolean;
+
   groups?: DomainGroupConfig[];
 
   custom?: CustomDomainConfig;
