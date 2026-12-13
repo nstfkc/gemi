@@ -2580,6 +2580,7 @@ export default defineRouteConfig({
 | --- | --- | --- |
 | `root` | `string` | The apex the subdomains hang off. Compared against the request's hostname, so the port does not matter. |
 | `trustProxy` | `boolean \| { hostHeader?, clientIpHeader?, secret? } \| Array<{ hostHeader?, clientIpHeader?, secret }>` (default `false`) | Read the host from a header the proxy in front sets. `true` reads `X-Forwarded-Host`. Only set it behind a proxy that overwrites that header, or a client picks its own host. `clientIpHeader` also reads the client's IP address from the proxy. A list trusts [several proxies](#several-proxies), each with its own secret. See [Behind a proxy](#behind-a-proxy). |
+| `trustProxyScheme` | `boolean` (default `false`) | Trust `X-Forwarded-Proto` for security origins too (an MCP endpoint's OAuth issuer), without `trustProxy`. Never moves the host or the client's address. See [Trusting only the scheme](#trusting-only-the-scheme). |
 | `groups[].subdomain` | `string` | A fixed subdomain (`"admin"`, `"eu.admin"`), or one `:param` label (`":tenant"`). |
 | `groups[].name` | `string` | Instead of `subdomain`: a group no host under `root` matches, reached only through `custom.resolve`. One identifier, e.g. `"shop-home"`. See [A custom host with routers of its own](#a-custom-host-with-routers-of-its-own). |
 | `groups[].api` / `groups[].view` | route config | The group's own `rootRouter`, plus hooks if needed. Hooks default to the root's. Leave either out and the group serves the root one for that side. |
@@ -2769,6 +2770,19 @@ domains: {
 **Only set it behind a proxy that overwrites the header.** gemi cannot tell a header the proxy wrote from one the client sent, so if the client's copy gets through, the client picks the host it is served as. Anyone who can reach the app directly, around the proxy, can do the same.
 
 The scheme is read from `X-Forwarded-Proto` whether or not `trustProxy` is set, so a cross-host link on a page served through a TLS-terminating proxy comes out `https://` without it. A forged scheme only spoils the forger's own links. Only `http` and `https` are accepted.
+
+### Trusting only the scheme
+
+An MCP endpoint's OAuth issuer and resource are security values, so gemi reads `X-Forwarded-Proto` for them only from a trusted proxy. Behind a platform that terminates TLS and always overwrites that header, such as Railway, with no proxy in front that could send a secret, set `trustProxyScheme`:
+
+```ts
+domains: {
+  root: "example.com",
+  trustProxyScheme: true, // X-Forwarded-Proto only; the host and client address are untouched
+}
+```
+
+It trusts the scheme and nothing else: `X-Forwarded-Host` and `X-Forwarded-For` still follow `trustProxy` alone.
 
 ### A header of its own, and a shared secret
 
