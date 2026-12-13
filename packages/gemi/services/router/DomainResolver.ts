@@ -401,6 +401,8 @@ export class DomainResolver {
   /** `route.domains.devHosts`, lowercased: `[]` when left out, `true` to answer any host. */
   readonly devHosts: true | readonly string[];
   private readonly hostTrusts: HostTrust[];
+  /** `route.domains.trustProxyScheme`: `X-Forwarded-Proto` is trusted on its own. */
+  private readonly trustScheme: boolean;
   private readonly fixed = new Map<string, SubdomainGroupConfig>();
   private readonly param: (SubdomainGroupConfig & { paramName: string }) | null = null;
   /** Every declared group's key, i.e. what `custom.resolve` may name. */
@@ -420,6 +422,7 @@ export class DomainResolver {
     this.root = normalizeHost(config.root)!;
     this.devHosts = devHostsOf(config.devHosts);
     this.hostTrusts = hostTrustsOf(config.trustProxy);
+    this.trustScheme = config.trustProxyScheme === true;
     for (const group of config.groups ?? []) {
       this.groupKeys.add(groupKey(group));
       if (isNamedGroup(group)) {
@@ -530,9 +533,10 @@ export class DomainResolver {
     const url = new URL(req.url);
     // `trustedSchemeOnly`: for an origin that is a security value (an MCP
     // endpoint's OAuth issuer and token audience, #1469), the scheme is read
-    // from the proxy only under `trustProxy`, its secret matching.
+    // from the proxy only under `trustProxyScheme`, or `trustProxy` with its
+    // secret matching.
     const forwardedProto =
-      options.trustedSchemeOnly && !this.trustOf(req)
+      options.trustedSchemeOnly && !this.trustScheme && !this.trustOf(req)
         ? undefined
         : req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
     // An allowlist, not the header's text: it is spliced into an origin, and

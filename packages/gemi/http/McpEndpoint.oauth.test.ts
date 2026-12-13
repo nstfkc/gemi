@@ -78,7 +78,7 @@ class ShopRoot extends ApiRouter {
   };
 }
 
-function makeApp() {
+function makeApp(domains: Record<string, unknown> = {}) {
   class TestKernel extends Kernel {
     config = {
       route: {
@@ -86,6 +86,7 @@ function makeApp() {
         view: { root: createRoot(() => createElement("div")), rootRouter: class extends ViewRouter {} },
         domains: {
           root: "shop.test",
+          ...domains,
           groups: [
             {
               subdomain: ":shop",
@@ -274,6 +275,28 @@ describe("McpEndpoint caller = { oauth }", () => {
     const body = (await res.json()) as any;
     expect(body.resource).toBe("https://acme.shop.test/mcp");
     expect(body.authorization_servers).toEqual(["https://acme.shop.test/mcp"]);
+  });
+
+  test("behind trustProxyScheme, the issuer follows X-Forwarded-Proto (TLS ended in front)", async () => {
+    const behindTls = makeApp({ trustProxyScheme: true });
+    const metadata = (proto?: string) =>
+      behindTls
+        .fetch(
+          new Request("http://acme.shop.test/mcp/.well-known/oauth-protected-resource", {
+            headers: { "x-forwarded-proto": proto ?? "", "x-forwarded-host": "bolt.shop.test" },
+          }),
+        )
+        .then((res) => res.json() as Promise<any>);
+    expect((await metadata("https")).resource).toBe("https://acme.shop.test/mcp");
+    expect((await metadata()).resource).toBe("http://acme.shop.test/mcp");
+    const plain = (await (
+      await makeApp().fetch(
+        new Request("http://acme.shop.test/mcp/.well-known/oauth-protected-resource", {
+          headers: { "x-forwarded-proto": "https" },
+        }),
+      )
+    ).json()) as any;
+    expect(plain.resource).toBe("http://acme.shop.test/mcp");
   });
 
   test("a refresh token sent to another host is refused there and still works on its own", async () => {

@@ -295,6 +295,43 @@ describe("DomainResolver.publicOrigin", () => {
   });
 });
 
+describe("DomainResolver trustProxyScheme", () => {
+  const railway = (headers: Record<string, string>) =>
+    req("http://acme.example.com/mcp", {
+      "x-forwarded-proto": "https",
+      "x-forwarded-host": "evil.example.com",
+      "x-forwarded-for": "203.0.113.9",
+      ...headers,
+    });
+
+  test("honours X-Forwarded-Proto for a security origin", () => {
+    expect(
+      resolver({ trustProxyScheme: true }).publicOrigin(railway({}), { trustedSchemeOnly: true }),
+    ).toBe("https://acme.example.com");
+  });
+
+  test("never moves the host or the client's address", () => {
+    const trusted = resolver({ trustProxyScheme: true });
+    expect(trusted.publicOrigin(railway({}))).toBe("https://acme.example.com");
+    expect(trusted.hostOf(railway({}))).toBe("acme.example.com");
+    expect(trusted.trustedClientIp(railway({}))).toBeNull();
+  });
+
+  test("unset, a security origin keeps the request's own scheme", () => {
+    expect(resolver().publicOrigin(railway({}), { trustedSchemeOnly: true })).toBe(
+      "http://acme.example.com",
+    );
+  });
+
+  test("still keeps anything but http and https out of the scheme", () => {
+    expect(
+      resolver({ trustProxyScheme: true }).publicOrigin(railway({ "x-forwarded-proto": "javascript" }), {
+        trustedSchemeOnly: true,
+      }),
+    ).toBe("http://acme.example.com");
+  });
+});
+
 describe("assertValidDomainsConfig", () => {
   const cases: Array<[string, DomainsConfig, RegExp]> = [
     ["an empty root", { root: "" }, /must be a bare hostname/],
