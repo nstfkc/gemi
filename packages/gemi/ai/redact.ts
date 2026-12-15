@@ -26,6 +26,43 @@ export class ToolError extends Error {
 }
 
 /**
+ * A tool declining a call on purpose (#1474): the request was understood and
+ * the answer is no, for a reason the tool names with a `code` and explains in
+ * `message`. Not a failure: nothing broke, and trying the same call again
+ * gets the same answer.
+ *
+ * Return it or throw it from `execute`, whichever is closer to where the
+ * decision is made:
+ *
+ * ```ts
+ * if (!project.atCheckIn) {
+ *   return new ToolRefusal("not_at_checkin", "The check-in is not open yet. Tell the user what is left first.");
+ * }
+ * ```
+ *
+ * The call's result is `status: "error"` with `error.code` `"tool_refused"`,
+ * `error.message` this message, and `refusal: { code }`, so the client, the
+ * store and `onToolResult` can tell it from a crash. The model reads it as a
+ * refusal with its code and message. A tool's `Output` type is unaffected:
+ * a returned refusal is never an output, so `toModel` and `endsRun` never see
+ * one.
+ *
+ * With `endRunOnRepeatedRefusal` on the agent, the same refusal (same tool,
+ * same code) twice in one run ends the run, so a model that keeps asking for
+ * what it was refused cannot loop until `maxSteps`.
+ */
+export class ToolRefusal<Code extends string = string> extends ToolError {
+  /** The tool's own reason, for the app and the model to branch on. */
+  readonly code: Code;
+
+  constructor(code: Code, message: string, options: { cause?: unknown } = {}) {
+    super(message, { retryable: false, cause: options.cause });
+    this.name = "ToolRefusal";
+    this.code = code;
+  }
+}
+
+/**
  * Where an error being redacted came from, with the unredacted detail.
  *
  * - `run`: the run's own failure, on its `error` frame. `failure` is what

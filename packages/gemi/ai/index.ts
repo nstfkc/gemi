@@ -135,6 +135,7 @@ export type {
   AnyAgent,
   AnyAgentTool,
   CreateAgentParams,
+  EndRunOnRepeatedRefusal,
   NestedRunResult,
   OutputOf,
   PrepareStep,
@@ -142,6 +143,7 @@ export type {
   PrepareStepResult,
   ReasoningEffort,
   RememberDenials,
+  RepeatedToolRefusal,
   RunAgentParams,
   SkillDefinition,
   ToolContext,
@@ -284,7 +286,8 @@ export type { ContextCompactOptions, SummaryStore, ThreadSummary } from "./conte
 // message is written to be read, and every other exception reaches the model
 // and the client as a generic sentence. `redactError` is the default, for an
 // app's override of `AgentController.redactError` to fall back to.
-export { redactError, ToolError } from "./redact";
+// `ToolRefusal` is a `ToolError` that declines the call on purpose (#1474).
+export { redactError, ToolError, ToolRefusal } from "./redact";
 export type { ErrorRedactionInfo, ErrorRedactor } from "./redact";
 
 // --- one model call --------------------------------------------------------

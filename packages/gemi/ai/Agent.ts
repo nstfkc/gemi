@@ -34,7 +34,7 @@ import {
 } from "./runtime";
 import { eventWithCost, openMeter, recordStopped, type UsageMeter, type UsageTotals } from "./usageMeter";
 import { supportsStrict } from "./Schema";
-import { applyRedaction, rememberUnredacted, ToolError } from "./redact";
+import { applyRedaction, rememberUnredacted, ToolError, ToolRefusal } from "./redact";
 import type { ErrorRedactor } from "./redact";
 import type { Infer, JSONSchema, Schema } from "./Schema";
 import {
@@ -819,13 +819,16 @@ export type ToolEndsRun<Input, Output, Ctx = AgentContext> =
  * normal case, not the exotic one, and a chat UI that shows nothing for twenty
  * seconds looks broken. Yields become `tool-progress` events; the return value
  * is the result the model sees.
+ *
+ * Either form may answer a `ToolRefusal` instead of an output (#1474), to
+ * decline the call. It is not part of `Output`.
  */
 export type ToolExecute<Input, Output, Progress = unknown, Ctx = AgentContext> = (
   input: Input,
   ctx: ToolContext<Ctx>,
 ) =>
-  | Promise<Output | JobHandle<Output>>
-  | AsyncGenerator<Progress, Output | JobHandle<Output>, void>;
+  | Promise<Output | JobHandle<Output> | ToolRefusal>
+  | AsyncGenerator<Progress, Output | JobHandle<Output> | ToolRefusal, void>;
 
 type ToolDefinitionBase<Name extends string, Input, Output, Ctx = AgentContext> = {
   name: Name;
@@ -1574,6 +1577,32 @@ export interface CreateAgentParams<
    */
   rememberDenials?: RememberDenials;
   /**
+   * Ends the run when a tool refuses the same thing twice in it (#1474): the
+   * same tool answering a `ToolRefusal` with the same `code` a second time.
+   * Off by default, and then a refusal goes back to the model like any other
+   * result, as many times as the model asks.
+   *
+   * A model that does not take no for an answer calls again, gets the same
+   * refusal, and spends every step up to `maxSteps` on it, each step a model
+   * call with the whole context. One repeat is enough to know it is stuck.
+   *
+   * `true` ends the run once the step with the repeat has settled, with
+   * `finishReason: "stop"` and no closing text. The function form is asked
+   * with the repeated refusal and answers the way a tool's `endsRun` does: a
+   * string ends the run with that string as a closing assistant message (the
+   * honest line for the user, such as "I could not start the redesign: the
+   * check-in has to be answered first."), `true` or `""` ends it with none,
+   * and `false`, `null` or `undefined` carries on, for a code the app is
+   * happy to see repeated. A function that throws is logged and ends the run
+   * with no text.
+   *
+   * Counted per run, which is one turn: the next user message starts again
+   * from zero. Input does not matter, only tool and code. A step that leaves
+   * a call pending still ends `awaiting-input`. No model call is made for
+   * the closing text.
+   */
+  endRunOnRepeatedRefusal?: EndRunOnRepeatedRefusal<Ctx>;
+  /**
    * What happens when the provider cuts a tool call whose arguments went past
    * its `maxToolArgumentChars` (#1259), once its own retries are spent.
    *
@@ -1724,6 +1753,28 @@ export interface CreateAgentParams<
 
 /** See `CreateAgentParams.rememberDenials`. */
 export type RememberDenials = boolean | "name";
+
+/** The refusal a run saw twice. See `CreateAgentParams.endRunOnRepeatedRefusal`. */
+export type RepeatedToolRefusal<Ctx = AgentContext> = {
+  /** The tool that refused. */
+  name: string;
+  /** The `ToolRefusal`'s code. */
+  code: string;
+  /** The repeat's message, as the model read it. */
+  message: string;
+  /** The repeat's call. */
+  toolCallId: string;
+  input: unknown;
+  /** The run's context, as its tools get it. */
+  context: Ctx;
+};
+
+/** See `CreateAgentParams.endRunOnRepeatedRefusal`. */
+export type EndRunOnRepeatedRefusal<Ctx = AgentContext> =
+  | boolean
+  | ((
+      refusal: RepeatedToolRefusal<Ctx>,
+    ) => string | boolean | null | undefined | Promise<string | boolean | null | undefined>);
 
 function assertRememberDenials(value: unknown, owner: string): void {
   if (value !== undefined && typeof value !== "boolean" && value !== "name") {
@@ -2588,6 +2639,7 @@ type RunConfig = {
   maxSteps: number;
   toolExecution: ToolExecution;
   rememberDenials: RememberDenials;
+  endRunOnRepeatedRefusal: EndRunOnRepeatedRefusal<any>;
   /** How many cut tool calls a run sends back to the model; `0` fails at the first. */
   cutCallsToModel: number;
   maxDepth: number;
@@ -2780,6 +2832,7 @@ export class Agent<
       maxSteps: this.maxSteps,
       toolExecution: params.toolExecution ?? "parallel",
       rememberDenials: params.rememberDenials ?? false,
+      endRunOnRepeatedRefusal: params.endRunOnRepeatedRefusal ?? false,
       cutCallsToModel:
         typeof params.onToolArgumentsTooLong === "object" ? params.onToolArgumentsTooLong.toolError : 0,
       maxDepth: this.maxDepth,
@@ -2845,6 +2898,15 @@ export class Agent<
       assertDuration(params.maxRunDurationMs, `The agent "${params.name}"`, "maxRunDurationMs");
     }
     assertRememberDenials(params.rememberDenials, `The agent "${params.name}"`);
+    if (
+      params.endRunOnRepeatedRefusal !== undefined &&
+      typeof params.endRunOnRepeatedRefusal !== "boolean" &&
+      typeof params.endRunOnRepeatedRefusal !== "function"
+    ) {
+      throw new Error(
+        `The agent "${params.name}" has an endRunOnRepeatedRefusal that is neither a boolean nor a function.`,
+      );
+    }
     assertOnToolArgumentsTooLong(params.onToolArgumentsTooLong, `The agent "${params.name}"`);
     const block = params.jobs?.contextBlock;
     if (block && block.max !== undefined && !(Number.isInteger(block.max) && block.max > 0)) {
@@ -3892,6 +3954,8 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
   private finishReason: FinishReason = "stop";
   /** Calls cut at `maxToolArgumentChars` sent back to the model so far (#1259). */
   private cutCalls = 0;
+  /** Refusals seen this run, by tool and code (#1474). */
+  private refusals = new Set<string>();
   /** Set by `fail`, and only there: the cause of a run that ends `"error"`. */
   private failure: AgentRunFailure | undefined;
   private output: unknown;
@@ -4637,6 +4701,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       }
 
       const pending = calls.length > 0 ? await this.runTools(message, calls, step) : [];
+      const repeated = this.repeatedRefusal(message, calls);
       await this.limiter?.report(this.spent(), false, this.cost);
       // A tool call refused by a limit ends the run once its step is closed:
       // another model call would only meet the same refusal. A step that left
@@ -4668,8 +4733,12 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
 
       // Before the `maxSteps` check: a run whose tools finished the job is
       // done, not out of steps.
-      // A cut call did not succeed, so the step cannot end the run.
-      const closing = cut ? null : await this.closingText(message, calls, step);
+      // A cut call did not succeed, so the step cannot end the run. A step
+      // with a refusal never ends it through `endsRun`; a repeated one may
+      // end it instead (#1474).
+      const closing =
+        (cut ? null : await this.closingText(message, calls, step)) ??
+        (repeated ? await this.refusalClosingText(repeated) : null);
       if (closing !== null) {
         await this.finalizeMessage(outcome.reason);
         if (closing) {
@@ -5704,6 +5773,67 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
   }
 
   /**
+   * Records this step's refusals and answers the first that the run had
+   * already seen (same tool, same code), when the agent ends runs on one
+   * (`endRunOnRepeatedRefusal`). Two alike in one step count as a repeat.
+   */
+  private repeatedRefusal(
+    message: AgentMessage,
+    calls: ToolCallPart[],
+  ): RepeatedToolRefusal | undefined {
+    if (!this.config.endRunOnRepeatedRefusal) return undefined;
+    let repeated: RepeatedToolRefusal | undefined;
+    for (const call of calls) {
+      const result = message.content.find(
+        (part): part is ToolResultPart =>
+          part.type === "tool-result" && part.toolCallId === call.toolCallId,
+      );
+      if (result?.status !== "error" || !result.refusal) continue;
+      const key = `${String(call.name)}\u0000${result.refusal.code}`;
+      if (this.refusals.has(key)) {
+        repeated ??= {
+          name: String(call.name),
+          code: result.refusal.code,
+          message: result.error.message,
+          toolCallId: call.toolCallId,
+          input: call.input,
+          context: this.context,
+        };
+      }
+      this.refusals.add(key);
+    }
+    return repeated;
+  }
+
+  /**
+   * `endRunOnRepeatedRefusal`'s answer for a repeated refusal, in
+   * `closingText`'s terms: `null` to carry on, a string (possibly empty) to
+   * end the run. A function that throws ends it with no text: the run is
+   * stuck either way, and carrying on is what the option is there to stop.
+   */
+  private async refusalClosingText(refusal: RepeatedToolRefusal): Promise<string | null> {
+    const rule = this.config.endRunOnRepeatedRefusal;
+    let answer: string | boolean | null | undefined = true;
+    if (typeof rule === "function") {
+      try {
+        answer = await raceAbort(
+          Promise.resolve().then(() => rule(refusal)),
+          this.controller.signal,
+        );
+      } catch (error) {
+        if (error instanceof RunAborted) throw error;
+        this.writeLog(
+          `[gemi/ai] agent "${this.config.name}": endRunOnRepeatedRefusal threw, so the run ends with no closing text`,
+          { error, toolCallId: refusal.toolCallId },
+        );
+        return "";
+      }
+    }
+    if (typeof answer === "string") return answer;
+    return answer === true ? "" : null;
+  }
+
+  /**
    * Whether this step's tool calls end the run (`ToolDefinition.endsRun`), and
    * with what closing text: `null` to carry on, a string (possibly empty) to
    * end. Every call of the step has to have succeeded and asked to end; the
@@ -6057,6 +6187,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       } else {
         output = await started;
       }
+      if (output instanceof ToolRefusal) return this.refusalResult(call, output);
       if (isJobHandle(output)) {
         // The call went to the background (#461). Its result is `running`,
         // and the job's own outcome replaces it once it settles.
@@ -6104,6 +6235,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         // exists to prevent.
         throw error;
       }
+      if (error instanceof ToolRefusal) return this.refusalResult(call, error);
       // A throwing tool is a result, not an exception out of the run: the model
       // is told the call failed and can try something else, which is what a
       // person would do. What it is told is redacted (#446): the same part goes
@@ -6127,6 +6259,28 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         error: this.redact(raw, { source: "tool", toolName: String(call.name), cause: error }),
       };
     }
+  }
+
+  /**
+   * The result of a call its tool declined with a `ToolRefusal` (#1474),
+   * returned or thrown. Through the redactor like any tool error, which keeps
+   * a `ToolError`'s message by default; never logged, since nothing failed.
+   */
+  private refusalResult(call: ToolCallPart, refusal: ToolRefusal): ToolResultPart {
+    const raw: AgentError = {
+      code: "tool_refused",
+      message: refusal.message,
+      toolCallId: call.toolCallId,
+      retryable: false,
+    };
+    return {
+      type: "tool-result",
+      toolCallId: call.toolCallId,
+      name: call.name,
+      status: "error",
+      error: this.redact(raw, { source: "tool", toolName: String(call.name), cause: refusal }),
+      refusal: { code: refusal.code },
+    };
   }
 
   /**

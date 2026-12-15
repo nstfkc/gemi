@@ -839,7 +839,9 @@ function renderPart(
         part.status === "ok"
           ? json(part.modelOutput !== undefined ? part.modelOutput : part.output)
           : part.status === "error"
-            ? `error: ${part.error?.message ?? ""}`
+            ? part.refusal
+              ? `refused (${part.refusal.code}): ${part.error?.message ?? ""}`
+              : `error: ${part.error?.message ?? ""}`
             : part.status === "running"
               ? `a background job (${part.job?.id ?? "unknown"}) that was still running`
               : `${part.status}${part.reason ? `: ${part.reason}` : ""}`;

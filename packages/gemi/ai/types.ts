@@ -168,6 +168,10 @@ export type AgentErrorCode =
    *  again. */
   | "content_filtered"
   | "tool_error"
+  /** A tool declined the call (#1474): it returned or threw a `ToolRefusal`.
+   *  On that call's `tool-result`, whose `refusal` carries the tool's own
+   *  code. The run carries on. */
+  | "tool_refused"
   | "invalid_tool_input"
   /** The model's structured answer did not match the `output` schema, or never
    *  finished — from `generate`, or from an agent's final turn. The message
@@ -573,7 +577,18 @@ export type ToolResultPart<T extends ToolShapes = ToolShapes> = {
         modelOutput?: unknown;
         job?: AgentJobRef;
       }
-    | { status: "error"; error: AgentError; job?: AgentJobRef }
+    | {
+        status: "error";
+        error: AgentError;
+        job?: AgentJobRef;
+        /**
+         * Set when the tool declined the call with a `ToolRefusal` (#1474):
+         * the tool's own `code`, for an app to branch on. `error.code` is
+         * then `"tool_refused"` and `error.message` the refusal's message,
+         * which the model reads as a refusal rather than a failure.
+         */
+        refusal?: { code: string };
+      }
     /**
      * The tool started a background job (it returned a `JobHandle`) and the
      * job has not settled yet (#461). Not a pause: the turn goes on and ends
