@@ -471,6 +471,8 @@ export const mcpOAuth = new McpOAuthServer({
 
 It is asked when `consent` renders the page (`false`: `consent` answers `null`) and again when the user allows, because they may have lost access while the page was open. If it answers `false` then, no code is issued and the client gets `access_denied`. A deny is not checked. `context` is `undefined` when the page passed none, so `acceptContext` can also require one.
 
+`acceptContext` is only asked at the consent. It is not asked again when the client refreshes a token or calls a tool, so a grant keeps its context until its refresh family expires or is revoked, even after the user loses access to what it names (removed from the tenant, say). **Authorize `principal.context` against the user in every tool call**, as you would a tenant id from any request, and treat the context as the user's choice, not as proof they may still act there. If `acceptContext` throws at the allow, the request is not spent and the user can submit the form again.
+
 - The context must be JSON. What `JSON.stringify` keeps is what comes back, so a `Date` comes back as a string. It may be at most `MCP_OAUTH_CONTEXT_MAX_BYTES` (2048) bytes as JSON. Anything else makes `consent` throw, because that is a bug in the app, not in the user's request. `undefined` and `null` mean no context.
 - It is signed, not encrypted: the browser can read it. Pass an id, not a secret or a whole record.
 - Without a context and without `acceptContext`, nothing changes: the form fields, the stored rows and the principal are the same as before.

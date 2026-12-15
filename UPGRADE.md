@@ -30,6 +30,10 @@ rendered and again when the user allows. If it answers `false` at the allow,
 no code is issued. See
 [An app context for the grant](docs/mcp.md#an-app-context-for-the-grant).
 
+`acceptContext` is not asked again on a refresh or a tool call: a grant keeps
+its context until its refresh family ends, even after the user loses access.
+Tools must authorize `principal.context` against the user on every call.
+
 Nothing changes for an app that passes no context and sets no `acceptContext`.
 
 - **`PrismaMcpOAuthStore`**: before you pass a context, add

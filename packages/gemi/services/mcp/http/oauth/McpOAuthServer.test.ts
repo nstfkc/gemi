@@ -1025,6 +1025,37 @@ describe("an app context from the consent page to the grant (#1485)", () => {
     expect(asked.length).toBe(count + 1);
   });
 
+  test("an acceptContext that throws at the allow leaves the request unspent, so a retry answers it", async () => {
+    let failNext = false;
+    const flaky = oauth({
+      acceptContext: async () => {
+        if (failNext) {
+          failNext = false;
+          throw new Error("membership lookup down");
+        }
+        return true;
+      },
+    });
+    const flakyApp = appWith(flaky);
+    const rendered = await render({ context: { tenant: "t_ok" }, target: flakyApp, server: flaky });
+    const fields = { ...rendered.consent!.form.fields, decision: "allow" };
+
+    failNext = true;
+    // The error reaches the app's error handling (a 500 in production); no code is issued.
+    await expect(decide(fields, { target: flakyApp })).rejects.toThrow(/membership lookup down/);
+
+    // The same form again: not "already answered", it issues the code.
+    const retried = await decide(fields, { target: flakyApp });
+    expect(retried.status).toBe(303);
+    const code = new URL(retried.headers.get("location")!).searchParams.get("code")!;
+    expect(code).toMatch(/^gmcp_ac_/);
+    expect((await redeem(rendered, code, flakyApp)).access_token).toMatch(/^gmcp_at_/);
+
+    // And once answered it is spent.
+    const again = await decide(fields, { target: flakyApp });
+    expect(await again.text()).toMatch(/already answered/);
+  });
+
   test("a context that is not JSON, or too large, is the app's error", async () => {
     const { body: client } = await register();
     const { location } = await authorize(client.client_id);

@@ -85,6 +85,12 @@ export type McpOAuthServerOptions = {
    * once more when the user allows (`false`: no code, the client gets
    * `access_denied`), since the user may have lost access in between.
    * `context` is `undefined` when the page passed none.
+   *
+   * It is not asked again on a refresh or a tool call: a grant keeps its
+   * context until its refresh family expires or is revoked, even after the
+   * user loses access to it (removed from the tenant, say). Tools must
+   * authorize `principal.context` against the user on every call, not trust
+   * that the consent did.
    */
   acceptContext?(context: unknown, user: User, client: McpOAuthClientInfo): Promise<boolean> | boolean;
 };
@@ -586,24 +592,29 @@ export class McpOAuthServer implements McpCallerResolver {
     if (!client || !client.redirectUris.some((uri) => redirectMatches(uri, ticket.r))) {
       return htmlError("The application is not registered with this server.");
     }
+    const allow = form.get("decision") === "allow";
+    const context = csrf.x ?? undefined;
+    // Asked again at the allow: the user may have lost access since the page
+    // rendered. Asked before the ticket is spent, so an `acceptContext` that
+    // throws leaves the request answerable on a retry instead of "already answered".
+    let accepted = true;
+    if (allow && this.options.acceptContext) {
+      const info: McpOAuthClientInfo = { id: client.clientId, name: client.clientName, redirectHost: new URL(ticket.r).host };
+      accepted = (await this.options.acceptContext(context, user, info)) === true;
+    }
     if (!(await this.store.use(`ticket:${ticket.n}`, ticket.exp))) {
       return htmlError("This request was already answered. Start again from the application.");
     }
-    if (form.get("decision") !== "allow") {
+    if (!allow) {
       return this.redirectBack(ticket.r, ticket.st, { error: "access_denied", error_description: "The user denied the request." }, 303);
     }
-    const context = csrf.x ?? undefined;
-    if (this.options.acceptContext) {
-      const info: McpOAuthClientInfo = { id: client.clientId, name: client.clientName, redirectHost: new URL(ticket.r).host };
-      // Asked again at the allow: the user may have lost access since the page rendered.
-      if ((await this.options.acceptContext(context, user, info)) !== true) {
-        return this.redirectBack(
-          ticket.r,
-          ticket.st,
-          { error: "access_denied", error_description: "The user can no longer grant this request." },
-          303,
-        );
-      }
+    if (!accepted) {
+      return this.redirectBack(
+        ticket.r,
+        ticket.st,
+        { error: "access_denied", error_description: "The user can no longer grant this request." },
+        303,
+      );
     }
     const code = `${CODE_PREFIX}${randomBytes(32).toString("base64url")}`;
     await this.store.saveCode({
