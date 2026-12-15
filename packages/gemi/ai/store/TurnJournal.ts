@@ -191,7 +191,12 @@ function snapshot(message: AgentMessage): AgentMessage {
  *   without one, so the history stays valid for the provider (a call with no
  *   output is a 400) and the model reads what happened to it;
  * - the same reason on any sub-run under its tool calls that never finished,
- *   which would otherwise draw a cursor of its own.
+ *   which would otherwise draw a cursor of its own;
+ * - a partial `output` part left out: an answer object cut off mid-stream.
+ *
+ * A finished message (other than `awaiting-input`) with a tool call that has no
+ * result anywhere, which a crash between the two writes leaves (#1476), gets
+ * the same `denied` result and keeps its own `finishReason`.
  *
  * `settled` is the messages that changed, for the caller to write back. Running
  * this again on its own output changes nothing, which is what makes it safe to
@@ -205,39 +210,67 @@ export async function settleInterrupted(
   let resolved: Set<string> | null = null;
   const out = messages.slice();
 
-  for (let at = 0; at < out.length; at++) {
-    const message = out[at]!;
-    if (message.role !== "assistant" || message.finishReason !== undefined) continue;
-    if (message.runId && (await isLive(message.runId))) continue;
-
+  const resolvedIds = () =>
     // Computed once, and only for a thread that has something to settle,
     // which is almost never.
-    resolved ??= new Set(
+    (resolved ??= new Set(
       messages.flatMap((held) =>
         held.content.flatMap((part) => (part.type === "tool-result" ? [part.toolCallId] : [])),
       ),
-    );
+    ));
 
-    const content = message.content.map((part) =>
-      part.type === "tool-call" ? closeCall(part as ToolCallPart) : part,
-    );
-    for (const part of message.content) {
-      if (part.type !== "tool-call" || resolved.has(part.toolCallId)) continue;
-      const result: ToolResultPart = {
-        type: "tool-result",
-        toolCallId: part.toolCallId,
-        name: part.name,
-        status: "denied",
-        cause: "interrupted",
-      };
-      content.push(result);
+  for (let at = 0; at < out.length; at++) {
+    const message = out[at]!;
+    if (message.role !== "assistant") continue;
+
+    if (message.finishReason !== undefined) {
+      // A finished message closes after its tools have run, so every call in
+      // it has a result, except one whose result a crash kept from the store
+      // (#1476). `awaiting-input` is the one finish that leaves calls open on
+      // purpose: the next turn answers them.
+      if (message.finishReason === "awaiting-input") continue;
+      if (!message.content.some((part) => part.type === "tool-call")) continue;
+      const open = openCalls(message, resolvedIds());
+      if (open.length === 0) continue;
+      const closed: AgentMessage = { ...message, content: [...message.content, ...open] };
+      out[at] = closed;
+      settled.push(closed);
+      continue;
     }
+
+    if (message.runId && (await isLive(message.runId))) continue;
+
+    const content = message.content.flatMap((part): AgentMessage["content"] => {
+      if (part.type === "tool-call") return [closeCall(part as ToolCallPart)];
+      // An answer object cut off mid-stream is not one: it was never checked
+      // against the schema, and a UI would draw it as still arriving.
+      if (part.type === "output" && part.partial) return [];
+      return [part];
+    });
+    content.push(...openCalls(message, resolvedIds()));
     const closed: AgentMessage = { ...message, content, finishReason: "interrupted" };
     out[at] = closed;
     settled.push(closed);
   }
 
   return { messages: out, settled };
+}
+
+/** A `denied` result with `cause: "interrupted"` for each call in `message`
+ *  that has no result anywhere in the thread. */
+function openCalls(message: AgentMessage, resolved: Set<string>): ToolResultPart[] {
+  const results: ToolResultPart[] = [];
+  for (const part of message.content) {
+    if (part.type !== "tool-call" || resolved.has(part.toolCallId)) continue;
+    results.push({
+      type: "tool-result",
+      toolCallId: part.toolCallId,
+      name: part.name,
+      status: "denied",
+      cause: "interrupted",
+    });
+  }
+  return results;
 }
 
 /** A call as a dead run left it: its arguments are all there will ever be,

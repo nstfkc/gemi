@@ -4,7 +4,7 @@ import { SQL } from "bun";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import type { Dialect } from "../../database/dialect";
 import { HttpRequest } from "../../http/HttpRequest";
@@ -162,6 +162,32 @@ for (const backend of backends) {
       await store.appendMessages(threadId, [message("u1", "user", "hi")]);
       await store.appendMessages(threadId, [assistant, message("u2", "user", "again")]);
       expect(await store.loadThread(threadId)).toEqual([message("u1", "user", "hi"), assistant, message("u2", "user", "again")]);
+    });
+
+    test("a row that isn't JSON is left out, and the rest of the thread loads (#1476)", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const { threadId } = await store.createThread({});
+        await store.appendMessages(threadId, [
+          message("u1", "user", "hi"),
+          message("a1", "assistant", "cut"),
+          message("u2", "user", "again"),
+        ]);
+        const table =
+          db.dialect === "mysql" || db.dialect === "mariadb"
+            ? `\`${store.messagesTable}\``
+            : `"${store.messagesTable}"`;
+        await db
+          .connect()
+          .unsafe(`UPDATE ${table} SET message = '{"id":"a1","role":"assis' WHERE id = 'a1'`);
+        expect(await store.loadThread(threadId)).toEqual([
+          message("u1", "user", "hi"),
+          message("u2", "user", "again"),
+        ]);
+        expect(warn).toHaveBeenCalledTimes(1);
+      } finally {
+        warn.mockRestore();
+      }
     });
 
     test("upserts by id, in place, however many times a message is written", async () => {

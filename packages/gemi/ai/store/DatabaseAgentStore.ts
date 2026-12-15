@@ -6,6 +6,7 @@ import { currentConnectionName, currentTransaction, queuedOnSqlite, withTransact
 import type { AgentStore, CreateThreadParams, ThreadSweepResult } from "../AgentController";
 import { keepSummary, type ThreadSummary } from "../contextCompaction";
 import type { AgentMessage } from "../types";
+import { warnThreadOnce } from "./repairThread";
 
 export type DatabaseAgentStoreOptions = {
   /**
@@ -273,7 +274,23 @@ export class DatabaseAgentStore implements AgentStore {
         WHERE thread_id = ${threadId} AND ${this.inScope(q)}
         ORDER BY position
       `;
-      return rows.map((row) => JSON.parse(String(row.message)) as AgentMessage);
+      // A row that isn't JSON (cut short by a crash, written by hand) is left
+      // out rather than failing the whole thread (#1476); the controller
+      // leaves out what else it can't use.
+      const unreadable: string[] = [];
+      const messages = rows.flatMap((row, at) => {
+        if (typeof row.message === "object" && row.message !== null) {
+          return [row.message as AgentMessage];
+        }
+        try {
+          return [JSON.parse(String(row.message)) as AgentMessage];
+        } catch {
+          unreadable.push(`row #${at}: not JSON, left out`);
+          return [];
+        }
+      });
+      if (unreadable.length > 0) warnThreadOnce(threadId, "has rows that aren't JSON", unreadable);
+      return messages;
     });
   }
 

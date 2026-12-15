@@ -1,3 +1,23 @@
+# Unreleased
+
+## ai: reading a stored thread never throws (#1476)
+
+`controller.readThread()` (and every turn on a thread) no longer fails on what
+the thread holds. What this version can't use is left out: a message with no
+id or a role other than `system`/`user`/`assistant`, a part of an unknown type
+or missing what makes it usable (a `text` part with no text, a `tool-call`
+with no id or name), and a message left with no usable part. Content stored as
+a plain string is kept as one text part. A finished message (not
+`awaiting-input`) with a tool call a crash left without its result gets a
+`denied` result with cause `"interrupted"`, as an unfinished one already did,
+and a partial `output` part in an interrupted message is dropped. A thread
+that can't be settled at all is answered as stored, less those messages.
+`DatabaseAgentStore.loadThread` leaves out a row that isn't JSON. Each repair
+is logged once per process with `console.warn` (`[gemi/ai] Thread <id>: ...`);
+nothing is written back. A store that can't be reached still throws.
+
+Apps that wrapped `readThread` to survive broken threads can drop the wrapper.
+
 # 0.260.0
 
 ## McpEndpoint: `resources/templates/list`, and a resource's `_meta` per request (#1455)

@@ -87,6 +87,7 @@ import type { ErrorRedactionInfo } from "./redact";
 import { encodeFrame, sseHeaders, sseKeepalive, sseResponse } from "./store/sse";
 import type { RelayedRun, RunRelay, ThreadLease } from "./store/RunRelay";
 import { decodeSSE } from "./client/sse";
+import { repairThread, warnThreadOnce } from "./store/repairThread";
 import { isEmptyAnswer, settleInterrupted, TurnJournal } from "./store/TurnJournal";
 import { AgentJobs } from "./jobs/AgentJob";
 import { markOrphans, overlayJobs } from "./jobs/overlay";
@@ -4908,6 +4909,13 @@ export abstract class AgentController<
    * It does not write: the next turn on the thread settles the same messages
    * the same way and stores them then, under the thread's lock.
    *
+   * It does not throw for what the thread holds (#1476). A message or part
+   * this version can't use (no role, an unknown part type, a malformed part)
+   * is left out, a tool call a crash left without its result gets an
+   * `interrupted` one, and a thread that can't be settled is answered as
+   * stored; each is logged once (`console.warn`). A store that can't be
+   * reached still throws.
+   *
    * Typed by the controller's agent (#1100), as `useChat`'s `initialMessages`
    * for the route is, so the result goes there with no cast. A controller that
    * picks its agent per request is typed by the widest one, `A`.
@@ -4923,7 +4931,19 @@ export abstract class AgentController<
         : scopedStore(this.store, options.scope);
     const history = await store.loadThread(threadId);
     if (!history) return null;
-    const { messages } = await this.settleThread(threadId, history, { write: false });
+    // Never throws for what the thread holds (#1476): a page that shows a
+    // thread must not fail because one message in it can't be used. What
+    // can't be is left out by `settleThread`, and a thread that can't be
+    // settled at all is answered as stored, less those messages.
+    let messages: AgentMessage[];
+    try {
+      messages = (await this.settleThread(threadId, history, { write: false })).messages;
+    } catch (err) {
+      warnThreadOnce(threadId, "couldn't be settled; answered as stored", [
+        err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+      ]);
+      messages = repairThread(history).messages;
+    }
     // The store is not typed per agent; these are this agent's messages.
     return messages as ThreadMessage<A>[];
   }
@@ -4953,7 +4973,15 @@ export abstract class AgentController<
     { write }: { write: boolean },
   ): Promise<{ messages: AgentMessage[]; jobs: AgentJobRecord[] }> {
     const isLive = (runId: string) => this.isRunLive(runId, threadId);
-    const interrupted = await settleInterrupted(history, isLive);
+    // What the store holds that this version can't use is left out first
+    // (#1476), so a message of an older shape or an unknown part neither
+    // fails the read nor reaches the provider. Not written back: the store
+    // keeps what it had.
+    const repaired = repairThread(history);
+    if (repaired.repairs.length > 0) {
+      warnThreadOnce(threadId, "left out what it can't use", repaired.repairs);
+    }
+    const interrupted = await settleInterrupted(repaired.messages, isLive);
     let messages = interrupted.messages;
     let jobs: AgentJobRecord[] = [];
     const settled = new Map(interrupted.settled.map((message) => [message.id, message]));
