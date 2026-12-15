@@ -7303,7 +7303,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
               cause: "refused",
             },
             opening?.id,
-            true,
+            named.has(entry.call.toolCallId) ? "rejected" : "superseded",
           ),
         );
       }
@@ -7586,30 +7586,30 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
    * of a sub-agent's question. Only top-level messages carry `pending`, so a
    * sub-run's results are left as they are.
    *
-   * `messageId` is the settling turn's own message; `superseded` is the
-   * refusal of a call the turn went on without answering.
+   * `messageId` is the settling turn's own message. `refusal` is set for the
+   * refusal a call gets when the turn did not answer it: `superseded` when
+   * the turn went on without it, `rejected` when it named the call and the
+   * answer failed verification.
    */
   private withHeld(
     entry: { message: AgentMessage; call: ToolCallPart },
     result: ToolResultPart,
     messageId: string | undefined,
-    superseded = false,
+    refusal?: "superseded" | "rejected",
   ): ToolResultPart {
     const held = entry.message.pending?.find(
       (call) => (call.path?.[0] ?? call.toolCallId) === entry.call.toolCallId,
     );
     if (!held) return result;
-    const state = superseded
-      ? "superseded"
-      : result.approval?.approved === false
-        ? "refused"
-        : "answered";
+    const state =
+      refusal ?? (result.approval?.approved === false ? "refused" : "answered");
     return {
       ...result,
       held: {
         kind: held.kind,
         state,
         ...(messageId ? { messageId } : {}),
+        ...(this.turn?.id ? { turn: this.turn.id } : {}),
         at: new Date().toISOString(),
       },
     };

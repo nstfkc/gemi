@@ -21,8 +21,8 @@ export type ThreadPendingCall<T extends ToolShapes = ToolShapes> = {
   /** The turn that asked it: that message's `turn`. Absent on messages stored before gemi set it. */
   turn?: string;
   /**
-   * `open`: waiting on the client. `answered`, `refused`, `superseded`: as
-   * `HeldCallRecord.state`. `closed`: it ended another way, such as a stop
+   * `open`: waiting on the client. `answered`, `refused`, `superseded`,
+   * `rejected`: as `HeldCallRecord.state`. `closed`: it ended another way, such as a stop
    * or an interrupted run, or a result stored before gemi recorded how.
    */
   state: "open" | HeldCallRecord["state"] | "closed";
@@ -40,6 +40,11 @@ export type ThreadPendingCall<T extends ToolShapes = ToolShapes> = {
    * for a turn of answers alone, and when the thread does not say.
    */
   settledBy?: string;
+  /**
+   * The turn that settled it (`HeldCallRecord.turn`), set for a turn of
+   * answers alone too. Absent when the thread does not say.
+   */
+  settledTurn?: string;
   /** When it was settled, when the thread says. */
   settledAt?: string;
 };
@@ -111,6 +116,7 @@ export function pendingCalls<T extends ToolShapes = ToolShapes, O = unknown>(
           state: found.held.state,
           result: found,
           ...(found.held.messageId ? { settledBy: found.held.messageId } : {}),
+          ...(found.held.turn ? { settledTurn: found.held.turn } : {}),
           settledAt: found.held.at,
         });
         continue;
@@ -143,7 +149,9 @@ function legacyState<T extends ToolShapes, O>(
       settledAt: result.approval.at,
     };
   }
-  if (result.status === "ok") return { state: "answered" };
+  // A result the tool produced (`ok`, `error`, or a job still `running`) is
+  // an answered call, as a thread written since records it.
+  if (result.status !== "denied") return { state: "answered" };
   if (result.status === "denied" && result.cause === "refused") {
     // The refusal a turn that went on without answering gave the call: that
     // turn opened with the next user message (one that joined a running turn,

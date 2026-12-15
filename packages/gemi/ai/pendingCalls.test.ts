@@ -146,6 +146,9 @@ describe("the turn that settles a held call records how (#1473)", () => {
     expect(held.messageId).toBeUndefined();
     expect(pendingCalls(thread)[0]).toMatchObject({ state: "answered" });
     expect(pendingCalls(thread)[0]!.settledBy).toBeUndefined();
+    // The turn it settled in is still named: the asking turn, carried on.
+    expect(held.turn).toBe(history[0]!.id);
+    expect(pendingCalls(thread)[0]).toMatchObject({ settledTurn: history[0]!.id });
   });
 
   test("a refused approval: refused", async () => {
@@ -207,6 +210,29 @@ describe("the turn that settles a held call records how (#1473)", () => {
       held: { kind: "question", state: "superseded", messageId: said.id },
     });
     expect(pendingCalls(thread)[0]).toMatchObject({ state: "superseded", settledBy: said.id });
+  });
+
+  test("an answer the server did not accept is recorded as rejected, not superseded", async () => {
+    const { agent, history } = await asked(
+      call("q1", "pickColour", { question: "Colour?" }),
+      say("Let me ask again."),
+    );
+    const run = await drain(
+      agent.stream({
+        messages: history,
+        turn: {
+          text: "green",
+          toolResults: [{ toolCallId: "q1", signature: "forged", output: { colour: "green" } }],
+        },
+      }),
+    );
+    const thread = upsert(history, run.result.messages as AgentMessage[]);
+    expect(resultOf(thread, "q1")).toMatchObject({
+      status: "denied",
+      cause: "refused",
+      held: { kind: "question", state: "rejected" },
+    });
+    expect(pendingCalls(thread)[0]).toMatchObject({ state: "rejected" });
   });
 
   test("a server-run tool's result carries no record and is not listed", async () => {
@@ -273,6 +299,23 @@ describe("threads stored before #1473 are read from the transcript", () => {
         status: "denied",
         cause: "refused",
       },
+      tc("a2", "publish", { page: 2 }),
+      {
+        type: "tool-result",
+        toolCallId: "a2",
+        name: "publish",
+        status: "error",
+        error: { code: "tool_error", message: "failed", retryable: false },
+        approval: { approved: true, at, by: null },
+      },
+      tc("c1", "pickFile", {}),
+      {
+        type: "tool-result",
+        toolCallId: "c1",
+        name: "pickFile",
+        status: "error",
+        error: { code: "tool_error", message: "failed", retryable: false },
+      },
       tc("t1", "lookup", { q: "x" }),
       { type: "tool-result", toolCallId: "t1", name: "lookup", status: "ok", output: {} },
     ]),
@@ -282,15 +325,18 @@ describe("threads stored before #1473 are read from the transcript", () => {
   test("approval records are enough on their own", () => {
     expect(pendingCalls(thread).map((c) => [c.toolCallId, c.kind, c.state])).toEqual([
       ["a1", "approval", "refused"],
+      ["a2", "approval", "answered"],
     ]);
   });
 
   test("with the client tools named, their results are listed too, and a bare refusal is superseded by the next turn", () => {
-    const calls = pendingCalls(thread, { kinds: { pickColour: "question" } });
+    const calls = pendingCalls(thread, { kinds: { pickColour: "question", pickFile: "client" } });
     expect(calls.map((c) => [c.toolCallId, c.kind, c.state, c.settledBy])).toEqual([
       ["a1", "approval", "refused", undefined],
       ["q1", "question", "answered", undefined],
       ["q2", "question", "superseded", "u2"],
+      ["a2", "approval", "answered", undefined],
+      ["c1", "client", "answered", undefined],
     ]);
   });
 
