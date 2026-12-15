@@ -212,6 +212,17 @@ Url.forDomain({ subdomain: "acme" }, "/projects/:id", { id: project.id });
 
 Outside a request, in a job or an email, `Url.forDomain` takes the protocol from the app origin, `Url.origin()` (`HOST_NAME`, else `APP_URL`).
 
+### The scheme of a link to another host
+
+When you only have a host, a tenant's custom domain or a published app's subdomain, `Url.originFor` gives the origin to link to:
+
+```typescript
+Url.originFor("shop.acme.com", req);       // "https://shop.acme.com" when req came in over https
+Url.originFor("acme.localhost:5173", req); // "http://acme.localhost:5173"
+```
+
+A loopback host (`localhost`, `*.localhost`, `127.x.x.x`, `::1`) is always `http`, since nothing in front of it serves TLS. Any other host gets the request's scheme, and `X-Forwarded-Proto` counts only from a trusted proxy: under [`trustProxyScheme`](#trusting-only-the-scheme), or `trustProxy` with its secret matching. A client therefore cannot turn the link, say one that carries a sign-in token, to `http://`. `request` defaults to the current request; outside one, the scheme is `Url.origin()`'s. A port in `host` is kept. `Url.isLoopback(host)` answers the loopback question on its own.
+
 ## Sessions across subdomains
 
 By default, the session cookie belongs to the host that set it, so signing in on `acme.example.com` does not sign anyone in on `admin.example.com`. Set `cookieDomain` in `app/config/auth.ts` to share it:
