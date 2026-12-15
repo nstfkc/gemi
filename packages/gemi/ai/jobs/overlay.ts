@@ -183,16 +183,20 @@ function settledResult(
     ...(record.usage ? { usage: record.usage } : {}),
   };
   if (record.state === "error") {
+    // A refusal's code rides on the stored error (#1474); the part carries it
+    // where a tool's own refusal does.
+    const { refusal, ...error } = record.error ?? {
+      code: "tool_error" as const,
+      message: `The background job for "${String(part.name)}" failed.`,
+      toolCallId: part.toolCallId,
+      retryable: true,
+    };
     return {
       ...base,
       status: "error",
       job,
-      error: record.error ?? {
-        code: "tool_error",
-        message: `The background job for "${String(part.name)}" failed.`,
-        toolCallId: part.toolCallId,
-        retryable: true,
-      },
+      error,
+      ...(refusal ? { refusal } : {}),
     };
   }
 

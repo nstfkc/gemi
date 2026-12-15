@@ -44,4 +44,5 @@ A function that throws is logged, and the run continues as if it had answered `n
 ## Related
 
 - [AI Tool Approvals](./ai-tool-approvals.md): `requiresApproval`, the other per-call tool hook.
+- [AI Tool Refusals](./ai-tool-refusals.md): `ToolRefusal`, and `endRunOnRepeatedRefusal` to end the run on a repeated refusal.
 - [AI Context Window](./ai-context-window.md): `prepareStep`, which changes what the next model call is sent.

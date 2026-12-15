@@ -694,6 +694,15 @@ export function toolResultOutput(part: ToolResultPart): string {
     return `The user declined this tool call, so it did not run.${reason}`;
   }
 
+  if (part.refusal) {
+    // Not "failed": the tool understood the call and said no (#1474). A model
+    // told a call failed tries it again; one told it was refused, and why,
+    // does something else or tells the user.
+    return `The tool refused this call, so it did not run. Making the same call again gets the same refusal: change what it names, or tell the user.\nRefusal (${part.refusal.code}): ${
+      part.error?.message ?? "no message"
+    }`;
+  }
+
   return `The tool call failed and produced no result. Error (${part.error?.code ?? "unknown"}): ${
     part.error?.message ?? "no message"
   }`;
