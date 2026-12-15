@@ -192,6 +192,8 @@ A meter tells you what was spent. `usageLimits` stops a run when a budget is spe
 - `steps`: the run's own model calls;
 - `toolCalls`: the tool calls the model made in the run that were executed.
 
+`run` also takes `costUsd`: the most the run may cost in USD, priced at the table set with `Usage.configure({ pricing })` (see [`usage.costUsd`](#usagecostusd)).
+
 `run` is the run's own budget. `scopes` are budgets shared by every run that names the same key, kept in a `UsageLimitStore`: a user, a tenant, a billing period (put the period in the key). In a controller, `usageLimits()` answers them once per turn, after `context()`:
 
 ```ts
@@ -217,7 +219,40 @@ How a limit is applied:
 
 - **Checked before what it limits.** `steps` and `tokens` before every model call, `toolCalls` before every tool call. Tokens are only known after a call, so a run stops once it has reached its token limit; the call that crossed it isn't undone.
 - **Over a limit,** the run ends with `finishReason: "error"` and the error code `"usage_limit"` (not retryable). The client is told which kind of limit, never a scope's key. `result().error.usageLimit` and the controller's `onError` get `{ scope, metric, limit, used }`, where `scope` is `"run"` or the key. A tool call refused by a limit gets a `usage_limit` result, and the run ends after that step. A scope that's already spent ends the turn before the model is called.
-- **`onUsage`** hears what was spent after each model call and each batch of tool calls, and once more as the run ends (`final: true`), with the `delta`, the run's `total` and the scope keys, and `costUsd: { delta, total }` in USD once a call has been priced at a table. A throw is logged and the run goes on.
+- **`costUsd`** is checked before every model call, like `tokens`: the run stops once its cost has reached the limit, with `usageLimit.metric` `"costUsd"`. It's the run's own budget only, not a scope's. A call the table can't price (a model it lacks, warned in the run's log) leaves the run's cost unknown, and the limit isn't checked then.
+- **`onUsage`** hears what was spent after each model call and each batch of tool calls, and once more as the run ends (`final: true`), with the `delta`, the run's `total` and the scope keys, `usage` (the run's tokens so far, split into input, output, cached and cache-write input), and `costUsd: { delta, total }` in USD once a call has been priced at a table. A throw is logged and the run goes on.
+- **`onModelCall`** hears every model call made inside the run as it finishes: its own steps, its tools' `generate` calls and images, its sub-runs' steps, and calls cut or stopped halfway. Each comes with the `model`, its `usage` and its `cost` at the pricing in effect (absent when it isn't priced). It isn't awaited, so it can't hold a call up; a throw or a rejected promise is logged.
 - **The store.** The default `MemoryUsageLimitStore` counts per process and forgets on restart. Give a shared store when you run more than one instance: an object with `get(key)` and `add(key, delta)`, backed by a database row or Redis. A store whose `get` throws fails the run (code `unknown`, retryable) rather than letting it go on unmetered; an `add` that throws is logged.
 - **Concurrency.** Limits are soft under concurrency: two runs of one key can each take their next step before either has added what it spent.
-- **Sub-agents.** A sub-run started by `ctx.runAgent` has no limits of its own, but its tokens count toward the parent run's.
+- **Sub-agents.** A sub-run started by `ctx.runAgent` has no limits of its own, but its tokens and cost count toward the parent run's, and its calls reach the parent's `onModelCall`.
+
+A turn's cost, call by call, with a budget:
+
+```ts
+import { Usage } from "gemi/ai";
+import { supportAgent } from "@/app/agents/support";
+
+Usage.configure({
+  pricing: { "claude-sonnet-5": { input: 3, cachedInput: 0.3, output: 15 } },
+});
+
+const run = supportAgent.stream({
+  messages: [],
+  turn: { text: "Where is my order?" },
+  usageLimits: {
+    run: { costUsd: 0.5 },
+    onModelCall: (call) => {
+      const { inputTokens, cachedInputTokens, outputTokens } = call.usage;
+      console.info(call.model, { inputTokens, cachedInputTokens, outputTokens, cost: call.cost });
+    },
+    onUsage: (report) => {
+      if (report.final) console.info(report.runId, report.usage.totalTokens, report.costUsd?.total);
+    },
+  },
+});
+
+const result = await run.result();
+result.error?.usageLimit?.metric; // "costUsd" when the budget ended the turn
+```
+
+In a controller, return the same object from `usageLimits()`.

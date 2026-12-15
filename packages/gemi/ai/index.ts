@@ -343,6 +343,8 @@ export { measureUsage, Usage } from "./usageMeter";
 export { MemoryUsageLimitStore, defaultUsageLimitStore } from "./usageLimits";
 export type {
   AgentUsageLimits,
+  ModelCallReport,
+  RunUsageLimit,
   UsageCounts,
   UsageLimit,
   UsageLimitHit,

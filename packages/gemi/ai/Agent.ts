@@ -32,7 +32,14 @@ import {
   RunAborted,
   withoutCost,
 } from "./runtime";
-import { eventWithCost, openMeter, recordStopped, type UsageMeter, type UsageTotals } from "./usageMeter";
+import {
+  eventWithCost,
+  type MeterCallListener,
+  openMeter,
+  recordStopped,
+  type UsageMeter,
+  type UsageTotals,
+} from "./usageMeter";
 import { supportsStrict } from "./Schema";
 import { applyRedaction, rememberUnredacted, ToolError } from "./redact";
 import type { ErrorRedactor } from "./redact";
@@ -4041,7 +4048,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     // there too. Closed when the loop settles: a background summary that
     // lands later is billed to the next run, not metered here.
     // Its log hears about unpriced models for every call inside (#1146).
-    const meter = openMeter({ warn: this.costWarn });
+    const meter = openMeter({ warn: this.costWarn, onCall: this.modelCallListener() });
     this.meter = meter.meter;
     // `AgentRun.current()` for everything the loop runs (#1421). Entered here,
     // around the loop, not around the request, so a run outliving its request
@@ -4308,7 +4315,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     for (const join of this.joins.splice(0)) join.resolve(null);
     if (this.limiter) {
       try {
-        await this.limiter.report(this.spent(), true, this.cost);
+        await this.limiter.report(this.spent(), this.usage, true, this.cost);
       } catch (error) {
         this.writeLog(`[gemi/ai] agent "${this.config.name}" could not record its usage`, {
           error,
@@ -4481,6 +4488,37 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     };
   }
 
+  /**
+   * `usageLimits.onModelCall` as the run's meter's listener (#1477), or
+   * `undefined` without one. Never throws into the call being recorded.
+   */
+  private modelCallListener(): MeterCallListener | undefined {
+    const hook = this.params.usageLimits?.onModelCall;
+    if (!hook) return undefined;
+    const info = {
+      runId: this.runId,
+      agent: this.config.name,
+      ...(this.params.threadId ? { threadId: this.params.threadId } : {}),
+    };
+    const logError = (error: unknown) =>
+      this.writeLog(`[gemi/ai] agent "${this.config.name}" usageLimits.onModelCall threw`, { error });
+    return (model, usage, cost) => {
+      try {
+        const done = hook({
+          ...info,
+          model,
+          usage: withoutCost(usage),
+          ...(cost === undefined ? {} : { cost }),
+        });
+        if (done && typeof (done as Promise<void>).then === "function") {
+          (done as Promise<void>).then(undefined, logError);
+        }
+      } catch (error) {
+        logError(error);
+      }
+    };
+  }
+
   /** Ends the run on a usage limit (#1124). No message is open. */
   private failOverLimit(hit: UsageLimitHit): void {
     this.fail(
@@ -4572,7 +4610,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     for (let step = 1; step <= maxSteps; step++) {
       this.step = step;
       if (this.limiter) {
-        const hit = await this.limiter.check(this.spent(), { steps: 1, tokens: 1 });
+        const hit = await this.limiter.check(this.spent(), { steps: 1, tokens: 1 }, this.cost);
         if (hit) {
           this.failOverLimit(hit);
           return;
@@ -4584,7 +4622,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       const outcome = await this.runStep(message, step);
       this.modelSteps++;
       this.lastStep = { reason: outcome.reason, usage: message.usage };
-      await this.limiter?.report(this.spent(), false, this.cost);
+      await this.limiter?.report(this.spent(), this.usage, false, this.cost);
 
       // A call cut at `maxToolArgumentChars` that goes back to the model
       // (#1259) instead of failing the run. It has its result already.
@@ -4637,7 +4675,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       }
 
       const pending = calls.length > 0 ? await this.runTools(message, calls, step) : [];
-      await this.limiter?.report(this.spent(), false, this.cost);
+      await this.limiter?.report(this.spent(), this.usage, false, this.cost);
       // A tool call refused by a limit ends the run once its step is closed:
       // another model call would only meet the same refusal. A step that left
       // a question for the user ends as that instead, below.
