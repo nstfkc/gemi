@@ -43,6 +43,7 @@ The call's `tool-result` is:
 - **The message is shown as written.** `ToolRefusal` is a `ToolError`, so the default `redactError` keeps its message, and it is not logged as a tool failure. An app's own `redactError` still sees it (`info.cause` is the refusal).
 - **`Output` is unaffected.** A returned refusal is never an output: `toModel` and `endsRun` don't see one, and the tool's output type in the browser doesn't include it.
 - **The code can be typed:** `new ToolRefusal<MyCode>("not_at_checkin", "…")`.
+- **Through MCP.** A remote client's model reads the message of a native tool's refusal as an error result, and `route.mcp.remote.onCall` reports the call as `denied` for `refused`, with the code as `refusalReason`. A param binder may refuse a call the same way (see [MCP: a param binder that refuses the call](./mcp.md#a-param-binder-that-refuses-the-call)).
 - **Plain objects keep working.** A tool returning `{ refused: { code, message } }` by hand still gets an ordinary `ok` result, exactly as before.
 
 ## Ending the run on a repeated refusal

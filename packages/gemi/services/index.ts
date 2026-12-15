@@ -123,6 +123,7 @@ export {
   McpCallRefusedError,
   McpRegistry,
   McpToolError,
+  type McpToolErrorOptions,
   mcpCallOf,
   type McpCaller,
   type McpCallContext,
