@@ -87,7 +87,14 @@ export class RouteServiceProvider extends ServiceProvider {
       if (!config?.remote?.enabled) {
         throw new Error("The MCP endpoint is not enabled: set route.mcp.remote.enabled.");
       }
-      return new McpHttpServer(this.app.make(McpRegistry), config.remote);
+      // Matched on the host the app's trusted proxy forwards, as domain
+      // routing is, when `route.domains` configures one (#1484).
+      const resolver = this.app.config.get("route.domains") ? this.app.make(DomainRouter).resolver : null;
+      return new McpHttpServer(
+        this.app.make(McpRegistry),
+        config.remote,
+        resolver ? { trustedHost: (req) => resolver.trustedHost(req) } : {},
+      );
     });
   }
 

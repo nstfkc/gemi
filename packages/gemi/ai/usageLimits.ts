@@ -1,3 +1,5 @@
+import type { Usage } from "./types";
+
 /**
  * Usage limits for agent runs (#1124): budgets on what a run, and a key the
  * app chooses (a user, a tenant, a billing period), may spend, checked as the
@@ -24,6 +26,19 @@ export type UsageLimit = {
   steps?: number;
   toolCalls?: number;
 };
+
+/**
+ * A run's own budget: `UsageLimit` plus `costUsd`, the most the run may cost
+ * in USD (`Usage.costUsd`, #1477), priced at the `ModelPrices` table in effect
+ * (`Usage.configure({ pricing })`). Checked before every model call, like
+ * `tokens`: the run stops once its cost has reached the limit. Only calls the
+ * table prices in full count: one it can't price (no table, a pricing
+ * function, a model or token kind without a price) counts 0 and is warned
+ * once in the run's log, so the cap is checked against a lower bound. Calls
+ * told with `Usage.record` count; `meter.add` costs don't. A sub-run gets
+ * what is left of it as its own.
+ */
+export type RunUsageLimit = UsageLimit & { costUsd?: number };
 
 /** What was spent. */
 export type UsageCounts = {
@@ -97,6 +112,34 @@ export type UsageReport = {
    * it. Server-side only: no client frame or stored message carries it.
    */
   costUsd?: { delta: number | null; total: number | null };
+  /**
+   * The run's token usage so far, split as the providers report it (input,
+   * output, cached and cache-write input, images), its tools' sub-runs,
+   * `generate` calls and images included. Without its cost: that is
+   * `costUsd`. (#1477)
+   */
+  usage: Usage;
+};
+
+/**
+ * What `onModelCall` is told: one model call made inside the run (#1477).
+ */
+export type ModelCallReport = {
+  runId: string;
+  threadId?: string;
+  /** The run's agent. A sub-run's call is told with its parent's. */
+  agent: string;
+  /** The model the provider reported, or the one it was asked for. */
+  model: string;
+  /** The call's tokens: input (cached and cache-write included), output, total. */
+  usage: Usage;
+  /**
+   * The call's cost in USD, as `Usage.costUsd` prices it at the `ModelPrices`
+   * table in effect (`Usage.configure`, or a `Usage.meter` around the run).
+   * Absent when it can't be known: no table, a pricing function, the model
+   * or one of its token kinds (cached, cache-write, image) not priced.
+   */
+  costUsd?: number;
 };
 
 /**
@@ -105,7 +148,7 @@ export type UsageReport = {
  */
 export type AgentUsageLimits = {
   /** This run's own budget. */
-  run?: UsageLimit;
+  run?: RunUsageLimit;
   /** Budgets shared by every run that names the same key, kept in `store`. */
   scopes?: readonly { key: string; limit: UsageLimit }[];
   /** Where `scopes` are counted. Default `defaultUsageLimitStore`, in memory. */
@@ -118,13 +161,27 @@ export type AgentUsageLimits = {
    * (code `unknown`, retryable) rather than letting it go on unmetered.
    */
   onUsage?: (report: UsageReport) => void | Promise<void>;
+  /**
+   * Hears every model call made inside the run as it finishes (#1477): the
+   * run's own steps, its tools' `generate` calls and images, its sub-runs'
+   * steps, and calls cut or stopped halfway, each with its model, tokens and
+   * USD cost. Called synchronously as each call is recorded, and not
+   * awaited: a slow synchronous hook delays the call it hears, so hand
+   * slow work off. A throw or a rejected promise is logged and the run goes
+   * on. A run started inside another run (an `agent.stream` in a tool) with
+   * its own `onModelCall` hears its calls, and so does the outer run's: bill
+   * from one of them. `Usage.record` calls are heard; `meter.add` costs are
+   * not.
+   */
+  onModelCall?: (call: ModelCallReport) => void | Promise<void>;
 };
 
 /** Which limit a run reached, on `result().error.usageLimit`. */
 export type UsageLimitHit = {
   /** `"run"`, or the scope's key. */
   scope: string;
-  metric: keyof UsageCounts;
+  /** `costUsd` only on the run's own budget. */
+  metric: keyof UsageCounts | "costUsd";
   limit: number;
   used: number;
 };
@@ -142,7 +199,8 @@ export class UsageLimitStoreError extends Error {
 
 const METRICS: (keyof UsageCounts)[] = ["tokens", "steps", "toolCalls"];
 
-const NOUNS: Record<keyof UsageCounts, string> = {
+const NOUNS: Record<keyof UsageCounts | "costUsd", string> = {
+  costUsd: "USD",
   tokens: "tokens",
   steps: "model calls",
   toolCalls: "tool calls",
@@ -169,7 +227,15 @@ export function assertUsageLimits(limits: AgentUsageLimits, owner: string): void
       }
     }
   };
-  if (limits.run) check(limits.run, "run");
+  if (limits.run) {
+    check(limits.run, "run");
+    const cost = limits.run.costUsd;
+    if (cost !== undefined && !(typeof cost === "number" && Number.isFinite(cost) && cost >= 0)) {
+      throw new Error(
+        `${owner} sets \`usageLimits.run.costUsd\` to ${String(cost)}, but it has to be a number of at least 0.`,
+      );
+    }
+  }
   for (const [i, scope] of (limits.scopes ?? []).entries()) {
     if (typeof scope.key !== "string" || scope.key === "") {
       throw new Error(`${owner} gives \`usageLimits.scopes[${i}]\` no key.`);
@@ -205,7 +271,11 @@ export class RunUsageLimiter {
    * run has spent (`current`): `null` when there is none. A scope's spending is
    * what its store holds plus what this run spent since it last added.
    */
-  async check(current: UsageCounts, adding: Partial<UsageCounts>): Promise<UsageLimitHit | null> {
+  async check(
+    current: UsageCounts,
+    adding: Partial<UsageCounts>,
+    costUsd?: number | null,
+  ): Promise<UsageLimitHit | null> {
     const over = (scope: string, limit: UsageLimit, used: UsageCounts): UsageLimitHit | null => {
       for (const metric of METRICS) {
         const max = limit[metric];
@@ -218,6 +288,12 @@ export class RunUsageLimiter {
     if (this.limits.run) {
       const hit = over("run", this.limits.run, current);
       if (hit) return hit;
+      // Like `tokens`: known only after a call, so checked before the next
+      // one, and reached rather than passed. An unknown cost isn't checked.
+      const maxCost = this.limits.run.costUsd;
+      if (maxCost !== undefined && (adding.tokens ?? 0) > 0 && typeof costUsd === "number" && costUsd >= maxCost) {
+        return { scope: "run", metric: "costUsd", limit: maxCost, used: costUsd };
+      }
     }
     if (this.scopes.length === 0) return null;
     const pending = minus(current, this.reported);
@@ -243,7 +319,12 @@ export class RunUsageLimiter {
    * Adds what was spent since the last call to every scope's store, and tells
    * `onUsage`. Skipped when nothing was spent, unless `final`.
    */
-  async report(current: UsageCounts, final = false, costUsd?: number | null): Promise<void> {
+  async report(
+    current: UsageCounts,
+    usage: Usage,
+    final = false,
+    costUsd?: number | null,
+  ): Promise<void> {
     const delta = minus(current, this.reported);
     const spent = delta.tokens !== 0 || delta.steps !== 0 || delta.toolCalls !== 0;
     if (!spent && !final) return;
@@ -276,6 +357,7 @@ export class RunUsageLimiter {
         scopes: this.scopes.map((scope) => scope.key),
         final,
         ...(cost ? { costUsd: cost } : {}),
+        usage: { ...usage },
       });
     } catch (error) {
       this.onHookError(error);

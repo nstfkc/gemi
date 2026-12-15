@@ -190,6 +190,8 @@ const stats = await Query.instant("/dashboard/stats");
 - `Url.relative(path, params?)` — a path-only URL (`/orgs/123/settings`). Params are required only when the route has them.
 - `Url.absolute(path, params?)` — a fully-qualified URL, prefixed with the app origin (`HOST_NAME`, else `APP_URL`).
 - `Url.forDomain(target, path, params?)` — a fully-qualified URL on another `route.domains` host (`{ subdomain: "acme" }` or `{ host }`). See [Subdomains & Custom Domains](./domains.md#linking-across-hosts).
+- `Url.originFor(host, request?)` — the origin a link to `host` (a bare hostname, optionally with a port) should have. A loopback host (`localhost`, `*.localhost`, `127.x.x.x`, `::1`) is always `http`. Any other host gets the scheme of `request` (by default the current one), where `X-Forwarded-Proto` counts only from a trusted proxy: `route.domains.trustProxyScheme`, or `trustProxy` with its secret matching. Outside a request the scheme is `Url.origin()`'s. The port is kept. See [Subdomains & Custom Domains](./domains.md#the-scheme-of-a-link-to-another-host).
+- `Url.isLoopback(host)` — whether `host` is this machine (`localhost`, `*.localhost`, `127.x.x.x`, `::1`), with or without a port.
 
 ```typescript
 import { Url } from "gemi/facades";
@@ -200,6 +202,9 @@ Url.absolute("/orgs/:orgId", { orgId }); // "https://app.example.com/orgs/123"
 Url.origin(); // "https://app.example.com"
 `${Url.origin()}/billing/return`; // a path that is not a view route
 Url.origin("http://localhost:5173"); // with a default for when nothing is configured
+
+Url.originFor("acme.example.com", req); // "https://acme.example.com" when req came in over https
+Url.originFor("acme.localhost:5173"); // "http://acme.localhost:5173", whatever the request
 ```
 
 ### API route URLs

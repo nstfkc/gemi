@@ -24,6 +24,9 @@ export { AttachError, useChat } from "../useChat";
 // stored transcript an app may need outside the hook, to tell from a thread it
 // read which questions are still open (#1052).
 export { openPending } from "./reducer";
+// The same read with settled calls too, each with its state (#1473).
+export { pendingCalls } from "../pendingCalls";
+export type { PendingCallsOptions, ThreadPendingCall } from "../pendingCalls";
 export type {
   AgentAttachBody,
   AttachOptions,
@@ -70,6 +73,7 @@ export type {
   // be able to spell it.
   ToolProgress,
   ToolApprovalRecord,
+  HeldCallRecord,
   ToolResultPart,
   JsonToolShapes,
   ToolShape,
