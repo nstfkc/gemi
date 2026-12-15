@@ -313,6 +313,11 @@ export class McpHttpServer {
   /** `feature`: the flag the endpoint is served behind, if any (#885). */
   private readonly feature?: string;
   private readonly featureOn: (key: string) => boolean | Promise<boolean>;
+  /**
+   * The host a trusted proxy says the client addressed (`route.domains`'
+   * `trustProxy`, #1484), or `null` when no proxy vouches for the request.
+   */
+  private readonly trustedHost?: (req: Request) => string | null;
   /** Legacy elicitations waiting for the client's answer, by the request id they were sent under. */
   private readonly pending = new Map<
     string,
@@ -324,7 +329,16 @@ export class McpHttpServer {
   constructor(
     private readonly registry: McpRegistry,
     config: McpRemoteHttpConfig,
-    options: { featureOn?: (key: string) => boolean | Promise<boolean> } = {},
+    options: {
+      featureOn?: (key: string) => boolean | Promise<boolean>;
+      /**
+       * The host the app's trusted proxy says the client addressed, or `null`
+       * when no proxy vouches for `req` — `DomainResolver.trustedHost`, passed
+       * in when `route.domains` is configured (#1484). Without it, or when it
+       * answers `null`, the request's own `Host` is matched.
+       */
+      trustedHost?: (req: Request) => string | null;
+    } = {},
   ) {
     if (typeof config.url !== "string") {
       throw new Error(
@@ -388,6 +402,7 @@ export class McpHttpServer {
       this.feature = config.feature;
     }
     this.featureOn = options.featureOn ?? featureOn;
+    this.trustedHost = options.trustedHost;
     for (const resolver of resolvers) resolver.boot?.(this.context);
   }
 
@@ -403,10 +418,16 @@ export class McpHttpServer {
    * Only on the configured hosts. The name a client used is compared, not
    * trusted: a DNS-rebinding page reaches this server under its own host name,
    * and is answered by the app's ordinary routes, never by this.
+   *
+   * Behind a proxy `route.domains.trustProxy` trusts, the name compared is the
+   * one that proxy forwards (only with its secret, when it has one), as for
+   * domain routing; otherwise the request's own `Host` (#1484). A forwarded
+   * host header no trusted proxy vouches for is ignored.
    */
   async handle(req: Request): Promise<Response | null> {
     const url = new URL(req.url);
-    if (!this.hosts.has(url.host)) return null;
+    const host = this.trustedHost?.(req) ?? url.host;
+    if (!this.hosts.has(host)) return null;
     if (this.feature !== undefined) {
       // Only for a path the endpoint or its resolvers can own, so the app's
       // own pages never pay for the evaluation (#885).

@@ -295,6 +295,31 @@ describe("DomainResolver.publicOrigin", () => {
   });
 });
 
+describe("DomainResolver.trustedHost", () => {
+  const SECRET_VALUE = "proxy-secret-0123456789";
+  const withSecret = () =>
+    resolver({ trustProxy: { secret: { header: "x-proxy-secret", value: SECRET_VALUE } } });
+
+  test("is the proven proxy's host, port kept, lowercased", () => {
+    expect(
+      withSecret().trustedHost(
+        req("http://origin.internal/", { "x-forwarded-host": "Acme.Example.com:8443", "x-proxy-secret": SECRET_VALUE }),
+      ),
+    ).toBe("acme.example.com:8443");
+  });
+
+  test("is null when no proxy vouches for the request, never the raw Host", () => {
+    const forwarded = { "x-forwarded-host": "acme.example.com" };
+    expect(resolver().trustedHost(req("http://origin.internal/", forwarded))).toBeNull();
+    expect(withSecret().trustedHost(req("http://origin.internal/", forwarded))).toBeNull();
+    expect(
+      withSecret().trustedHost(req("http://origin.internal/", { ...forwarded, "x-proxy-secret": "wrong-secret-0123456789" })),
+    ).toBeNull();
+    expect(withSecret().trustedHost(req("http://origin.internal/", { "x-proxy-secret": SECRET_VALUE }))).toBeNull();
+    expect(resolver({ trustProxy: true }).trustedHost(req("http://origin.internal/", { "x-forwarded-host": "]" }))).toBeNull();
+  });
+});
+
 describe("DomainResolver trustProxyScheme", () => {
   const railway = (headers: Record<string, string>) =>
     req("http://acme.example.com/mcp", {

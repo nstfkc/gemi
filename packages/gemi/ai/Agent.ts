@@ -32,7 +32,15 @@ import {
   RunAborted,
   withoutCost,
 } from "./runtime";
-import { eventWithCost, openMeter, recordStopped, type UsageMeter, type UsageTotals } from "./usageMeter";
+import {
+  eventWithCost,
+  type MeterCallListener,
+  openMeter,
+  recordStopped,
+  type UsageMeter,
+  type UsageTotals,
+  withCost,
+} from "./usageMeter";
 import { supportsStrict } from "./Schema";
 import { applyRedaction, rememberUnredacted, ToolError, ToolRefusal } from "./redact";
 import type { ErrorRedactor } from "./redact";
@@ -2106,8 +2114,9 @@ interface AgentStreamParamsBase<Ctx = AgentContext> {
    * Checked before each model call and each tool call; a run that reaches a
    * limit ends with `finishReason: "error"` and the error code
    * `"usage_limit"`, and `result().error.usageLimit` says which. See
-   * `AgentUsageLimits`. Not handed down to a sub-run, whose tokens count
-   * here anyway. `AgentController` sets this from its `usageLimits()`.
+   * `AgentUsageLimits`. A sub-run gets what is left of `run.tokens` and
+   * `run.costUsd` as its own `run` budget; scopes and hooks aren't handed
+   * down, since its spending counts here anyway. `AgentController` sets this from its `usageLimits()`.
    */
   usageLimits?: AgentUsageLimits;
   reasoning?: ReasoningEffort;
@@ -4113,7 +4122,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     // there too. Closed when the loop settles: a background summary that
     // lands later is billed to the next run, not metered here.
     // Its log hears about unpriced models for every call inside (#1146).
-    const meter = openMeter({ warn: this.costWarn });
+    const meter = openMeter({ warn: this.costWarn, onCall: this.modelCallListener() });
     this.meter = meter.meter;
     // `AgentRun.current()` for everything the loop runs (#1421). Entered here,
     // around the loop, not around the request, so a run outliving its request
@@ -4380,7 +4389,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     for (const join of this.joins.splice(0)) join.resolve(null);
     if (this.limiter) {
       try {
-        await this.limiter.report(this.spent(), true, this.cost);
+        await this.limiter.report(this.spent(), this.usage, true, this.cost);
       } catch (error) {
         this.writeLog(`[gemi/ai] agent "${this.config.name}" could not record its usage`, {
           error,
@@ -4553,6 +4562,79 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     };
   }
 
+  /**
+   * The USD the run's calls have cost, counting only the calls a `ModelPrices`
+   * table priced in full: a lower bound when some couldn't be (#1477). What
+   * `usageLimits.run.costUsd` is checked against, so one unpriced call doesn't
+   * turn the cap off. Counted per call on the run's meter, so a sub-run's and
+   * a tool's `generate` calls are in it as they finish, not when the tool ends.
+   */
+  private pricedCost = 0;
+  /** Whether the run's log was told the cost cap counts priced calls only. */
+  private warnedCostCap = false;
+
+  /**
+   * The run's meter's listener (#1477): prices each call in USD the way
+   * `Usage.costUsd` does, adds it to `pricedCost`, and tells
+   * `usageLimits.onModelCall`. `undefined` when the run needs neither. Never
+   * throws into the call being recorded.
+   */
+  private modelCallListener(): MeterCallListener | undefined {
+    const limits = this.params.usageLimits;
+    const hook = limits?.onModelCall;
+    const capped = limits?.run?.costUsd !== undefined;
+    if (!hook && !capped) return undefined;
+    const info = {
+      runId: this.runId,
+      agent: this.config.name,
+      ...(this.params.threadId ? { threadId: this.params.threadId } : {}),
+    };
+    const logError = (error: unknown) =>
+      this.writeLog(`[gemi/ai] agent "${this.config.name}" usageLimits.onModelCall threw`, { error });
+    return (model, usage, cacheWriteFactor) => {
+      const costUsd = withCost(model, usage, cacheWriteFactor, this.costWarn).costUsd;
+      if (typeof costUsd === "number") this.pricedCost += costUsd;
+      else if (capped && !this.warnedCostCap) {
+        this.warnedCostCap = true;
+        this.writeLog(
+          `[gemi/ai] agent "${this.config.name}" has usageLimits.run.costUsd, but a call to "${model}" has no USD cost (no ModelPrices table in Usage.configure, a pricing function, or a price missing for it): the cap counts the priced calls only`,
+          { model },
+        );
+      }
+      if (!hook) return;
+      try {
+        const done = hook({
+          ...info,
+          model,
+          usage: { ...withoutCost(usage) },
+          ...(typeof costUsd === "number" ? { costUsd } : {}),
+        });
+        if (done && typeof (done as Promise<void>).then === "function") {
+          (done as Promise<void>).then(undefined, logError);
+        }
+      } catch (error) {
+        logError(error);
+      }
+    };
+  }
+
+  /**
+   * What is left of the run's own `tokens` and `costUsd` budgets, for a
+   * sub-run (#1477): its calls count toward this run's, and this run only
+   * checks between its own steps, so without it a sub-run could spend past
+   * the budget while one tool runs. `undefined` with neither budget.
+   */
+  private subRunLimits(): AgentUsageLimits | undefined {
+    const run = this.params.usageLimits?.run;
+    if (!run || (run.tokens === undefined && run.costUsd === undefined)) return undefined;
+    return {
+      run: {
+        ...(run.tokens === undefined ? {} : { tokens: Math.max(0, run.tokens - this.usage.totalTokens) }),
+        ...(run.costUsd === undefined ? {} : { costUsd: Math.max(0, run.costUsd - this.pricedCost) }),
+      },
+    };
+  }
+
   /** Ends the run on a usage limit (#1124). No message is open. */
   private failOverLimit(hit: UsageLimitHit): void {
     this.fail(
@@ -4644,7 +4726,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
     for (let step = 1; step <= maxSteps; step++) {
       this.step = step;
       if (this.limiter) {
-        const hit = await this.limiter.check(this.spent(), { steps: 1, tokens: 1 });
+        const hit = await this.limiter.check(this.spent(), { steps: 1, tokens: 1 }, this.pricedCost);
         if (hit) {
           this.failOverLimit(hit);
           return;
@@ -4656,7 +4738,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       const outcome = await this.runStep(message, step);
       this.modelSteps++;
       this.lastStep = { reason: outcome.reason, usage: message.usage };
-      await this.limiter?.report(this.spent(), false, this.cost);
+      await this.limiter?.report(this.spent(), this.usage, false, this.cost);
 
       // A call cut at `maxToolArgumentChars` that goes back to the model
       // (#1259) instead of failing the run. It has its result already.
@@ -4710,7 +4792,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
 
       const pending = calls.length > 0 ? await this.runTools(message, calls, step) : [];
       const repeats = this.repeatedRefusals(message, calls);
-      await this.limiter?.report(this.spent(), false, this.cost);
+      await this.limiter?.report(this.spent(), this.usage, false, this.cost);
       // A tool call refused by a limit ends the run once its step is closed:
       // another model call would only meet the same refusal. A step that left
       // a question for the user ends as that instead, below.
@@ -6476,6 +6558,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         })
       : [];
 
+    const subLimits = this.subRunLimits();
     const sub = agent.stream({
       // A resume starts from what was persisted, not from what the tool passed
       // this time: the body ran again from the top and rebuilt its `prompt`,
@@ -6534,6 +6617,10 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       // Kept across turns so the transcript the client already has keeps its
       // identity when the run continues.
       runId: resuming ? recorded.runId : undefined,
+      // What is left of this run's token and cost budgets (#1477). Its
+      // scopes and hooks stay here: the sub-run's calls reach them through
+      // this run's meter and usage.
+      ...(subLimits ? { usageLimits: subLimits } : {}),
       nesting: {
         depth,
         maxDepth: this.maxDepth,
@@ -7399,7 +7486,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         // showed is flushed either, for the same reason: the call has not
         // settled, so the file waits for the turn where it does.
         if (result !== "open") {
-          this.attachToHistory(target, result);
+          this.attachToHistory(target, this.withHeld(target, result, opening?.id));
           await this.settleShown(answer.toolCallId);
         }
       }
@@ -7408,7 +7495,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         const entry = open.find((item) => item.call.toolCallId === host)!;
         const result = await this.reenter(entry, answers, escalated);
         if (result) {
-          this.attachToHistory(entry, result);
+          this.attachToHistory(entry, this.withHeld(entry, result, opening?.id));
           // The turn a re-entered tool finally settles on is the turn its files
           // are shown, however many turns ago it stored them.
           await this.settleShown(host);
@@ -7468,13 +7555,21 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         // sub-agent asked a question and did not get an answer is refused here
         // like any other: the sub-run is abandoned with its transcript intact,
         // and the call gets a result rather than dangling into the next turn.
-        this.attachToHistory(entry, {
-          type: "tool-result",
-          toolCallId: entry.call.toolCallId,
-          name: entry.call.name,
-          status: "denied",
-          cause: "refused",
-        });
+        this.attachToHistory(
+          entry,
+          this.withHeld(
+            entry,
+            {
+              type: "tool-result",
+              toolCallId: entry.call.toolCallId,
+              name: entry.call.name,
+              status: "denied",
+              cause: "refused",
+            },
+            opening?.id,
+            named.has(entry.call.toolCallId) ? "rejected" : "superseded",
+          ),
+        );
       }
 
       if (this.depth === 0) this.restatePending(settled, escalated);
@@ -7747,6 +7842,41 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       else delete message.pending;
       this.unreported.add(message);
     }
+  }
+
+  /**
+   * `result` with its `held` record (#1473), when the call it settles was held
+   * for the client: listed in its message's `pending`, directly or as the host
+   * of a sub-agent's question. Only top-level messages carry `pending`, so a
+   * sub-run's results are left as they are.
+   *
+   * `messageId` is the settling turn's own message. `refusal` is set for the
+   * refusal a call gets when the turn did not answer it: `superseded` when
+   * the turn went on without it, `rejected` when it named the call and the
+   * answer failed verification.
+   */
+  private withHeld(
+    entry: { message: AgentMessage; call: ToolCallPart },
+    result: ToolResultPart,
+    messageId: string | undefined,
+    refusal?: "superseded" | "rejected",
+  ): ToolResultPart {
+    const held = entry.message.pending?.find(
+      (call) => (call.path?.[0] ?? call.toolCallId) === entry.call.toolCallId,
+    );
+    if (!held) return result;
+    const state =
+      refusal ?? (result.approval?.approved === false ? "refused" : "answered");
+    return {
+      ...result,
+      held: {
+        kind: held.kind,
+        state,
+        ...(messageId ? { messageId } : {}),
+        ...(this.turn?.id ? { turn: this.turn.id } : {}),
+        at: new Date().toISOString(),
+      },
+    };
   }
 
   /** Tool calls in the history with no result anywhere after them. */
