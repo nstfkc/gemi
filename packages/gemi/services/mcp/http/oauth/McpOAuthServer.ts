@@ -78,17 +78,53 @@ export type McpOAuthServerOptions = {
    * per-host `McpEndpoint`); its metadata is also served under the endpoint.
    */
   issuer?: "origin" | "resource";
+  /**
+   * Whether `user` may grant `client` the app context a consent page passed
+   * to `consent(request, user, { context })` — the tenant they picked, say.
+   * Asked when the page is rendered (`false`: `consent` answers `null`) and
+   * once more when the user allows (`false`: no code, the client gets
+   * `access_denied`), since the user may have lost access in between.
+   * `context` is `undefined` when the page passed none.
+   *
+   * It is not asked again on a refresh or a tool call: a grant keeps its
+   * context until its refresh family expires or is revoked, even after the
+   * user loses access to it (removed from the tenant, say). Tools must
+   * authorize `principal.context` against the user on every call, not trust
+   * that the consent did.
+   */
+  acceptContext?(context: unknown, user: User, client: McpOAuthClientInfo): Promise<boolean> | boolean;
+};
+
+/** The client a consent is for, as the consent page and `acceptContext` see it. */
+export type McpOAuthClientInfo = {
+  id: string;
+  /** What the client calls itself. Unverified: show it as such. */
+  name: string | null;
+  /** The host the user will be sent to after deciding — the one fact about the client that is verified. */
+  redirectHost: string;
+};
+
+/** What `consent` takes besides the request and the user. */
+export type McpConsentOptions = {
+  /**
+   * An opaque, app-owned value the grant keeps: the tenant the user picked on
+   * the consent page, say. It is signed into the form's CSRF token, so the
+   * browser cannot change it, and each rendered form carries its own (two
+   * tabs keep their own choice). On allow it is stored on the code, then on
+   * every token of the grant, refreshed ones included, and tools see it as
+   * `principal.context` and `req.mcpGrant().context`.
+   *
+   * Must be JSON (what `JSON.stringify` keeps is what comes back), at most
+   * `MCP_OAUTH_CONTEXT_MAX_BYTES` (2 KiB) as JSON. Signed, not encrypted: the
+   * browser can read it, so keep secrets out — an id is enough.
+   * `undefined` and `null` are no context.
+   */
+  context?: unknown;
 };
 
 /** What the consent page shows and posts, from `McpOAuthServer.consent`. */
 export type McpConsent = {
-  client: {
-    id: string;
-    /** What the client calls itself. Unverified: show it as such. */
-    name: string | null;
-    /** The host the user will be sent to after deciding — the one fact about the client that is verified. */
-    redirectHost: string;
-  };
+  client: McpOAuthClientInfo;
   scopes: { name: string; description: string }[];
   user: { id: string; label: string };
   /** The form to render: post `fields` and `decision=allow` or `decision=deny` to `action`. */
@@ -106,6 +142,8 @@ const CSRF = "gemi.mcp.oauth.consent.v1";
 const TICKET_TTL = 10 * 60 * 1000;
 const CODE_TTL = 2 * 60 * 1000;
 const MAX_FORM_BYTES = 16 * 1024;
+/** The largest app context `consent` takes, as UTF-8 JSON. */
+export const MCP_OAUTH_CONTEXT_MAX_BYTES = 2048;
 const DEFAULT_REGISTRATION_BUDGET: Budget = { limit: 20, window: 60 * 60 };
 const TOKEN_BUDGET: Budget = { limit: 60, window: 60 };
 const AUTH_METHODS: readonly McpOAuthTokenEndpointAuthMethod[] = ["none", "client_secret_post", "client_secret_basic"];
@@ -123,7 +161,8 @@ type Ticket = {
   exp: number;
 };
 
-type ConsentToken = { t: string; u: string; exp: number };
+/** `x`: the app's context, when the consent page passed one. */
+type ConsentToken = { t: string; u: string; exp: number; x?: unknown };
 
 class OAuthError extends Error {
   constructor(
@@ -174,6 +213,9 @@ export class McpOAuthServer implements McpCallerResolver {
     if (typeof options.findUser !== "function") {
       throw new Error("McpOAuthServer: findUser(id) is required: it loads the user a token was issued to.");
     }
+    if (options.acceptContext !== undefined && typeof options.acceptContext !== "function") {
+      throw new Error("McpOAuthServer: acceptContext must be a function (context, user, client) => boolean.");
+    }
     if (options.consentPath !== undefined && !/^\/[^/\\]/.test(options.consentPath)) {
       throw new Error('McpOAuthServer: consentPath must be a path on this app, like "/oauth/consent".');
     }
@@ -215,6 +257,7 @@ export class McpOAuthServer implements McpCallerResolver {
         id: record.familyId,
         scopes: record.scopes,
         clientId: record.clientId,
+        ...(record.context != null ? { context: record.context } : {}),
       },
     };
   }
@@ -298,19 +341,35 @@ export class McpOAuthServer implements McpCallerResolver {
    * ```ts
    * // a view behind `auth`, at consentPath
    * const consent = await mcpOAuth.consent(req.search.get("request"), req.ctx().user);
+   * // with an app context the grant keeps (see `McpConsentOptions.context`)
+   * const consent = await mcpOAuth.consent(request, user, { context: { tenant: "t_123" } });
    * ```
+   *
+   * Also `null` when `acceptContext` refuses the context for this user and
+   * client. Throws when the context is not JSON or is too large: that is the
+   * app's mistake, not the user's.
    */
-  async consent(request: unknown, user: User | null | undefined): Promise<McpConsent | null> {
+  async consent(request: unknown, user: User | null | undefined, options: McpConsentOptions = {}): Promise<McpConsent | null> {
+    const context = normalizeContext(options?.context);
     if (!user) return null;
     const ticket = verify<Ticket>(TICKET, "gat1", request);
     if (!ticket || ticket.rs !== this.context.resource) return null;
     const client = await this.store.findClient(ticket.c);
     if (!client || !client.redirectUris.some((uri) => redirectMatches(uri, ticket.r))) return null;
+    const info: McpOAuthClientInfo = { id: client.clientId, name: client.clientName, redirectHost: new URL(ticket.r).host };
+    if (this.options.acceptContext && (await this.options.acceptContext(context, user, info)) !== true) return null;
     const userId = String(user.id);
-    const csrf = sign(CSRF, "gcs1", { t: digest(request as string), u: userId, exp: ticket.exp } satisfies ConsentToken);
+    // The context rides in the CSRF token: signed, bound to this request and
+    // this user, and per rendered form — so two tabs each keep their own.
+    const csrf = sign(CSRF, "gcs1", {
+      t: digest(request as string),
+      u: userId,
+      exp: ticket.exp,
+      ...(context !== undefined ? { x: context } : {}),
+    } satisfies ConsentToken);
     const described = new Map(this.context.registry.scopes().map((scope) => [scope.name, scope.description]));
     return {
-      client: { id: client.clientId, name: client.clientName, redirectHost: new URL(ticket.r).host },
+      client: info,
       scopes: ticket.s.map((name) => ({ name, description: described.get(name) ?? name })),
       user: { id: userId, label: this.userLabel(user) },
       form: {
@@ -533,11 +592,29 @@ export class McpOAuthServer implements McpCallerResolver {
     if (!client || !client.redirectUris.some((uri) => redirectMatches(uri, ticket.r))) {
       return htmlError("The application is not registered with this server.");
     }
+    const allow = form.get("decision") === "allow";
+    const context = csrf.x ?? undefined;
+    // Asked again at the allow: the user may have lost access since the page
+    // rendered. Asked before the ticket is spent, so an `acceptContext` that
+    // throws leaves the request answerable on a retry instead of "already answered".
+    let accepted = true;
+    if (allow && this.options.acceptContext) {
+      const info: McpOAuthClientInfo = { id: client.clientId, name: client.clientName, redirectHost: new URL(ticket.r).host };
+      accepted = (await this.options.acceptContext(context, user, info)) === true;
+    }
     if (!(await this.store.use(`ticket:${ticket.n}`, ticket.exp))) {
       return htmlError("This request was already answered. Start again from the application.");
     }
-    if (form.get("decision") !== "allow") {
+    if (!allow) {
       return this.redirectBack(ticket.r, ticket.st, { error: "access_denied", error_description: "The user denied the request." }, 303);
+    }
+    if (!accepted) {
+      return this.redirectBack(
+        ticket.r,
+        ticket.st,
+        { error: "access_denied", error_description: "The user can no longer grant this request." },
+        303,
+      );
     }
     const code = `${CODE_PREFIX}${randomBytes(32).toString("base64url")}`;
     await this.store.saveCode({
@@ -550,6 +627,7 @@ export class McpOAuthServer implements McpCallerResolver {
       resource: this.context.resource,
       familyId: randomBytes(16).toString("base64url"),
       expiresAt: Date.now() + CODE_TTL,
+      ...(context !== undefined ? { context } : {}),
     });
     return this.redirectBack(ticket.r, ticket.st, { code }, 303);
   }
@@ -631,14 +709,29 @@ export class McpOAuthServer implements McpCallerResolver {
     }
   }
 
-  private async issue(grant: { clientId: string; userId: string; scopes: string[]; resource: string; familyId: string }) {
+  private async issue(grant: {
+    clientId: string;
+    userId: string;
+    scopes: string[];
+    resource: string;
+    familyId: string;
+    context?: unknown;
+  }) {
     const now = Date.now();
     // Scopes the router no longer has are dropped as the grant renews.
     const known = this.scopeNames();
     const scopes = grant.scopes.filter((scope) => known.includes(scope));
     const access = `${ACCESS_PREFIX}${randomBytes(32).toString("base64url")}`;
     const refresh = `${REFRESH_PREFIX}${randomBytes(32).toString("base64url")}`;
-    const base = { clientId: grant.clientId, userId: grant.userId, scopes, resource: grant.resource, familyId: grant.familyId };
+    // The grant's context goes from the code to its tokens, and from a refresh token to the next.
+    const base = {
+      clientId: grant.clientId,
+      userId: grant.userId,
+      scopes,
+      resource: grant.resource,
+      familyId: grant.familyId,
+      ...(grant.context != null ? { context: grant.context } : {}),
+    };
     await this.store.saveToken({ ...base, hash: hash(access), kind: "access", expiresAt: now + this.accessTtl * 1000 } satisfies McpOAuthToken);
     await this.store.saveToken({ ...base, hash: hash(refresh), kind: "refresh", expiresAt: now + this.refreshTtl * 1000 } satisfies McpOAuthToken);
     return json({
@@ -739,6 +832,28 @@ function seconds(name: string, value: number | undefined, fallback: number): num
   if (value === undefined) return fallback;
   if (!Number.isInteger(value) || value < 60) throw new Error(`McpOAuthServer: ${name} must be a whole number of seconds, at least 60.`);
   return value;
+}
+
+/**
+ * The app's context as it will come back from the store: `undefined` for
+ * none, else its JSON round trip. Throws on a value JSON cannot carry, or one
+ * too large to sign into the form.
+ */
+function normalizeContext(context: unknown): unknown {
+  if (context === undefined || context === null) return undefined;
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(context);
+  } catch (error) {
+    throw new Error(`McpOAuthServer.consent: context must be JSON-serialisable (${(error as Error).message}).`);
+  }
+  if (text === undefined) throw new Error("McpOAuthServer.consent: context must be JSON-serialisable.");
+  if (Buffer.byteLength(text) > MCP_OAUTH_CONTEXT_MAX_BYTES) {
+    throw new Error(
+      `McpOAuthServer.consent: context is ${Buffer.byteLength(text)} bytes as JSON; at most ${MCP_OAUTH_CONTEXT_MAX_BYTES}. Keep an id, not the record.`,
+    );
+  }
+  return JSON.parse(text);
 }
 
 function hash(value: string): string {

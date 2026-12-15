@@ -61,6 +61,14 @@ export type McpOAuthCode = {
   familyId: string;
   /** Epoch ms. */
   expiresAt: number;
+  /**
+   * The app's context from the consent page (`consent(request, user, { context })`),
+   * JSON, when it passed one: carried from the code to every token of the
+   * family, refreshed ones included. Absent otherwise. A store keeps it as
+   * given (a `Json` column) and answers it back unchanged; one that predates
+   * it and never sees a context keeps working.
+   */
+  context?: unknown;
 };
 
 export type McpOAuthToken = {
@@ -74,6 +82,14 @@ export type McpOAuthToken = {
   familyId: string;
   /** Epoch ms. */
   expiresAt: number;
+  /**
+   * The app's context from the consent page (`consent(request, user, { context })`),
+   * JSON, when it passed one: carried from the code to every token of the
+   * family, refreshed ones included. Absent otherwise. A store keeps it as
+   * given (a `Json` column) and answers it back unchanged; one that predates
+   * it and never sees a context keeps working.
+   */
+  context?: unknown;
 };
 
 /**

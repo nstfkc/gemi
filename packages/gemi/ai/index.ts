@@ -78,6 +78,7 @@ export type {
   TextPart,
   ToolCallPart,
   ToolApprovalRecord,
+  HeldCallRecord,
   ToolDenial,
   ToolArgumentsTooLong,
   ProviderErrorDetail,
@@ -87,6 +88,10 @@ export type {
   ToolShape,
   ToolShapes,
 } from "./types";
+// Every call a thread held for the client, with its state (#1473). A pure
+// read of stored messages, also exported from `gemi/ai/client`.
+export { pendingCalls } from "./pendingCalls";
+export type { PendingCallsOptions, ThreadPendingCall } from "./pendingCalls";
 // The JSON form of a type, as the browser receives it (#1107).
 export type { Jsonify } from "../utils/jsonify";
 
@@ -135,6 +140,7 @@ export type {
   AnyAgent,
   AnyAgentTool,
   CreateAgentParams,
+  EndRunOnRepeatedRefusal,
   NestedRunResult,
   OutputOf,
   PrepareStep,
@@ -142,6 +148,7 @@ export type {
   PrepareStepResult,
   ReasoningEffort,
   RememberDenials,
+  RepeatedToolRefusal,
   RunAgentParams,
   SkillDefinition,
   ToolContext,
@@ -284,7 +291,8 @@ export type { ContextCompactOptions, SummaryStore, ThreadSummary } from "./conte
 // message is written to be read, and every other exception reaches the model
 // and the client as a generic sentence. `redactError` is the default, for an
 // app's override of `AgentController.redactError` to fall back to.
-export { redactError, ToolError } from "./redact";
+// `ToolRefusal` is a `ToolError` that declines the call on purpose (#1474).
+export { redactError, ToolError, ToolRefusal } from "./redact";
 export type { ErrorRedactionInfo, ErrorRedactor } from "./redact";
 
 // --- one model call --------------------------------------------------------
@@ -343,6 +351,8 @@ export { measureUsage, Usage } from "./usageMeter";
 export { MemoryUsageLimitStore, defaultUsageLimitStore } from "./usageLimits";
 export type {
   AgentUsageLimits,
+  ModelCallReport,
+  RunUsageLimit,
   UsageCounts,
   UsageLimit,
   UsageLimitHit,

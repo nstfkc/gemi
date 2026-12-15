@@ -342,6 +342,7 @@ export default {
 - **`url`** is the endpoint's canonical URL: its path is where it is served, its host is the only host it answers on, and it is the OAuth `resource` tokens are issued for. `https`, or `http` on `localhost`. No query, fragment or trailing slash, and not `/`.
 - **`resolvers`** turn the request's credential into a user. The boot is refused without one, and without `SECRET` (the transport signs what it hands clients).
 - **`hosts`**: other hosts (`host[:port]`) the endpoint answers on, besides `url`'s. For a proxy that rewrites `Host`, like a tunnel run as `ngrok http 5192 --host-header=localhost:5192`: set `url` to the public URL (`https://<tunnel>/mcp`), which the OAuth metadata, the `resource` and every endpoint URL advertise, and list the host the app sees (`hosts: ["localhost:5192"]`). Any other host still gets the app's own routes.
+- **Behind a proxy `route.domains` trusts**, the host matched is the one that proxy forwards, as for domain routing: with [`trustProxy`](./domains.md#behind-a-proxy) set (and its secret matching, when it has one), `url`'s host and `hosts` are compared with the proxy's host header, not with the `Host` the proxy reached the app on. So the endpoint answers on its public name with no `hosts` entry, and an app serving two sites from one origin (`app.example` and `shop.example`, both forwarded as `Host: origin.internal`) answers `/mcp` and its OAuth metadata (`/.well-known/oauth-*`) only on the site `url` names. A forwarded host no trusted proxy vouches for is ignored: the request is matched by its own `Host`, as it is with no proxy configured. Without `route.domains.trustProxy`, nothing changes: the request's own `Host` is matched.
 - **`allowedOrigins`**: browser origins allowed besides the endpoint's own (a web-based inspector, say). Requests with any other `Origin` get 403. Non-browser clients send none and are not affected.
 - **`rateLimit`**: each credential's budget at the endpoint, default `{ limit: 600, window: 60 }` requests; `false` turns it off.
 - **`maxBodyBytes`**, **`server`** (`name`, `version`, `instructions`), **`nonces`**, **`approvalTimeoutMs`**, **`onCall`** (an audit hook): see below.
@@ -369,7 +370,7 @@ The feature is evaluated only for paths the endpoint can own: its path, paths un
 
 ### Who the caller is
 
-A resolver verifies the credential and answers a principal: `{ user, via, id, scopes }`. Every tool call is dispatched with that `user` on the request context, exactly as if they had signed in, and with nothing else from the client's request: no cookie, and never the bearer token. Route middleware (`auth`, policies, `rate-limit`) decides as it does for the user's own requests. `req.mcpGrant()` answers `{ via, id, scopes, clientId? }` on such a request (and `null` otherwise), for a route that wants a scope check of its own.
+A resolver verifies the credential and answers a principal: `{ user, via, id, scopes }`. Every tool call is dispatched with that `user` on the request context, exactly as if they had signed in, and with nothing else from the client's request: no cookie, and never the bearer token. Route middleware (`auth`, policies, `rate-limit`) decides as it does for the user's own requests. `req.mcpGrant()` answers `{ via, id, scopes, clientId?, context? }` on such a request (and `null` otherwise), for a route that wants a scope check of its own.
 
 `McpApiKeyResolver` handles keys the app issued: a user creates one in the app's settings and pastes it into a client as a bearer token. `McpApiKeyResolver.generate(prefix)` makes a key (show it once), `McpApiKeyResolver.hash(key)` is what to store and look up by. The prefix is required, so a token that is not one of your keys is never looked up, and it makes a leaked key recognisable to secret scanners. A custom resolver implements `McpCallerResolver`; it must build the principal only from a credential it verified.
 
@@ -445,6 +446,38 @@ Serve the page with the headers in `CONSENT_PAGE_HEADERS` (from `gemi/services`)
 
 The decision is accepted only from your own origin (`Origin`, or `Sec-Fetch-Site: same-origin`), only from the user the page was rendered for (the CSRF token is bound to them and to the request), only once, and within ten minutes. The code that comes back expires in two minutes and carries `iss` (RFC 9207).
 
+#### An app context for the grant
+
+A grant that should act for one part of your app, such as the tenant the user picks on the consent page, carries that choice as a `context`. Pass it to `consent` when you render the page:
+
+```ts
+const consent = await mcpOAuth.consent(req.search.get("request"), req.ctx().user, {
+  context: { tenant: "t_123" },
+});
+```
+
+The context is signed into the form's `csrf` field, so the form still posts only `request`, `csrf` and `decision`, and the browser cannot change it: a tampered token is refused. Each rendered form carries its own context, so two consent tabs for the same user and client each keep their own choice. When the user allows, the context is stored on the code and then on every token of the grant, refreshed tokens included. Tools see it as `principal.context`, on `call.caller.principal` for a native tool and on `req.mcpGrant()?.context` for a route tool, where it is frozen.
+
+Check that the user may grant it with `acceptContext`:
+
+```ts
+export const mcpOAuth = new McpOAuthServer({
+  // ...
+  consentPath: "/oauth/consent",
+  acceptContext: async (context, user, client) =>
+    await Membership.exists({ userId: user.id, tenantId: (context as { tenant?: string })?.tenant }),
+});
+```
+
+It is asked when `consent` renders the page (`false`: `consent` answers `null`) and again when the user allows, because they may have lost access while the page was open. If it answers `false` then, no code is issued and the client gets `access_denied`. A deny is not checked. `context` is `undefined` when the page passed none, so `acceptContext` can also require one.
+
+`acceptContext` is only asked at the consent. It is not asked again when the client refreshes a token or calls a tool, so a grant keeps its context until its refresh family expires or is revoked, even after the user loses access to what it names (removed from the tenant, say). **Authorize `principal.context` against the user in every tool call**, as you would a tenant id from any request, and treat the context as the user's choice, not as proof they may still act there. If `acceptContext` throws at the allow, the request is not spent and the user can submit the form again.
+
+- The context must be JSON. What `JSON.stringify` keeps is what comes back, so a `Date` comes back as a string. It may be at most `MCP_OAUTH_CONTEXT_MAX_BYTES` (2048) bytes as JSON. Anything else makes `consent` throw, because that is a bug in the app, not in the user's request. `undefined` and `null` mean no context.
+- It is signed, not encrypted: the browser can read it. Pass an id, not a secret or a whole record.
+- Without a context and without `acceptContext`, nothing changes: the form fields, the stored rows and the principal are the same as before.
+- With `PrismaMcpOAuthStore`, add the `context Json?` column (below) before you pass one.
+
 #### The store
 
 `McpOAuthStore` keeps clients, codes and tokens. `MemoryMcpOAuthStore` is for development and tests: it forgets everything on restart and is not shared between instances. In production use `PrismaMcpOAuthStore`, which keeps them in three tables of your database, shared by every instance. Add the models to `prisma/schema.prisma` and migrate:
@@ -473,6 +506,7 @@ model McpOAuthCredential {
   familyId      String
   redirectUri   String?
   codeChallenge String?
+  context       Json? // the app's context from the consent page, when there is one
   expiresAt     DateTime
   revokedAt     DateTime?
   createdAt     DateTime  @default(now())
@@ -504,7 +538,7 @@ new PrismaMcpOAuthStore({ clients: prisma.mcpOAuthClient, credentials: prisma.mc
 - **`prune()`** deletes codes and tokens a day after they expire and spent keys once they expire. Run it from a scheduled job, daily is plenty. A revoked family's revoked rows are kept while any of its rows has not expired, so pruning never brings a revoked grant back.
 - **`nonces()`** is a `NonceStore` on the same `McpOAuthUse` table for `route.mcp.remote.nonces` (see [Approval](#approval)). Its keys carry a `nonce:` prefix.
 
-Your own store implements the `McpOAuthStore` interface. `use(key, expiresAt)` must be atomic across instances: insert `{ key, expiresAt }` and answer `true` if the insert went in, `false` on a unique-key conflict. `findCode` and `findToken` answer `null` for a revoked family. `revokeFamily(familyId)` revokes every code and token of the family.
+Your own store implements the `McpOAuthStore` interface. `use(key, expiresAt)` must be atomic across instances: insert `{ key, expiresAt }` and answer `true` if the insert went in, `false` on a unique-key conflict. `findCode` and `findToken` answer `null` for a revoked family. `revokeFamily(familyId)` revokes every code and token of the family. `McpOAuthCode` and `McpOAuthToken` have an optional `context` (JSON, see [An app context for the grant](#an-app-context-for-the-grant)). Store it as given and answer it back from `findCode` and `findToken`. A store that drops it still works for an app that never passes a context.
 
 ### Scopes: which tools a caller sees
 

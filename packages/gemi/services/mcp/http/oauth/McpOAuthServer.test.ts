@@ -17,7 +17,7 @@ import { ViewRouter } from "../../../../http/ViewRouter";
 import { Kernel } from "../../../../kernel";
 import { ServiceProvider } from "../../../../support/ServiceProvider";
 import { McpApiKeyResolver } from "../callers";
-import { McpOAuthServer } from "./McpOAuthServer";
+import { MCP_OAUTH_CONTEXT_MAX_BYTES, McpOAuthServer } from "./McpOAuthServer";
 import { MemoryMcpOAuthStore, type McpOAuthStore } from "./store";
 
 /**
@@ -102,7 +102,11 @@ const oauth = (options: Partial<ConstructorParameters<typeof McpOAuthServer>[0]>
     ...options,
   });
 
-function appWith(server: McpOAuthServer, remote: Record<string, unknown> = {}) {
+function appWith(
+  server: McpOAuthServer,
+  remote: Record<string, unknown> = {},
+  domains?: Record<string, unknown>,
+) {
   class AppKernel extends Kernel {
     protected providers = [StubAuthProvider];
     config = {
@@ -110,6 +114,7 @@ function appWith(server: McpOAuthServer, remote: Record<string, unknown> = {}) {
       route: {
         api: { rootRouter: Api },
         view: { root: createRoot(() => createElement("div")), rootRouter: class extends ViewRouter {} },
+        ...(domains ? { domains } : {}),
         mcp: {
           router: Mcp,
           remote: {
@@ -216,7 +221,7 @@ async function consentPage(location: string, session = "v2.tok-alice") {
 
 function decide(
   fields: Record<string, string | null>,
-  options: { session?: string | null; origin?: string | null; fetchSite?: string } = {},
+  options: { session?: string | null; origin?: string | null; fetchSite?: string; target?: App } = {},
 ) {
   const headers: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded" };
   const session = options.session === undefined ? "v2.tok-alice" : options.session;
@@ -226,15 +231,19 @@ function decide(
   if (options.fetchSite) headers["Sec-Fetch-Site"] = options.fetchSite;
   const body = new URLSearchParams();
   for (const [key, value] of Object.entries(fields)) if (value !== null) body.set(key, value);
-  return call("/mcp/oauth/consent", { method: "POST", headers, body: body.toString() });
+  return call("/mcp/oauth/consent", { method: "POST", headers, body: body.toString() }, options.target);
 }
 
-function tokenRequest(form: Record<string, string>, headers: Record<string, string> = {}) {
-  return call("/mcp/oauth/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers },
-    body: new URLSearchParams(form).toString(),
-  });
+function tokenRequest(form: Record<string, string>, headers: Record<string, string> = {}, target = app) {
+  return call(
+    "/mcp/oauth/token",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers },
+      body: new URLSearchParams(form).toString(),
+    },
+    target,
+  );
 }
 
 /** Registration through consent: a code, and what redeeming it needs. */
@@ -874,6 +883,213 @@ describe("the resource server", () => {
   });
 });
 
+describe("an app context from the consent page to the grant (#1485)", () => {
+  const hashOf = (value: string) => createHash("sha256").update(value).digest("hex");
+
+  /** A consent page of the app's own (`consentPath`), rendering `consent(request, user, { context })`. */
+  async function render(options: { context?: unknown; target?: App; server?: McpOAuthServer; clientId?: string } = {}) {
+    const target = options.target ?? app;
+    const clientId = options.clientId ?? (await register({}, target)).body.client_id;
+    const { location, verifier } = await authorize(clientId, {}, target);
+    const request = new URL(location!).searchParams.get("request");
+    const consent = await (options.server ?? server).consent(
+      request,
+      ALICE as any,
+      options.context === undefined ? undefined : { context: options.context },
+    );
+    return { clientId, verifier, consent };
+  }
+
+  async function allow(rendered: Awaited<ReturnType<typeof render>>, target = app) {
+    const res = await decide({ ...rendered.consent!.form.fields, decision: "allow" }, { target });
+    return new URL(res.headers.get("location")!);
+  }
+
+  async function redeem(rendered: Awaited<ReturnType<typeof render>>, code: string, target = app) {
+    const res = await tokenRequest(
+      { grant_type: "authorization_code", code, code_verifier: rendered.verifier, client_id: rendered.clientId, redirect_uri: CLAUDE },
+      {},
+      target,
+    );
+    return (await res.json()) as any;
+  }
+
+  test("it goes code -> tokens -> the principal and req.mcpGrant()", async () => {
+    const rendered = await render({ context: { tenant: "t_123" } });
+    // The form posts exactly what it did: the context rides in the signed CSRF token.
+    expect(Object.keys(rendered.consent!.form.fields)).toEqual(["request", "csrf"]);
+    const code = (await allow(rendered)).searchParams.get("code")!;
+    expect((await store.findCode(hashOf(code)))?.context).toEqual({ tenant: "t_123" });
+
+    const tokens = await redeem(rendered, code);
+    expect((await store.findToken(hashOf(tokens.access_token)))?.context).toEqual({ tenant: "t_123" });
+    expect((await store.findToken(hashOf(tokens.refresh_token)))?.context).toEqual({ tenant: "t_123" });
+
+    const resolved = await server.resolve(
+      new Request("https://shop.test/mcp", { method: "POST", headers: { Authorization: `Bearer ${tokens.access_token}` } }),
+    );
+    expect(resolved).toMatchObject({ ok: true, principal: { user: ALICE, context: { tenant: "t_123" } } });
+
+    const who = await (await mcp(tokens.access_token, "tools/call", { name: "whoami", arguments: {} })).json();
+    expect(JSON.parse(who.result.content[0].text).grant.context).toEqual({ tenant: "t_123" });
+  });
+
+  test("a refresh keeps the context, through every rotation", async () => {
+    const rendered = await render({ context: { tenant: "t_9", role: ["a", 1, null, true] } });
+    let tokens = await redeem(rendered, (await allow(rendered)).searchParams.get("code")!);
+    for (let i = 0; i < 2; i++) {
+      tokens = await (
+        await tokenRequest({ grant_type: "refresh_token", refresh_token: tokens.refresh_token, client_id: rendered.clientId })
+      ).json();
+      for (const token of [tokens.access_token, tokens.refresh_token]) {
+        expect((await store.findToken(hashOf(token)))?.context).toEqual({ tenant: "t_9", role: ["a", 1, null, true] });
+      }
+    }
+    const narrowed = await (
+      await tokenRequest({
+        grant_type: "refresh_token",
+        refresh_token: tokens.refresh_token,
+        client_id: rendered.clientId,
+        scope: "site:read",
+      })
+    ).json();
+    expect((await store.findToken(hashOf(narrowed.access_token)))?.context).toEqual({ tenant: "t_9", role: ["a", 1, null, true] });
+  });
+
+  test("the browser cannot change it: a tampered CSRF token is refused, a form field is ignored", async () => {
+    const rendered = await render({ context: { tenant: "t_mine" } });
+    const { request, csrf } = rendered.consent!.form.fields;
+    const [tag, body, mac] = csrf.split(".");
+    const payload = JSON.parse(Buffer.from(body, "base64url").toString());
+    expect(payload.x).toEqual({ tenant: "t_mine" });
+    for (const x of [{ tenant: "t_theirs" }, undefined]) {
+      const forged = `${tag}.${Buffer.from(JSON.stringify({ ...payload, x })).toString("base64url")}.${mac}`;
+      const res = await decide({ request, csrf: forged, decision: "allow" });
+      expect(res.status).toBe(403);
+      expect(res.headers.get("location")).toBeNull();
+    }
+    // The untampered decision still counts, and an extra field changes nothing.
+    const res = await decide({ request, csrf, decision: "allow", context: '{"tenant":"t_theirs"}' });
+    const code = new URL(res.headers.get("location")!).searchParams.get("code")!;
+    expect((await store.findCode(hashOf(code)))?.context).toEqual({ tenant: "t_mine" });
+  });
+
+  test("two tabs of one user and client keep their own context", async () => {
+    const { body: client } = await register();
+    const first = await render({ clientId: client.client_id, context: { tenant: "t_a" } });
+    const second = await render({ clientId: client.client_id, context: { tenant: "t_b" } });
+    // The later page is answered first: no shared state, nothing to race.
+    const b = (await allow(second)).searchParams.get("code")!;
+    const a = (await allow(first)).searchParams.get("code")!;
+    expect((await store.findCode(hashOf(a)))?.context).toEqual({ tenant: "t_a" });
+    expect((await store.findCode(hashOf(b)))?.context).toEqual({ tenant: "t_b" });
+    const tokensA = await redeem(first, a);
+    const tokensB = await redeem(second, b);
+    expect((await store.findToken(hashOf(tokensA.access_token)))?.context).toEqual({ tenant: "t_a" });
+    expect((await store.findToken(hashOf(tokensB.access_token)))?.context).toEqual({ tenant: "t_b" });
+  });
+
+  test("acceptContext is asked at render and again at the allow; false refuses the code", async () => {
+    const members = new Set(["t_ok", "t_lost"]);
+    const asked: unknown[] = [];
+    const guarded = oauth({
+      acceptContext: async (context, user, client) => {
+        asked.push({ context, user: user.id, client });
+        return members.has((context as { tenant?: string } | undefined)?.tenant ?? "");
+      },
+    });
+    const guardedApp = appWith(guarded);
+
+    expect((await render({ context: { tenant: "t_never" }, target: guardedApp, server: guarded })).consent).toBeNull();
+
+    const ok = await render({ context: { tenant: "t_ok" }, target: guardedApp, server: guarded });
+    expect((await allow(ok, guardedApp)).searchParams.get("code")).toMatch(/^gmcp_ac_/);
+    expect(asked.at(-1)).toEqual({
+      context: { tenant: "t_ok" },
+      user: ALICE.id,
+      client: { id: ok.clientId, name: "Claude", redirectHost: "claude.example" },
+    });
+
+    const lost = await render({ context: { tenant: "t_lost" }, target: guardedApp, server: guarded });
+    expect(lost.consent).not.toBeNull();
+    members.delete("t_lost"); // access taken away while the page was open
+    const back = await allow(lost, guardedApp);
+    expect(back.searchParams.get("error")).toBe("access_denied");
+    expect(back.searchParams.get("code")).toBeNull();
+    expect(back.searchParams.get("state")).toBe("st-123");
+
+    // A deny is not asked about: it grants nothing.
+    const count = asked.length;
+    const denied = await render({ context: { tenant: "t_ok" }, target: guardedApp, server: guarded });
+    await decide({ ...denied.consent!.form.fields, decision: "deny" }, { target: guardedApp });
+    expect(asked.length).toBe(count + 1);
+  });
+
+  test("an acceptContext that throws at the allow leaves the request unspent, so a retry answers it", async () => {
+    let failNext = false;
+    const flaky = oauth({
+      acceptContext: async () => {
+        if (failNext) {
+          failNext = false;
+          throw new Error("membership lookup down");
+        }
+        return true;
+      },
+    });
+    const flakyApp = appWith(flaky);
+    const rendered = await render({ context: { tenant: "t_ok" }, target: flakyApp, server: flaky });
+    const fields = { ...rendered.consent!.form.fields, decision: "allow" };
+
+    failNext = true;
+    // The error reaches the app's error handling (a 500 in production); no code is issued.
+    await expect(decide(fields, { target: flakyApp })).rejects.toThrow(/membership lookup down/);
+
+    // The same form again: not "already answered", it issues the code.
+    const retried = await decide(fields, { target: flakyApp });
+    expect(retried.status).toBe(303);
+    const code = new URL(retried.headers.get("location")!).searchParams.get("code")!;
+    expect(code).toMatch(/^gmcp_ac_/);
+    expect((await redeem(rendered, code, flakyApp)).access_token).toMatch(/^gmcp_at_/);
+
+    // And once answered it is spent.
+    const again = await decide(fields, { target: flakyApp });
+    expect(await again.text()).toMatch(/already answered/);
+  });
+
+  test("a context that is not JSON, or too large, is the app's error", async () => {
+    const { body: client } = await register();
+    const { location } = await authorize(client.client_id);
+    const request = new URL(location!).searchParams.get("request");
+    await expect(server.consent(request, ALICE as any, { context: { n: 1n } })).rejects.toThrow(/JSON-serialisable/);
+    await expect(server.consent(request, ALICE as any, { context: () => 1 })).rejects.toThrow(/JSON-serialisable/);
+    await expect(server.consent(request, ALICE as any, { context: "x".repeat(MCP_OAUTH_CONTEXT_MAX_BYTES) })).rejects.toThrow(
+      /at most 2048/,
+    );
+    // What JSON keeps is what comes back.
+    const consent = await server.consent(request, ALICE as any, { context: { at: new Date(0), gone: undefined } });
+    const body = consent!.form.fields.csrf.split(".")[1];
+    expect(JSON.parse(Buffer.from(body, "base64url").toString()).x).toEqual({ at: "1970-01-01T00:00:00.000Z" });
+  });
+
+  test("without a context nothing changes: the form, the stored rows, the principal and the grant", async () => {
+    for (const context of [undefined, null]) {
+      const rendered = await render({ context });
+      const { csrf } = rendered.consent!.form.fields;
+      expect(Object.keys(JSON.parse(Buffer.from(csrf.split(".")[1], "base64url").toString()))).toEqual(["t", "u", "exp"]);
+      const code = (await allow(rendered)).searchParams.get("code")!;
+      expect(Object.keys((await store.findCode(hashOf(code)))!)).not.toContain("context");
+      const tokens = await redeem(rendered, code);
+      expect(Object.keys((await store.findToken(hashOf(tokens.access_token)))!)).not.toContain("context");
+      const resolved = (await server.resolve(
+        new Request("https://shop.test/mcp", { method: "POST", headers: { Authorization: `Bearer ${tokens.access_token}` } }),
+      )) as any;
+      expect(Object.keys(resolved.principal).sort()).toEqual(["clientId", "id", "scopes", "user", "via"]);
+      const who = await (await mcp(tokens.access_token, "tools/call", { name: "whoami", arguments: {} })).json();
+      expect(Object.keys(JSON.parse(who.result.content[0].text).grant).sort()).toEqual(["clientId", "id", "scopes", "via"]);
+    }
+  });
+});
+
 describe("behind a proxy that rewrites Host", () => {
   // A tunnel run as `ngrok http 5192 --host-header=localhost:5192`: clients
   // address public.test, the app sees localhost:5192.
@@ -996,5 +1212,98 @@ describe("behind a proxy that rewrites Host", () => {
     for (const host of ["https://localhost:5192", "localhost/mcp", ""]) {
       await expect(appWith(oauth(), { hosts: [host] }).waitForBoot()).rejects.toThrow(/route.mcp.remote.hosts/);
     }
+  });
+});
+
+describe("behind a proxy route.domains trusts (#1484)", () => {
+  // One origin, two sites: the proxy forwards both shop.test and
+  // blog.shop.test to origin.internal, naming the public host in
+  // X-Forwarded-Host and proving itself with a secret.
+  const PROXY_SECRET = "proxy-secret-0123456789";
+  const domains = {
+    root: "shop.test",
+    groups: [{ subdomain: "blog" }],
+    trustProxy: { secret: { header: "x-proxy-secret", value: PROXY_SECRET } },
+  };
+  const behindProxy = appWith(oauth(), {}, domains);
+  // The workaround the issue describes: the origin host in `hosts`.
+  const withOriginHost = appWith(oauth(), { hosts: ["origin.internal"] }, domains);
+  const noProxy = appWith(oauth(), { hosts: ["origin.internal"] });
+
+  const viaOrigin = (
+    target: App,
+    path: string,
+    headers: Record<string, string>,
+    init: RequestInit = {},
+  ): Promise<unknown> =>
+    target.fetch(
+      new Request(`http://origin.internal${path}`, {
+        ...init,
+        headers: { "x-forwarded-for": `10.0.2.${ip}`, "x-forwarded-proto": "https", ...headers },
+      }),
+    );
+  const proven = (host: string) => ({ "x-forwarded-host": host, "x-proxy-secret": PROXY_SECRET });
+  const mcpPost = { method: "POST", body: "{}" };
+  const mcpHeaders = { "Content-Type": "application/json" };
+
+  test("the endpoint and its metadata answer on the public host the proxy vouches for", async () => {
+    const challenge = (await viaOrigin(behindProxy, "/mcp", { ...proven("shop.test"), ...mcpHeaders }, mcpPost)) as Response;
+    expect(challenge).toBeInstanceOf(Response);
+    expect(challenge.status).toBe(401);
+    expect(challenge.headers.get("www-authenticate")).toContain(
+      'resource_metadata="https://shop.test/.well-known/oauth-protected-resource/mcp"',
+    );
+    const metadata = (await viaOrigin(behindProxy, "/.well-known/oauth-authorization-server", proven("shop.test"))) as Response;
+    expect(metadata).toBeInstanceOf(Response);
+    expect(await metadata.json()).toMatchObject({ issuer: "https://shop.test" });
+    const resource = (await viaOrigin(behindProxy, "/.well-known/oauth-protected-resource/mcp", proven("shop.test"))) as Response;
+    expect(resource).toBeInstanceOf(Response);
+    expect(await resource.json()).toMatchObject({ resource: "https://shop.test/mcp" });
+  });
+
+  test("another site forwarded to the same origin gets none of it, even with the origin host in `hosts`", async () => {
+    for (const target of [behindProxy, withOriginHost]) {
+      for (const path of ["/mcp", "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/mcp"]) {
+        const init = path === "/mcp" ? mcpPost : {};
+        const res = await viaOrigin(target, path, { ...proven("blog.shop.test"), ...mcpHeaders }, init);
+        // The blog's own routes answer: a view, not the endpoint.
+        expect(res).not.toBeInstanceOf(Response);
+      }
+    }
+  });
+
+  test("a forwarded host without the proxy's secret is ignored", async () => {
+    for (const headers of [
+      { "x-forwarded-host": "shop.test" },
+      { "x-forwarded-host": "shop.test", "x-proxy-secret": "not-the-proxy-secret-00" },
+    ]) {
+      // Routed by its own host, origin.internal, which no domain group serves.
+      const res = (await viaOrigin(behindProxy, "/.well-known/oauth-authorization-server", headers)) as Response;
+      expect(res.status).toBe(404);
+      expect(await res.text()).toBe("Unknown host");
+      // With the origin host listed, the raw Host is what is matched: the
+      // spoofed header neither grants nor moves anything.
+      const raw = (await viaOrigin(withOriginHost, "/mcp", { ...headers, ...mcpHeaders }, mcpPost)) as Response;
+      expect(raw).toBeInstanceOf(Response);
+      expect(raw.status).toBe(401);
+    }
+  });
+
+  test("without a trusted proxy the raw Host is matched, as before", async () => {
+    // A forwarded host is never read: no `route.domains.trustProxy` vouches for it.
+    const listed = (await viaOrigin(noProxy, "/mcp", { "x-forwarded-host": "blog.shop.test", ...mcpHeaders }, mcpPost)) as Response;
+    expect(listed).toBeInstanceOf(Response);
+    expect(listed.status).toBe(401);
+    const spoofed = await noProxy.fetch(
+      new Request("http://elsewhere.internal/.well-known/oauth-authorization-server", {
+        headers: { "x-forwarded-host": "shop.test", "x-forwarded-for": `10.0.2.${ip}` },
+      }),
+    );
+    expect(spoofed).not.toBeInstanceOf(Response);
+    const direct = await noProxy.fetch(
+      new Request("https://shop.test/.well-known/oauth-authorization-server", { headers: { "x-forwarded-for": `10.0.2.${ip}` } }),
+    );
+    expect(direct).toBeInstanceOf(Response);
+    expect((direct as Response).status).toBe(200);
   });
 });

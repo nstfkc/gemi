@@ -137,6 +137,8 @@ export class PrismaMcpOAuthStore implements McpOAuthStore {
         redirectUri: code.redirectUri,
         codeChallenge: code.codeChallenge,
         expiresAt: new Date(code.expiresAt),
+        // Only when there is one: a table without the column works for an app that passes none.
+        ...(code.context != null ? { context: code.context } : {}),
       },
     });
   }
@@ -154,6 +156,7 @@ export class PrismaMcpOAuthStore implements McpOAuthStore {
       resource: row.resource,
       familyId: row.familyId,
       expiresAt: time(row.expiresAt),
+      ...(row.context != null ? { context: row.context } : {}),
     };
   }
 
@@ -168,6 +171,7 @@ export class PrismaMcpOAuthStore implements McpOAuthStore {
         resource: token.resource,
         familyId: token.familyId,
         expiresAt: new Date(token.expiresAt),
+        ...(token.context != null ? { context: token.context } : {}),
       },
     });
   }
@@ -184,6 +188,7 @@ export class PrismaMcpOAuthStore implements McpOAuthStore {
       resource: row.resource,
       familyId: row.familyId,
       expiresAt: time(row.expiresAt),
+      ...(row.context != null ? { context: row.context } : {}),
     };
   }
 

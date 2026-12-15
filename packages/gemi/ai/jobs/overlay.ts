@@ -144,7 +144,15 @@ function settledResult(
   outputSchemaFor: ((toolName: string) => Schema<any> | undefined) | undefined,
   modelOutputFor?: (toolName: string, output: unknown) => unknown,
 ): ToolResultPart {
-  const base = { type: "tool-result" as const, toolCallId: part.toolCallId, name: part.name };
+  // Who approved the call and how the thread held it (#1473) stay with the
+  // result: they are about the call, not about how its job ended.
+  const base = {
+    type: "tool-result" as const,
+    toolCallId: part.toolCallId,
+    name: part.name,
+    ...(part.approval ? { approval: part.approval } : {}),
+    ...(part.held ? { held: part.held } : {}),
+  };
   const ok = (output: unknown, job: AgentJobRef): ToolResultPart => {
     const modelOutput = modelOutputFor?.(String(part.name), output);
     return {
@@ -175,16 +183,20 @@ function settledResult(
     ...(record.usage ? { usage: record.usage } : {}),
   };
   if (record.state === "error") {
+    // A refusal's code rides on the stored error (#1474); the part carries it
+    // where a tool's own refusal does.
+    const { refusal, ...error } = record.error ?? {
+      code: "tool_error" as const,
+      message: `The background job for "${String(part.name)}" failed.`,
+      toolCallId: part.toolCallId,
+      retryable: true,
+    };
     return {
       ...base,
       status: "error",
       job,
-      error: record.error ?? {
-        code: "tool_error",
-        message: `The background job for "${String(part.name)}" failed.`,
-        toolCallId: part.toolCallId,
-        retryable: true,
-      },
+      error,
+      ...(refusal ? { refusal } : {}),
     };
   }
 

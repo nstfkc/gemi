@@ -11,7 +11,8 @@ import type { ProviderEvent } from "../AgentProvider";
 import { fakeProvider } from "../providers/fakeProvider";
 import { toolResultOutput } from "../providers/request";
 import type { Schema } from "../Schema";
-import { ToolError } from "../redact";
+import { ToolError, ToolRefusal } from "../redact";
+import { pendingCalls } from "../pendingCalls";
 import type { AgentMessage, ToolResultPart } from "../types";
 import { AgentJob, type AgentJobContext, AgentJobs, JobsRequireThreadError } from "./AgentJob";
 import { type AgentJobStore, MemoryAgentJobStore } from "./AgentJobStore";
@@ -290,6 +291,48 @@ describe("a tool that returns a job handle", () => {
     });
   });
 
+  test.each(["returned", "thrown"] as const)(
+    "a %s ToolRefusal settles as a refusal the model reads as one, tried once (#1474)",
+    async (how) => {
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      let attempts = 0;
+      body = async () => {
+        attempts++;
+        const refusal = new ToolRefusal("no_slots", "The page has no image slots.");
+        if (how === "thrown") throw refusal;
+        return refusal as any;
+      };
+      const { controller, provider, agentStore } = setup([
+        callTool("call_1", "render", { count: 1 }),
+        say("Started."),
+        say("Sorry."),
+      ]);
+      const { threadId } = await agentStore.createThread({});
+      await turn(controller, threadId, "go");
+      const [record] = await store.listForThread(threadId);
+      await until(async () => (await store.get(record!.id))?.state === "error");
+      expect((await store.get(record!.id))!.error).toMatchObject({
+        code: "tool_refused",
+        message: "The page has no image slots.",
+        retryable: false,
+        refusal: { code: "no_slots" },
+      });
+      expect(attempts).toBe(1);
+      expect(errors).not.toHaveBeenCalled();
+
+      await turn(controller, threadId, "and?");
+      const result = resultsOf(provider.calls[2]!.messages)[0]!;
+      expect(result).toMatchObject({
+        status: "error",
+        error: { code: "tool_refused", message: "The page has no image slots." },
+        refusal: { code: "no_slots" },
+      });
+      expect((result as any).error.refusal).toBeUndefined();
+      expect(toolResultOutput(result)).toMatch(/^The tool refused this call/);
+      expect(toolResultOutput(result)).toContain("Refusal (no_slots): The page has no image slots.");
+    },
+  );
+
   test("an output that does not match the tool's output schema is an error", async () => {
     body = async () => ({ made: "lots" }) as any;
     const { controller, provider, agentStore } = setup([
@@ -446,6 +489,26 @@ describe("settling", () => {
       expect(String(error.mock.calls[0]![0])).toMatch(/onSettled listener failed/);
     } finally {
       off();
+    }
+  });
+
+  test("a ToolRefusal given as the output or the error is a refusal, not an output (#1474)", async () => {
+    for (const outcome of [
+      { output: new ToolRefusal("gone", "The video was deleted at the provider.") },
+      { error: new ToolRefusal("gone", "The video was deleted at the provider.") },
+    ]) {
+      const record = await tracked();
+      expect(await AgentJobs.settle(record.id, outcome)).toBe(true);
+      const settled = (await store.get(record.id))!;
+      expect(settled.state).toBe("error");
+      expect(settled.output).toBeUndefined();
+      expect(settled.error).toEqual({
+        code: "tool_refused",
+        message: "The video was deleted at the provider.",
+        toolCallId: "call_1",
+        retryable: false,
+        refusal: { code: "gone" },
+      });
     }
   });
 
@@ -777,5 +840,63 @@ describe("the <jobs> block", () => {
     expect(() =>
       Agent.create({ name: "x", provider: fakeProvider(), jobs: { contextBlock: { max: 0 } } }),
     ).toThrow(/jobs.contextBlock.max/);
+  });
+});
+
+describe("a held call whose tool runs as a job (#1473)", () => {
+  test("keeps its approval and `held` record when the job settles, so pendingCalls still lists it", async () => {
+    let id = "";
+    const publish = AgentTool.create({
+      name: "publish",
+      description: "Publish, in the background, once approved",
+      inputSchema,
+      requiresApproval: true,
+      async: {},
+      async execute(_input, ctx) {
+        const handle = await ctx.jobs.track<{ url: string }>({});
+        id = handle.id;
+        return handle;
+      },
+    });
+    const { controller, agentStore } = setup(
+      [callTool("call_1", "publish", { count: 1 }), say("Publishing."), say("Done.")],
+      [publish],
+    );
+    const { threadId } = await agentStore.createThread({});
+    await turn(controller, threadId, "publish it");
+    const asked = (await controller.readThread(threadId))!;
+    const [call] = pendingCalls(asked);
+    expect(call).toMatchObject({ toolCallId: "call_1", kind: "approval", state: "open" });
+
+    await (
+      await controller.stream(
+        jsonRequest({
+          threadId,
+          turn: {
+            toolResults: [
+              { toolCallId: "call_1", signature: call!.pending![0]!.signature, approve: true },
+            ],
+          },
+        }),
+      )
+    ).text();
+    expect(pendingCalls((await controller.readThread(threadId))!)[0]).toMatchObject({
+      state: "answered",
+      result: { status: "running" },
+    });
+
+    expect(await AgentJobs.settle(id, { output: { url: "https://cdn/x" } })).toBe(true);
+    const settled = pendingCalls((await controller.readThread(threadId))!);
+    expect(settled).toHaveLength(1);
+    expect(settled[0]).toMatchObject({
+      kind: "approval",
+      state: "answered",
+      result: {
+        status: "ok",
+        output: { url: "https://cdn/x" },
+        approval: { approved: true },
+        held: { kind: "approval", state: "answered" },
+      },
+    });
   });
 });

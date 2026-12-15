@@ -6,6 +6,8 @@ import { appOrigin, configuredAppOrigin } from "../utils/appOrigin";
 import { apiUrl, matchApiUrl } from "../utils/apiUrl";
 import { applyParams } from "../utils/applyParams";
 import { domainUrl, type DomainTarget } from "../utils/domainUrl";
+import { isLoopbackHost, originFor } from "../utils/originFor";
+import { requestPublicOrigin } from "../auth/oauth/client";
 
 /** `UrlParser<T>` with every value a string, as a matched URL gives them. */
 type MatchedParams<T extends string> = { [K in keyof UrlParser<T>]: string };
@@ -70,6 +72,47 @@ export class Url {
       target,
       applyParams(String(key), args[0] ?? {}),
     );
+  }
+
+  /**
+   * The origin a link to `host` should have, e.g.
+   * `Url.originFor("acme.example.com", req)` is `https://acme.example.com`
+   * when `req` came in over https. `host` is a bare hostname, optionally with
+   * a port, which is kept.
+   *
+   * - A loopback host (`localhost`, `*.localhost`, `127.x.x.x`, `::1`) is
+   *   always `http`: nothing serves it TLS.
+   * - Any other host gets the scheme `request` was made over. A proxy's
+   *   `X-Forwarded-Proto` counts only when it is trusted —
+   *   `route.domains.trustProxyScheme`, or `trustProxy` with its secret
+   *   matching — so a client cannot turn a link to `http://`.
+   * - `request` defaults to the current request. Outside one — a job, an
+   *   email — the scheme is `Url.origin()`'s (`HOST_NAME`, else `APP_URL`).
+   *
+   * Throws when `host` is not a bare host, or when there is no request and no
+   * configured origin to take the scheme from.
+   */
+  static originFor(host: string, request?: Request | { rawRequest: Request }): string {
+    const raw =
+      request instanceof Request ? request : (request?.rawRequest ?? RequestContext.getStore()?.req?.rawRequest);
+    // Checks `host` first, so a bad one is named whatever the scheme.
+    const overHttp = originFor(host, "http");
+    if (isLoopbackHost(host)) {
+      return overHttp;
+    }
+    const from = raw ? requestPublicOrigin(raw, { trustedSchemeOnly: true }) : configuredAppOrigin();
+    if (!from) {
+      throw new Error("`Url.originFor` outside a request needs `HOST_NAME` (or `APP_URL`) for the scheme.");
+    }
+    return originFor(host, new URL(from).protocol === "https:" ? "https" : "http");
+  }
+
+  /**
+   * Whether `host` (a hostname, optionally with a port) is this machine:
+   * `localhost`, `*.localhost`, `127.x.x.x` or `::1`.
+   */
+  static isLoopback(host: string): boolean {
+    return isLoopbackHost(host);
   }
 
   /**

@@ -5,7 +5,7 @@ import { QueueManager } from "../../services/queue/QueueManager";
 import type { GeneratedAttachment, ToolGenerateImageParams, ToolEditImageParams } from "../Agent";
 import { generateWithin, type GenerateParams, type GenerateResult } from "../generate";
 import type { ImageInput, ImageModel } from "../ImageModel";
-import { redactError, ToolError } from "../redact";
+import { redactError, ToolError, ToolRefusal } from "../redact";
 import { addUsage, emptyUsage } from "../runtime";
 import type { Infer, Schema } from "../Schema";
 import {
@@ -682,6 +682,11 @@ async function settleOn(
   const record = await store.get(id);
   if (!record || record.state !== "running") return false;
   const usage = outcome.usage ? addUsage(record.usage ?? emptyUsage(), outcome.usage) : undefined;
+  // A job that answers a `ToolRefusal` declined (#1474): an error with the
+  // refusal's code, never an output (its message would not survive JSON).
+  if ("output" in outcome && outcome.output instanceof ToolRefusal) {
+    outcome = { error: outcome.output, ...(outcome.usage ? { usage: outcome.usage } : {}) };
+  }
   const won =
     "error" in outcome
       ? await store.transition(id, ["running"], {
@@ -702,9 +707,23 @@ async function settleOn(
 function jobError(
   record: Pick<AgentJobRecord, "toolCallId" | "toolName" | "job">,
   error: AgentJobOutcome extends infer O ? (O extends { error: infer E } ? E : never) : never,
-): AgentError {
+): NonNullable<AgentJobRecord["error"]> {
   if (typeof error === "string") {
     return { code: "tool_error", message: error, toolCallId: record.toolCallId, retryable: true };
+  }
+  if (error instanceof ToolRefusal) {
+    // A refusal, as the tool itself would have answered it (#1474): through
+    // the redactor like any `ToolError`, never logged, its code kept.
+    const raw: AgentError = {
+      code: "tool_refused",
+      message: error.message,
+      toolCallId: record.toolCallId,
+      retryable: false,
+    };
+    return {
+      ...redactError(raw, { source: "tool", toolName: record.toolName, cause: error }),
+      refusal: { code: error.code },
+    };
   }
   if (error instanceof Error) {
     const raw: AgentError = {
@@ -1075,6 +1094,12 @@ export abstract class AgentJob<Args = unknown, Output = unknown> extends Job {
     try {
       output = await body.call(this, envelope.args as Args, context);
     } catch (error) {
+      // A refusal is an answer, not a failure (#1474): settled at once, and
+      // not retried, since another attempt would only refuse again.
+      if (error instanceof ToolRefusal && !abort.signal.aborted) {
+        await settleOn(store, record.id, { error, usage: context.usage });
+        return undefined;
+      }
       await keepUsage(store, record.id, context.usage);
       // Cancelled or settled under it: the error is the abort, and retrying
       // would only meet a settled record.

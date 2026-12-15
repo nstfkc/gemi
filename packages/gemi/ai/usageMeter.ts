@@ -128,16 +128,19 @@ class Meter implements UsageMeter {
   readonly pricing: UsagePricing | undefined;
   /** Where an unpriced model is told for calls inside: a run's log. */
   readonly warn: CostWarn | undefined;
+  /** Hears each call recorded here: a run's `usageLimits.onModelCall` (#1477). */
+  readonly onCall: MeterCallListener | undefined;
   private usage: UsageType = emptyUsage();
   private cost = 0;
   private readonly byModel = new Map<string, UsageLine>();
   private readonly byLabel = new Map<string, UsageLine>();
   private readonly unpriced = new Set<string>();
 
-  constructor(parents: readonly Meter[], options: UsageMeterOptions & { warn?: CostWarn }) {
+  constructor(parents: readonly Meter[], options: InternalMeterOptions) {
     this.label = options.label;
     this.pricing = options.pricing;
     this.warn = options.warn;
+    this.onCall = options.onCall;
     this.stack = [...parents, this];
   }
 
@@ -158,6 +161,7 @@ class Meter implements UsageMeter {
     this.cost += cost ?? 0;
     bump(this.byModel, model, usage, cost ?? 0);
     if (label !== undefined) bump(this.byLabel, label, usage, cost ?? 0);
+    this.onCall?.(model, usage, cacheWriteFactor);
   }
 
   recordCost(label: string, cost: number) {
@@ -215,7 +219,7 @@ function openStack(): readonly Meter[] {
  * anything yet: an agent run opens its own with this, runs its loop in it
  * (`run`) and closes it when the loop settles. `Usage.meter` is the outside.
  */
-export function openMeter(options: UsageMeterOptions & { warn?: CostWarn } = {}): {
+export function openMeter(options: InternalMeterOptions = {}): {
   meter: UsageMeter;
   run: <T>(fn: () => T) => T;
   close: () => void;
@@ -423,6 +427,11 @@ export function priceUsage(
     1_000_000
   );
 }
+
+/** Told each model call a meter records, with the provider's cache-write factor. @internal */
+export type MeterCallListener = (model: string, usage: UsageType, cacheWriteFactor: number | undefined) => void;
+
+type InternalMeterOptions = UsageMeterOptions & { warn?: CostWarn; onCall?: MeterCallListener };
 
 /** What `measureUsage` measured. */
 export type MeasuredUsage<T> = {

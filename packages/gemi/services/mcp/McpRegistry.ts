@@ -8,7 +8,7 @@ import type { User } from "../../auth/types";
 import { userActedFor } from "./actingFor";
 import type { ProgressSink, ProgressUpdate } from "../../http/modelOriginated";
 import { safeFetch, type SafeFetchOptions } from "../../http/safeFetch";
-import { ToolError } from "../../ai/redact";
+import { ToolError, ToolRefusal } from "../../ai/redact";
 import { featureOn } from "../features/gate";
 import { s, type AnySchema, type JSONSchema, type Schema } from "../../ai/Schema";
 import type { RouteSource } from "../../http/ApiRouter";
@@ -83,6 +83,14 @@ export type McpRemotePrincipal = {
   scopes: readonly string[];
   /** The OAuth client the token was issued to, when there is one. */
   clientId?: string;
+  /**
+   * The app's own context for the grant, when it has one: what the OAuth
+   * consent page passed to `consent(request, user, { context })` (the tenant
+   * the user picked, say), JSON. Signed into the consent form and kept with
+   * the grant, so the client cannot set or change it. Also on
+   * `req.mcpGrant().context`.
+   */
+  context?: unknown;
 };
 
 /**
@@ -667,6 +675,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
                 id: caller.principal.id,
                 scopes: caller.principal.scopes,
                 ...(caller.principal.clientId ? { clientId: caller.principal.clientId } : {}),
+                ...(caller.principal.context != null ? { context: caller.principal.context } : {}),
               },
             },
           }
@@ -1194,7 +1203,12 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
           `McpRegistry: "${name}" is a native tool, which runs with the tool context of an agent call, and none was passed to execute().`,
         );
       }
-      return await drain(this.runNative(plan, { ...call, ctx }, ctx), report);
+      const output = await drain(this.runNative(plan, { ...call, ctx }, ctx), report);
+      // A returned refusal (#1474) is not an answer: thrown, so a caller that
+      // is an agent's tool records it as the refusal it is, and any other
+      // caller gets an error rather than a value that reads as success.
+      if (output instanceof ToolRefusal) throw output;
+      return output;
     }
 
     const remote = plan.meta.remote!;
@@ -1246,6 +1260,11 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       console.error(`[gemi/mcp] "${name}" failed for a remote caller:`, error);
       throw new McpToolError(`"${name}" failed on the server.`, 500);
     }
+
+    // A returned refusal (#1474) reaches the remote model as the tool's
+    // error, as a thrown one does, never as a result: its message is not
+    // enumerable, so serialised it would read as an empty success.
+    if (output instanceof ToolRefusal) throw new McpToolError(output.message);
 
     const failed = (why: string) => {
       console.error(`[gemi/mcp] "${name}" ${why}`);

@@ -168,6 +168,10 @@ export type AgentErrorCode =
    *  again. */
   | "content_filtered"
   | "tool_error"
+  /** A tool declined the call (#1474): it returned or threw a `ToolRefusal`.
+   *  On that call's `tool-result`, whose `refusal` carries the tool's own
+   *  code. The run carries on. */
+  | "tool_refused"
   | "invalid_tool_input"
   /** The model's structured answer did not match the `output` schema, or never
    *  finished — from `generate`, or from an agent's final turn. The message
@@ -542,6 +546,43 @@ export type ToolDenial = {
   approval: ToolApprovalRecord;
 };
 
+/**
+ * How a call the thread held for the client was settled (#1473), on its
+ * `ToolResultPart.held`. Written by the turn that settled it, so a stored
+ * thread says it rather than leaving it to be re-derived.
+ */
+export type HeldCallRecord = {
+  /** The pending call's `kind`, which its message's `pending` no longer lists. */
+  kind: "approval" | "question" | "client";
+  /**
+   * `answered`: the client answered it (a question's or client tool's output,
+   * or an approval approved). `refused`: the client refused an approval.
+   * `superseded`: a later turn went on without answering it, and the call was
+   * refused for that (`status: "denied"`, `cause: "refused"`). `rejected`: a
+   * turn answered it and the server did not accept the answer (a bad or
+   * expired signature, a rewritten input, an output that failed the tool's
+   * schema), and the call was refused for that, as before.
+   *
+   * For an approval whose tool's sub-agent asked a question of its own, the
+   * call is listed under the host tool's id with the question's `kind`.
+   */
+  state: "answered" | "refused" | "superseded" | "rejected";
+  /**
+   * The user message of the turn that settled it: the one that carried the
+   * answer, or the one that superseded the call. Absent for a turn of answers
+   * alone, which adds no message.
+   */
+  messageId?: string;
+  /**
+   * The turn that settled it (`AgentMessage.turn`): the settling message's
+   * own id, or for a turn of answers alone the turn it carried on, which is
+   * the turn that asked.
+   */
+  turn?: string;
+  /** When the server settled it, as an ISO 8601 string. */
+  at: string;
+};
+
 export type ToolResultPart<T extends ToolShapes = ToolShapes> = {
   [K in keyof T]: {
     type: "tool-result";
@@ -556,6 +597,19 @@ export type ToolResultPart<T extends ToolShapes = ToolShapes> = {
      * store) when it matters.
      */
     approval?: ToolApprovalRecord;
+    /**
+     * Set on the result of a call the thread held for the client (#1473): a
+     * call that was listed in its message's `pending` (an approval, a question
+     * or a client tool) and settled since. Says how it settled and which turn
+     * did it, so a reader does not have to work that out from the transcript.
+     * See `HeldCallRecord` and `pendingCalls`. Absent on every other result,
+     * and on results stored before gemi set it.
+     *
+     * In stateless mode it travels through the browser with the rest of the
+     * history, so it is the client's word: read it for display, and decide on
+     * the server from the server's own copy (`onToolResult`, the store).
+     */
+    held?: HeldCallRecord;
   } & (
     | {
         status: "ok";
@@ -573,7 +627,18 @@ export type ToolResultPart<T extends ToolShapes = ToolShapes> = {
         modelOutput?: unknown;
         job?: AgentJobRef;
       }
-    | { status: "error"; error: AgentError; job?: AgentJobRef }
+    | {
+        status: "error";
+        error: AgentError;
+        job?: AgentJobRef;
+        /**
+         * Set when the tool declined the call with a `ToolRefusal` (#1474):
+         * the tool's own `code`, for an app to branch on. `error.code` is
+         * then `"tool_refused"` and `error.message` the refusal's message,
+         * which the model reads as a refusal rather than a failure.
+         */
+        refusal?: { code: string };
+      }
     /**
      * The tool started a background job (it returned a `JobHandle`) and the
      * job has not settled yet (#461). Not a pause: the turn goes on and ends
