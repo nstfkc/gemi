@@ -276,19 +276,24 @@ export class DatabaseAgentStore implements AgentStore {
       `;
       // A row that isn't JSON (cut short by a crash, written by hand) is left
       // out rather than failing the whole thread (#1476); the controller
-      // leaves out what else it can't use.
+      // leaves out what else it can't use. A thread none of whose rows can be
+      // read is not one bad row but a store this code can't read (a driver
+      // handing back bytes it doesn't decode, a wrong column), and throws
+      // rather than reading as empty.
       const unreadable: string[] = [];
       const messages = rows.flatMap((row, at) => {
-        if (typeof row.message === "object" && row.message !== null) {
-          return [row.message as AgentMessage];
-        }
-        try {
-          return [JSON.parse(String(row.message)) as AgentMessage];
-        } catch {
+        const message = decodeRow(row.message);
+        if (message === undefined) {
           unreadable.push(`row #${at}: not JSON, left out`);
           return [];
         }
+        return [message];
       });
+      if (rows.length > 0 && messages.length === 0) {
+        throw new Error(
+          `[gemi/ai] Thread ${threadId}: none of its ${rows.length} message row(s) could be read as JSON; the store's message column may not hold what DatabaseAgentStore writes.`,
+        );
+      }
       if (unreadable.length > 0) warnThreadOnce(threadId, "has rows that aren't JSON", unreadable);
       return messages;
     });
@@ -878,4 +883,18 @@ export function addExpiryColumnStatements(dialect: Dialect, threadsTable: string
     `ALTER TABLE "${threadsTable}" ADD COLUMN "ttl_ms" BIGINT`,
     `CREATE INDEX IF NOT EXISTS "${threadsTable}_expires_at_idx" ON "${threadsTable}"("expires_at")`,
   ];
+}
+
+/** A stored message as the driver hands it back: JSON text, bytes of it, or an
+ *  object a JSON column already parsed. `undefined` for anything else. */
+export function decodeRow(value: unknown): AgentMessage | undefined {
+  try {
+    if (typeof value === "string") return JSON.parse(value) as AgentMessage;
+    if (value instanceof Uint8Array) return JSON.parse(new TextDecoder().decode(value)) as AgentMessage;
+    if (value instanceof ArrayBuffer) return JSON.parse(new TextDecoder().decode(new Uint8Array(value))) as AgentMessage;
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) return value as AgentMessage;
+  } catch {
+    // Not JSON.
+  }
+  return undefined;
 }

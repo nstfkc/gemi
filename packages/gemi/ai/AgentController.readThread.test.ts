@@ -10,7 +10,8 @@ import {
   MemoryLiveRuns,
 } from "./AgentController";
 import { fakeProvider } from "./providers/fakeProvider";
-import { repairThread } from "./store/repairThread";
+import { Log } from "../facades/Log";
+import { repairThread, warnedKeys, warnThreadOnce } from "./store/repairThread";
 import { settleInterrupted } from "./store/TurnJournal";
 import type { AgentMessage } from "./types";
 
@@ -136,32 +137,31 @@ describe("readThread on a thread it can't fully use", () => {
     expect(read[1]!.content).toEqual([{ type: "text", text: "Here it is" }]);
   });
 
-  test("a finished message with a tool call a crash left without a result gets an interrupted one", async () => {
-    spyWarn();
-    const { Chat, threadId } = setup([
-      user("m1", "Build it"),
-      {
-        id: "m2",
-        role: "assistant",
-        createdAt: at,
-        finishReason: "stop",
-        content: [
-          { type: "tool-call", toolCallId: "c1", name: "buildPage", input: {} },
-        ],
-      },
-    ]);
-    const read = (await new Chat().readThread(threadId))!;
-    expect(read[1]!.finishReason).toBe("stop");
-    expect(read[1]!.content).toEqual([
-      { type: "tool-call", toolCallId: "c1", name: "buildPage", input: {} },
-      {
-        type: "tool-result",
-        toolCallId: "c1",
-        name: "buildPage",
-        status: "denied",
-        cause: "interrupted",
-      },
-    ]);
+  test("a message finished as error keeps its calls that never ran, with no result claiming they may have", async () => {
+    // Agent.ts: a model call that fails after streaming a tool call finalizes
+    // the message `error` before the call runs. An `interrupted` result ("it
+    // may have run") would be false, and the next turn would store it.
+    const message = {
+      id: "m2",
+      role: "assistant",
+      createdAt: at,
+      finishReason: "error",
+      content: [{ type: "tool-call", toolCallId: "c1", name: "buildPage", input: {} }],
+    };
+    const { Chat, threadId } = setup([user("m1", "Build it"), message]);
+    expect((await new Chat().readThread(threadId))![1]).toEqual(message);
+  });
+
+  test("a finished stop message with an open call is read as stored too", async () => {
+    const message = {
+      id: "m2",
+      role: "assistant",
+      createdAt: at,
+      finishReason: "stop",
+      content: [{ type: "tool-call", toolCallId: "c1", name: "buildPage", input: {} }],
+    };
+    const { Chat, threadId } = setup([user("m1", "Build it"), message]);
+    expect((await new Chat().readThread(threadId))![1]).toEqual(message);
   });
 
   test("an awaiting-input message keeps its open call for the next turn", async () => {
@@ -214,37 +214,64 @@ describe("readThread on a thread it can't fully use", () => {
     ]);
   });
 
-  test("a thread that can't be settled is answered as stored, less what it can't use", async () => {
-    const warns = spyWarn();
-    const { threadId } = setup([]);
+  test("a run registry that can't be reached still throws, as it is not what the thread holds", async () => {
+    spyWarn();
     const store = new RawStore();
-    store.raw.set(threadId, [
+    store.raw.set("t1", [
       user("m1", "Hello"),
-      {
-        id: "m2",
-        role: "assistant",
-        createdAt: at,
-        runId: "run_x",
-        content: [{ type: "text", text: "Hi" }],
-      },
-      { id: "m3", role: 7, content: [] },
+      { id: "m2", role: "assistant", createdAt: at, runId: "run_x", content: [{ type: "text", text: "Hi" }] },
     ]);
+    const down = new Error("the run registry is down");
     class Chat extends AgentController {
       agent = Agent.create({ name: "chat", provider: fakeProvider() }) as any;
       liveRuns = new MemoryLiveRuns();
       store = store;
       protected isRunLive(): boolean {
-        throw new Error("the run registry is down");
+        throw down;
       }
     }
+    await expect(new Chat().readThread("t1")).rejects.toBe(down);
+  });
+
+  test("a tool call whose nested sub-run isn't a list keeps the call and loses the nested field", async () => {
+    const warns = spyWarn();
+    const { Chat, threadId } = setup([
+      user("m1", "Research"),
+      {
+        id: "m2",
+        role: "assistant",
+        createdAt: at,
+        runId: "run_dead",
+        content: [
+          { type: "tool-call", toolCallId: "c1", name: "research", input: {}, nested: "oops" },
+          {
+            type: "tool-call",
+            toolCallId: "c2",
+            name: "research",
+            input: {},
+            nested: [
+              { runId: "r1", agent: "sub", messages: "oops" },
+              {
+                runId: "r2",
+                agent: "sub",
+                messages: [
+                  { id: "n1", role: "assistant", createdAt: at, content: [{ type: "text", text: "half" }, { type: "gif" }] },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ]);
     const read = (await new Chat().readThread(threadId))!;
-    expect(read.map((m) => m.id)).toEqual(["m1", "m2"]);
-    expect(read[1]!.finishReason).toBeUndefined();
-    expect(
-      warns.mock.calls.some(([line]) =>
-        String(line).includes("couldn't be settled"),
-      ),
-    ).toBe(true);
+    expect(read[1]!.finishReason).toBe("interrupted");
+    const calls = read[1]!.content.filter((part) => part.type === "tool-call") as any[];
+    expect(calls[0]).toEqual({ type: "tool-call", toolCallId: "c1", name: "research", input: {} });
+    expect(calls[1].nested).toHaveLength(1);
+    expect(calls[1].nested[0].runId).toBe("r2");
+    expect(calls[1].nested[0].finishReason).toBe("interrupted");
+    expect(calls[1].nested[0].messages[0].content).toEqual([{ type: "text", text: "half" }]);
+    expect(warns).toHaveBeenCalledTimes(1);
   });
 
   test("the same fault is logged once, not on every read", async () => {
@@ -328,6 +355,84 @@ describe("a turn on a thread it can't fully use", () => {
   });
 });
 
+describe("a turn writes back what it settled, not what repair left out", () => {
+  function jsonRequest(body: unknown) {
+    const raw = new Request("http://localhost/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return new HttpRequest(raw, {}, "api", "/chat");
+  }
+
+  test("a dead message with a part this version doesn't know keeps that part in the store", async () => {
+    spyWarn();
+    const provider = fakeProvider([
+      { type: "text-delta", delta: "ok" },
+      { type: "finish", reason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+    ]);
+    const store = new MemoryAgentStore();
+    const { threadId } = await store.createThread({});
+    const dead = {
+      id: "m2",
+      role: "assistant",
+      createdAt: at,
+      runId: "run_dead",
+      content: [
+        { type: "text", text: "Working" },
+        { type: "citation", source: "a later version wrote this" },
+      ],
+    } as unknown as AgentMessage;
+    const sound = { id: "m3", role: "assistant", createdAt: at, runId: "run_dead2", content: [{ type: "text", text: "Also" }] } as AgentMessage;
+    await store.appendMessages(threadId, [user("m1", "Go"), dead, sound]);
+    class Chat extends AgentController {
+      agent = Agent.create({ name: "chat", provider }) as any;
+      liveRuns = new MemoryLiveRuns();
+      store = store;
+    }
+    const response = await new Chat().stream(jsonRequest({ threadId, text: "again" }));
+    expect(response.status).toBe(200);
+    await response.text();
+
+    // The model read it without the unknown part, closed.
+    const seen = provider.calls[0]!.messages.find((m) => m.id === "m2")!;
+    expect(seen.content.map((part) => part.type)).toEqual(["text"]);
+    // The store kept the part; only the sound message was written back settled.
+    const stored = (await store.loadThread(threadId))!;
+    const m2 = stored.find((m) => m.id === "m2")! as any;
+    expect(m2.content.map((part: { type: string }) => part.type)).toEqual(["text", "citation"]);
+    expect(stored.find((m) => m.id === "m3")!.finishReason).toBe("interrupted");
+  });
+});
+
+describe("warnThreadOnce", () => {
+  test("logs through the app's logger when there is one", () => {
+    const warning = vi.spyOn(Log, "warning").mockImplementation(() => {});
+    const warns = spyWarn();
+    try {
+      warnThreadOnce("t-log", "left out what it can't use", ["message m1: no id, left out"]);
+      expect(warning).toHaveBeenCalledWith("[gemi/ai] Thread t-log: left out what it can't use", {
+        threadId: "t-log",
+        details: ["message m1: no id, left out"],
+      });
+      if (process.env.NODE_ENV !== "development") expect(warns).not.toHaveBeenCalled();
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  test("keys a fault by a short hash of its details, however many there are", () => {
+    spyWarn();
+    const details = Array.from({ length: 5000 }, (_, i) => `message m${i}: no id, left out`);
+    warnThreadOnce("t-big", "left out what it can't use", details);
+    const key = [...warnedKeys()].find((k) => k.startsWith("t-big\u0000"))!;
+    expect(key.length).toBeLessThan(100);
+    // The same details again are the same key: logged once.
+    warnThreadOnce("t-big", "left out what it can't use", [...details]);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("repairThread", () => {
   test("hands a sound thread back as the same objects", () => {
     const thread = [user("m1", "Hello"), answer("m2", "Hi")];
@@ -385,7 +490,7 @@ describe("settleInterrupted", () => {
         id: "m2",
         role: "assistant",
         createdAt: at,
-        finishReason: "stop",
+        runId: "run_dead",
         content: [
           { type: "tool-call", toolCallId: "c1", name: "b", input: {} },
         ],

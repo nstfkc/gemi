@@ -17,6 +17,7 @@ import type { AgentMessage } from "../types";
 import {
   createAgentStoreTableStatements,
   DatabaseAgentStore,
+  decodeRow,
   type DatabaseAgentStoreOptions,
 } from "./DatabaseAgentStore";
 
@@ -188,6 +189,17 @@ for (const backend of backends) {
       } finally {
         warn.mockRestore();
       }
+    });
+
+    test("a thread none of whose rows can be read throws rather than reading as empty (#1476)", async () => {
+      const { threadId } = await store.createThread({});
+      await store.appendMessages(threadId, [message("u1", "user", "hi"), message("a1", "assistant", "yo")]);
+      const table =
+        db.dialect === "mysql" || db.dialect === "mariadb"
+          ? `\`${store.messagesTable}\``
+          : `"${store.messagesTable}"`;
+      await db.connect().unsafe(`UPDATE ${table} SET message = 'not json'`);
+      await expect(store.loadThread(threadId)).rejects.toThrow(/none of its 2 message row\(s\) could be read/);
     });
 
     test("upserts by id, in place, however many times a message is written", async () => {
@@ -827,3 +839,20 @@ for (const backend of backends) {
     });
   });
 }
+
+describe("decodeRow (#1476)", () => {
+  const stored = { id: "m1", role: "user", content: [{ type: "text", text: "hi" }] };
+  test("reads JSON text, bytes of it, and an already parsed object", () => {
+    const bytes = new TextEncoder().encode(JSON.stringify(stored));
+    expect(decodeRow(JSON.stringify(stored))).toEqual(stored);
+    expect(decodeRow(bytes)).toEqual(stored);
+    expect(decodeRow(bytes.buffer)).toEqual(stored);
+    expect(decodeRow(stored)).toEqual(stored);
+  });
+  test("is undefined for what isn't a message", () => {
+    expect(decodeRow("{cut")).toBeUndefined();
+    expect(decodeRow(new TextEncoder().encode("{cut"))).toBeUndefined();
+    expect(decodeRow(null)).toBeUndefined();
+    expect(decodeRow(42)).toBeUndefined();
+  });
+});

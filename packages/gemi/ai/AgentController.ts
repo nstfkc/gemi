@@ -4913,8 +4913,8 @@ export abstract class AgentController<
    * this version can't use (no role, an unknown part type, a malformed part)
    * is left out, a tool call a crash left without its result gets an
    * `interrupted` one, and a thread that can't be settled is answered as
-   * stored; each is logged once (`console.warn`). A store that can't be
-   * reached still throws.
+   * stored; each is logged once (`Log.warning`). A store or run registry
+   * (`isRunLive`) that can't be reached still throws.
    *
    * Typed by the controller's agent (#1100), as `useChat`'s `initialMessages`
    * for the route is, so the result goes there with no cast. A controller that
@@ -4935,10 +4935,14 @@ export abstract class AgentController<
     // thread must not fail because one message in it can't be used. What
     // can't be is left out by `settleThread`, and a thread that can't be
     // settled at all is answered as stored, less those messages.
+    // A run registry that can't be reached (`isRunLive` throwing) is not
+    // something the thread holds: that still throws, as a store that can't be
+    // reached does, rather than every live run reading as interrupted.
     let messages: AgentMessage[];
     try {
       messages = (await this.settleThread(threadId, history, { write: false })).messages;
     } catch (err) {
+      if (isInfraFailure(err)) throw unwrapInfraFailure(err);
       warnThreadOnce(threadId, "couldn't be settled; answered as stored", [
         err instanceof Error ? `${err.name}: ${err.message}` : String(err),
       ]);
@@ -4972,11 +4976,21 @@ export abstract class AgentController<
     history: AgentMessage[],
     { write }: { write: boolean },
   ): Promise<{ messages: AgentMessage[]; jobs: AgentJobRecord[] }> {
-    const isLive = (runId: string) => this.isRunLive(runId, threadId);
+    // A failure to ask is marked, so `readThread` tells it from a fault in
+    // the thread and lets it through (#1476).
+    const isLive = async (runId: string) => {
+      try {
+        return await this.isRunLive(runId, threadId);
+      } catch (err) {
+        throw markInfraFailure(err);
+      }
+    };
     // What the store holds that this version can't use is left out first
     // (#1476), so a message of an older shape or an unknown part neither
     // fails the read nor reaches the provider. Not written back: the store
-    // keeps what it had.
+    // keeps what it had, and a message repair changed is left out of the
+    // settled ones written below, so its dropped parts are not lost for good
+    // (a newer version that wrote them can still read them after a rollback).
     const repaired = repairThread(history);
     if (repaired.repairs.length > 0) {
       warnThreadOnce(threadId, "left out what it can't use", repaired.repairs);
@@ -5018,6 +5032,7 @@ export abstract class AgentController<
       }
     }
 
+    for (const id of repaired.altered) settled.delete(id);
     if (write && settled.size > 0) {
       try {
         await this.store.appendMessages(threadId, [...settled.values()]);
@@ -6237,4 +6252,31 @@ function noLiveRun(threadId: string, empty = false): Response {
     code: "no_live_run",
     message: `No run in progress for thread ${threadId} in this process.`,
   });
+}
+
+/**
+ * `isRunLive` failing: the run registry (a relay, Redis) can't be reached.
+ * Marked so `readThread` lets it through instead of answering the thread as
+ * stored, and unwrapped there, so the caller sees what was thrown.
+ */
+const INFRA = Symbol("gemi.ai.infraFailure");
+type InfraFailure = { [INFRA]: unknown };
+function markInfraFailure(err: unknown): unknown {
+  if (typeof err === "object" && err !== null) {
+    try {
+      Object.defineProperty(err, INFRA, { value: err, configurable: true });
+      return err;
+    } catch {
+      // A frozen error: wrapped below instead.
+    }
+  }
+  const wrapped = new Error(String(err)) as Error & InfraFailure;
+  (wrapped as unknown as InfraFailure)[INFRA] = err;
+  return wrapped;
+}
+function isInfraFailure(err: unknown): err is InfraFailure {
+  return typeof err === "object" && err !== null && INFRA in err;
+}
+function unwrapInfraFailure(err: InfraFailure): unknown {
+  return err[INFRA];
 }

@@ -194,9 +194,11 @@ function snapshot(message: AgentMessage): AgentMessage {
  *   which would otherwise draw a cursor of its own;
  * - a partial `output` part left out: an answer object cut off mid-stream.
  *
- * A finished message (other than `awaiting-input`) with a tool call that has no
- * result anywhere, which a crash between the two writes leaves (#1476), gets
- * the same `denied` result and keeps its own `finishReason`.
+ * A finished message is left as it is, open calls and all. Some finishes leave
+ * calls that never ran on purpose (`awaiting-input` for the next turn to
+ * answer, `error` when the model call failed before its tools ran), and an
+ * `interrupted` result would tell the model they may have run, which is false.
+ * The next turn closes such calls the way it always has.
  *
  * `settled` is the messages that changed, for the caller to write back. Running
  * this again on its own output changes nothing, which is what makes it safe to
@@ -221,23 +223,7 @@ export async function settleInterrupted(
 
   for (let at = 0; at < out.length; at++) {
     const message = out[at]!;
-    if (message.role !== "assistant") continue;
-
-    if (message.finishReason !== undefined) {
-      // A finished message closes after its tools have run, so every call in
-      // it has a result, except one whose result a crash kept from the store
-      // (#1476). `awaiting-input` is the one finish that leaves calls open on
-      // purpose: the next turn answers them.
-      if (message.finishReason === "awaiting-input") continue;
-      if (!message.content.some((part) => part.type === "tool-call")) continue;
-      const open = openCalls(message, resolvedIds());
-      if (open.length === 0) continue;
-      const closed: AgentMessage = { ...message, content: [...message.content, ...open] };
-      out[at] = closed;
-      settled.push(closed);
-      continue;
-    }
-
+    if (message.role !== "assistant" || message.finishReason !== undefined) continue;
     if (message.runId && (await isLive(message.runId))) continue;
 
     const content = message.content.flatMap((part): AgentMessage["content"] => {
