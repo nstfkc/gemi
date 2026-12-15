@@ -61,8 +61,12 @@ export type AgentJobRecord = {
   state: AgentJobState;
   /** The settled output, on `ok`. */
   output?: unknown;
-  /** Why it failed, on `error`. Already redacted: this is what the model reads. */
-  error?: AgentError;
+  /**
+   * Why it failed, on `error`. Already redacted: this is what the model reads.
+   * `refusal` is set when the job declined with a `ToolRefusal` (#1474): the
+   * tool's own code, carried to the call's `tool-result`.
+   */
+  error?: AgentError & { refusal?: { code: string } };
   /** What the job spent on model and image calls. Counted on the turn that started it. */
   usage?: Usage;
   /**

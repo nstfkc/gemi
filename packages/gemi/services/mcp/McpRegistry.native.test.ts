@@ -7,7 +7,7 @@ import { createElement } from "react";
 import { Agent, AgentTool, ToolNamespace, type AgentStreamEvent } from "../../ai/Agent";
 import type { ProviderEvent } from "../../ai/AgentProvider";
 import { fakeProvider } from "../../ai/providers/fakeProvider";
-import { ToolError } from "../../ai/redact";
+import { ToolError, ToolRefusal } from "../../ai/redact";
 import { s } from "../../ai/Schema";
 import type { AgentMessage } from "../../ai/types";
 import { App } from "../../app/App";
@@ -430,6 +430,15 @@ describe("for an agent in this server", () => {
     ]);
   });
 
+  test("a returned ToolRefusal is thrown as it is to a local caller, never answered as an output (#1474)", async () => {
+    behave = async () => new ToolRefusal("locked", "That page is locked.");
+    await app.waitForBoot();
+    const req = new HttpRequest(new Request("http://gemi.dev/api/agent", { headers: alice }));
+    const call = resolve(McpRegistry).execute({ kind: "local", req }, "misc", {}, { context: {} } as any);
+    await expect(call).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(call).rejects.toMatchObject({ code: "locked", message: "That page is locked." });
+  });
+
   test("execute without a tool context is the caller's mistake", async () => {
     await app.waitForBoot();
     const req = new HttpRequest(new Request("http://gemi.dev/api/agent", { headers: alice }));
@@ -522,6 +531,23 @@ describe("for a remote caller", () => {
     expect(failed).toBeInstanceOf(McpToolError);
     expect(failed.message).toBe('"misc" failed on the server.');
     expect(console.error).toHaveBeenCalled();
+  });
+
+  test("a ToolRefusal, returned or thrown, reaches the remote model as the tool's error (#1474)", async () => {
+    const run = () =>
+      asRemote((caller, registry) => registry.execute(caller, "misc", {}, undefined, { approved: true }));
+    behave = async () => new ToolRefusal("locked", "That page is locked.");
+    const returned = await run().catch((error) => error);
+    expect(returned).toBeInstanceOf(McpToolError);
+    expect(returned.message).toBe("That page is locked.");
+
+    behave = async () => {
+      throw new ToolRefusal("locked", "That page is locked.");
+    };
+    const thrown = await run().catch((error) => error);
+    expect(thrown).toBeInstanceOf(McpToolError);
+    expect(thrown.message).toBe("That page is locked.");
+    expect(console.error).not.toHaveBeenCalled();
   });
 
   test("what a remote call has none of throws a sentence the model reads", async () => {
