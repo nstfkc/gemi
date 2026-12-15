@@ -158,6 +158,9 @@ export {
 export {
   McpOAuthServer,
   type McpConsent,
+  type McpConsentOptions,
+  type McpOAuthClientInfo,
+  MCP_OAUTH_CONTEXT_MAX_BYTES,
   type McpOAuthServerOptions,
 } from "./mcp/http/oauth/McpOAuthServer";
 export {

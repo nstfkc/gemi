@@ -1,3 +1,28 @@
+# Unreleased
+
+## MCP OAuth: an app context from the consent page to the grant (#1485)
+
+`mcpOAuth.consent(request, user, { context })` signs an app-owned, JSON
+context into the consent form's `csrf` field. When the user allows, it is
+stored on the code and every token of the grant, refreshed ones included, and
+tools read it as `principal.context` and `req.mcpGrant()?.context`. A new
+`acceptContext(context, user, client)` option is asked when the page is
+rendered and again when the user allows. If it answers `false` at the allow,
+no code is issued. See
+[An app context for the grant](docs/mcp.md#an-app-context-for-the-grant).
+
+Nothing changes for an app that passes no context and sets no `acceptContext`.
+
+- **`PrismaMcpOAuthStore`**: before you pass a context, add
+  `context Json?` to `McpOAuthCredential` and migrate. Without a context the
+  store never writes the column, so existing tables keep working.
+- **Your own `McpOAuthStore`**: `McpOAuthCode` and `McpOAuthToken` have a new
+  optional `context?: unknown`. Store it as given (a JSON column) and return
+  it from `findCode` / `findToken`. A store that ignores it type-checks and
+  works for apps that pass none, but it loses the context of apps that do.
+- `McpConsent["client"]` is now the exported `McpOAuthClientInfo` type, with
+  the same shape.
+
 # 0.260.0
 
 ## McpEndpoint: `resources/templates/list`, and a resource's `_meta` per request (#1455)

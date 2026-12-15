@@ -52,6 +52,11 @@ export type McpGrant = {
   readonly id: string;
   readonly scopes: readonly string[];
   readonly clientId?: string;
+  /**
+   * The app's context for the grant, from the OAuth consent page (see
+   * `McpConsentOptions.context`): JSON, frozen. Absent when there is none.
+   */
+  readonly context?: unknown;
 };
 
 /**
@@ -68,7 +73,15 @@ export function markModelOriginated(
 ) {
   dispatched.set(req, {
     clientAddress,
-    ...(grant ? { grant: Object.freeze({ ...grant, scopes: Object.freeze([...grant.scopes]) }) } : {}),
+    ...(grant
+      ? {
+          grant: Object.freeze({
+            ...grant,
+            scopes: Object.freeze([...grant.scopes]),
+            ...(grant.context != null ? { context: deepFreeze(structuredClone(grant.context)) } : {}),
+          }),
+        }
+      : {}),
     ...(progress ? { progress } : {}),
   });
 }
@@ -105,4 +118,13 @@ export function isModelOriginated(req: Request): boolean {
  */
 export function dispatchedClientAddress(req: Request): string | undefined {
   return dispatched.get(req)?.clientAddress;
+}
+
+/** A JSON value, frozen all the way down: one route cannot change what the next sees. */
+function deepFreeze<T>(value: T): T {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) deepFreeze(child);
+  }
+  return value;
 }
