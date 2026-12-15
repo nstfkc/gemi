@@ -7309,7 +7309,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         // showed is flushed either, for the same reason: the call has not
         // settled, so the file waits for the turn where it does.
         if (result !== "open") {
-          this.attachToHistory(target, result);
+          this.attachToHistory(target, this.withHeld(target, result, opening?.id));
           await this.settleShown(answer.toolCallId);
         }
       }
@@ -7318,7 +7318,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         const entry = open.find((item) => item.call.toolCallId === host)!;
         const result = await this.reenter(entry, answers, escalated);
         if (result) {
-          this.attachToHistory(entry, result);
+          this.attachToHistory(entry, this.withHeld(entry, result, opening?.id));
           // The turn a re-entered tool finally settles on is the turn its files
           // are shown, however many turns ago it stored them.
           await this.settleShown(host);
@@ -7378,13 +7378,21 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
         // sub-agent asked a question and did not get an answer is refused here
         // like any other: the sub-run is abandoned with its transcript intact,
         // and the call gets a result rather than dangling into the next turn.
-        this.attachToHistory(entry, {
-          type: "tool-result",
-          toolCallId: entry.call.toolCallId,
-          name: entry.call.name,
-          status: "denied",
-          cause: "refused",
-        });
+        this.attachToHistory(
+          entry,
+          this.withHeld(
+            entry,
+            {
+              type: "tool-result",
+              toolCallId: entry.call.toolCallId,
+              name: entry.call.name,
+              status: "denied",
+              cause: "refused",
+            },
+            opening?.id,
+            named.has(entry.call.toolCallId) ? "rejected" : "superseded",
+          ),
+        );
       }
 
       if (this.depth === 0) this.restatePending(settled, escalated);
@@ -7657,6 +7665,41 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       else delete message.pending;
       this.unreported.add(message);
     }
+  }
+
+  /**
+   * `result` with its `held` record (#1473), when the call it settles was held
+   * for the client: listed in its message's `pending`, directly or as the host
+   * of a sub-agent's question. Only top-level messages carry `pending`, so a
+   * sub-run's results are left as they are.
+   *
+   * `messageId` is the settling turn's own message. `refusal` is set for the
+   * refusal a call gets when the turn did not answer it: `superseded` when
+   * the turn went on without it, `rejected` when it named the call and the
+   * answer failed verification.
+   */
+  private withHeld(
+    entry: { message: AgentMessage; call: ToolCallPart },
+    result: ToolResultPart,
+    messageId: string | undefined,
+    refusal?: "superseded" | "rejected",
+  ): ToolResultPart {
+    const held = entry.message.pending?.find(
+      (call) => (call.path?.[0] ?? call.toolCallId) === entry.call.toolCallId,
+    );
+    if (!held) return result;
+    const state =
+      refusal ?? (result.approval?.approved === false ? "refused" : "answered");
+    return {
+      ...result,
+      held: {
+        kind: held.kind,
+        state,
+        ...(messageId ? { messageId } : {}),
+        ...(this.turn?.id ? { turn: this.turn.id } : {}),
+        at: new Date().toISOString(),
+      },
+    };
   }
 
   /** Tool calls in the history with no result anywhere after them. */

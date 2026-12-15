@@ -78,6 +78,7 @@ export type {
   TextPart,
   ToolCallPart,
   ToolApprovalRecord,
+  HeldCallRecord,
   ToolDenial,
   ToolArgumentsTooLong,
   ProviderErrorDetail,
@@ -87,6 +88,10 @@ export type {
   ToolShape,
   ToolShapes,
 } from "./types";
+// Every call a thread held for the client, with its state (#1473). A pure
+// read of stored messages, also exported from `gemi/ai/client`.
+export { pendingCalls } from "./pendingCalls";
+export type { PendingCallsOptions, ThreadPendingCall } from "./pendingCalls";
 // The JSON form of a type, as the browser receives it (#1107).
 export type { Jsonify } from "../utils/jsonify";
 
