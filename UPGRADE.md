@@ -6,15 +6,21 @@
 the thread holds. What this version can't use is left out: a message with no
 id or a role other than `system`/`user`/`assistant`, a part of an unknown type
 or missing what makes it usable (a `text` part with no text, a `tool-call`
-with no id or name), and a message left with no usable part. Content stored as
-a plain string is kept as one text part. A finished message (not
-`awaiting-input`) with a tool call a crash left without its result gets a
-`denied` result with cause `"interrupted"`, as an unfinished one already did,
-and a partial `output` part in an interrupted message is dropped. A thread
-that can't be settled at all is answered as stored, less those messages.
-`DatabaseAgentStore.loadThread` leaves out a row that isn't JSON. Each repair
-is logged once per process with `console.warn` (`[gemi/ai] Thread <id>: ...`);
-nothing is written back. A store that can't be reached still throws.
+with no id or name), a sub-run under a tool call that isn't a run with a list
+of messages, and a message left with no usable part. Content stored as a plain
+string is kept as one text part. A partial `output` part in a message a dead
+run left unfinished is dropped when that message is closed as `interrupted`.
+A finished message is left as stored, open tool calls included (an `error`
+message's calls never ran; the next turn closes them as before).
+
+None of that is written back: the store keeps what it had, and a turn does not
+rewrite a message it repaired. `DatabaseAgentStore.loadThread` leaves out a
+row that isn't JSON (and now also reads a message the driver hands back as
+bytes); a thread none of whose rows can be read throws instead of reading as
+empty. Each repair is logged once per process through the app's logger
+(`Log.warning`, `[gemi/ai] Thread <id>: ...`), or `console.warn` outside an
+application. A store or run registry (`isRunLive`) that can't be reached still
+throws.
 
 Apps that wrapped `readThread` to survive broken threads can drop the wrapper.
 
