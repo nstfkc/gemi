@@ -56,6 +56,37 @@ describe("PrismaMcpOAuthStore", () => {
     expect(await store.findClient("nope")).toBeNull();
   });
 
+  test("a grant's app context goes in the context column, and only when there is one (#1485)", async () => {
+    const models = memoryOAuthModels();
+    const store = new PrismaMcpOAuthStore(models);
+    const code = {
+      hash: "code_ctx",
+      clientId: "client_a",
+      userId: "1",
+      redirectUri: "https://claude.example/cb",
+      codeChallenge: "c".repeat(43),
+      scopes: ["support:read"],
+      resource: "https://shop.test/mcp",
+      familyId: "fam_ctx",
+      expiresAt: Date.now() + HOUR,
+    };
+    await store.saveCode({ ...code, context: { tenant: "t_1" } });
+    await store.saveToken(token({ hash: "tok_ctx", familyId: "fam_ctx", context: { tenant: "t_1" } }));
+    expect((await store.findCode("code_ctx"))?.context).toEqual({ tenant: "t_1" });
+    expect((await store.findToken("tok_ctx"))?.context).toEqual({ tenant: "t_1" });
+
+    // Without one, no context is written: a table that predates the column keeps working.
+    await store.saveCode({ ...code, hash: "code_plain", familyId: "fam_plain" });
+    await store.saveToken(token({ hash: "tok_plain", familyId: "fam_plain" }));
+    expect("context" in models.credentials.rows.get("code_plain")!).toBe(false);
+    expect("context" in models.credentials.rows.get("tok_plain")!).toBe(false);
+    expect("context" in (await store.findCode("code_plain"))!).toBe(false);
+    expect("context" in (await store.findToken("tok_plain"))!).toBe(false);
+    // A nullable column read back as null is no context.
+    models.credentials.rows.get("tok_plain")!.context = null;
+    expect("context" in (await store.findToken("tok_plain"))!).toBe(false);
+  });
+
   test("lists read from a Json column are arrays of strings", async () => {
     const models = memoryOAuthModels();
     const store = new PrismaMcpOAuthStore(models);

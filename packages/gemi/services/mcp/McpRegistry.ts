@@ -83,6 +83,14 @@ export type McpRemotePrincipal = {
   scopes: readonly string[];
   /** The OAuth client the token was issued to, when there is one. */
   clientId?: string;
+  /**
+   * The app's own context for the grant, when it has one: what the OAuth
+   * consent page passed to `consent(request, user, { context })` (the tenant
+   * the user picked, say), JSON. Signed into the consent form and kept with
+   * the grant, so the client cannot set or change it. Also on
+   * `req.mcpGrant().context`.
+   */
+  context?: unknown;
 };
 
 /**
@@ -667,6 +675,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
                 id: caller.principal.id,
                 scopes: caller.principal.scopes,
                 ...(caller.principal.clientId ? { clientId: caller.principal.clientId } : {}),
+                ...(caller.principal.context != null ? { context: caller.principal.context } : {}),
               },
             },
           }
