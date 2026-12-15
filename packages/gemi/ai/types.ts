@@ -542,6 +542,31 @@ export type ToolDenial = {
   approval: ToolApprovalRecord;
 };
 
+/**
+ * How a call the thread held for the client was settled (#1473), on its
+ * `ToolResultPart.held`. Written by the turn that settled it, so a stored
+ * thread says it rather than leaving it to be re-derived.
+ */
+export type HeldCallRecord = {
+  /** The pending call's `kind`, which its message's `pending` no longer lists. */
+  kind: "approval" | "question" | "client";
+  /**
+   * `answered`: the client answered it (a question's or client tool's output,
+   * or an approval approved). `refused`: the client refused an approval.
+   * `superseded`: a later turn went on without answering it, and the call was
+   * refused for that (`status: "denied"`, `cause: "refused"`).
+   */
+  state: "answered" | "refused" | "superseded";
+  /**
+   * The user message of the turn that settled it: the one that carried the
+   * answer, or the one that superseded the call. Absent for a turn of answers
+   * alone, which adds no message.
+   */
+  messageId?: string;
+  /** When the server settled it, as an ISO 8601 string. */
+  at: string;
+};
+
 export type ToolResultPart<T extends ToolShapes = ToolShapes> = {
   [K in keyof T]: {
     type: "tool-result";
@@ -556,6 +581,15 @@ export type ToolResultPart<T extends ToolShapes = ToolShapes> = {
      * store) when it matters.
      */
     approval?: ToolApprovalRecord;
+    /**
+     * Set on the result of a call the thread held for the client (#1473): a
+     * call that was listed in its message's `pending` (an approval, a question
+     * or a client tool) and settled since. Says how it settled and which turn
+     * did it, so a reader does not have to work that out from the transcript.
+     * See `HeldCallRecord` and `pendingCalls`. Absent on every other result,
+     * and on results stored before gemi set it.
+     */
+    held?: HeldCallRecord;
   } & (
     | {
         status: "ok";

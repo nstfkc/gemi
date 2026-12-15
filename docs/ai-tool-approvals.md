@@ -213,6 +213,34 @@ const chat = useChat("/chat", { threadId, initialMessages });
 - A stateless chat restored from the app's own storage has no stored copy: persist `pending` beside `messages` and `cursor` and pass it as `initialPending`.
 - The thread store must keep the whole message, as it already must for `usage` and `outputTruncated`.
 
+## Every held call and its state
+
+`pendingCalls(messages)` (from `gemi/ai` or `gemi/ai/client`) lists every call the thread held for the client, open or settled, in the order they were made. Use it to render a thread's cards, or to decide on the server what comes next, without re-deriving it from the transcript.
+
+```ts
+import { pendingCalls } from "gemi/ai";
+
+const messages = await new ChatController().readThread(threadId);
+for (const call of pendingCalls(messages ?? [])) {
+  // call.state: "open" | "answered" | "refused" | "superseded" | "closed"
+  // call.messageId: the assistant message that asked; call.turn: its turn
+  // call.settledBy: the user message of the turn that settled it
+  // call.pending (open): the calls to answer; call.result (settled): the result
+}
+```
+
+- `answered`: a question's or client tool's output came back, or an approval was approved (`result` is then the tool's own result, `ok` or `error`).
+- `refused`: an approval the client refused.
+- `superseded`: a later turn went on without answering it. Its result is `denied`/`refused`, and `settledBy` is the message that went on.
+- `closed`: it ended another way, such as a stop or an interrupted run.
+- `settledBy` is absent for a turn of answers alone, which adds no message.
+
+The turn that settles a held call records this on its result, as `ToolResultPart.held` (`{ kind, state, messageId?, at }`), so the stored thread says it. Results stored before gemi set `held` are read from the transcript: an approval record says `answered` or `refused`, and a refusal with no record says `superseded`, by the next user message. A question's or client tool's plain result from then is listed only when its tool is named in `kinds`:
+
+```ts
+pendingCalls(messages, { kinds: { askColour: "question", pickFile: "client" } });
+```
+
 ## Related
 
 - [MCP Server](./mcp.md): approval by elicitation for remote clients.
