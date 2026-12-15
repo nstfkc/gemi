@@ -108,9 +108,9 @@ describe("onModelCall", () => {
       model: "fake",
       usage: { inputTokens: 2000, outputTokens: 2, totalTokens: 2002, cachedInputTokens: 1000 },
       // 1000 fresh at $1, 1000 cached at $0.10, 2 out at $10.
-      cost: (1000 * 1 + 1000 * 0.1 + 2 * 10) / 1_000_000,
+      costUsd: (1000 * 1 + 1000 * 0.1 + 2 * 10) / 1_000_000,
     });
-    const total = calls.reduce((sum, call) => sum + call.cost!, 0);
+    const total = calls.reduce((sum, call) => sum + call.costUsd!, 0);
     expect(result.usage.costUsd).toBeCloseTo(total);
 
     // The turn: its usage split as the providers report it, and its cost.
@@ -126,12 +126,42 @@ describe("onModelCall", () => {
     expect(final.costUsd!.total).toBeCloseTo(total);
   });
 
-  test("without pricing a call has no cost", async () => {
-    const { agent } = worker([text("ok"), finish(10, 1)]);
+  test("without pricing, or with a pricing function, a call has no costUsd", async () => {
     const calls: ModelCallReport[] = [];
-    await agent.stream({ messages: [], usageLimits: { onModelCall: (call) => void calls.push(call) } }).result();
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).not.toHaveProperty("cost");
+    const onModelCall = (call: ModelCallReport) => void calls.push(call);
+    await worker([text("ok"), finish(10, 1)]).agent.stream({ messages: [], usageLimits: { onModelCall } }).result();
+    Usage.configure({ pricing: () => 5 });
+    await worker([text("ok"), finish(10, 1)]).agent.stream({ messages: [], usageLimits: { onModelCall } }).result();
+    expect(calls).toHaveLength(2);
+    for (const call of calls) expect(call).not.toHaveProperty("costUsd");
+  });
+
+  test("a call the table can't price in full has no costUsd, as Usage.costUsd", async () => {
+    // No cachedInput price: a call with cache reads is unknown, not priced at `input`.
+    Usage.configure({ pricing: { fake: { input: 1, output: 10 } } });
+    const { agent } = worker([toolCall("c1"), finish(2000, 2, 1000)], [text("ok"), finish(10, 1)]);
+    const calls: ModelCallReport[] = [];
+    const result = await agent
+      .stream({ messages: [], usageLimits: { onModelCall: (call) => void calls.push(call) } })
+      .result();
+    expect(calls[0]).not.toHaveProperty("costUsd");
+    expect(calls[1]!.costUsd).toBeCloseTo((10 + 10) / 1_000_000);
+    expect(result.usage.costUsd).toBeNull();
+  });
+
+  test("the hook gets a copy of the usage", async () => {
+    const { agent } = worker([toolCall("c1"), finish(10, 1)], [text("ok"), finish(4, 0)]);
+    const result = await agent
+      .stream({
+        messages: [],
+        usageLimits: {
+          onModelCall: (call) => {
+            call.usage.inputTokens = 1_000_000;
+          },
+        },
+      })
+      .result();
+    expect(result.usage.inputTokens).toBe(14);
   });
 
   test("a throw or a rejection is logged and the run goes on", async () => {
@@ -193,10 +223,71 @@ describe("run.costUsd", () => {
     expect(result.finishReason).toBe("stop");
   });
 
-  test("an unknown cost (no price for the model) isn't checked", async () => {
-    const { agent } = worker([toolCall("c1"), finish(1_000_000, 0)], [text("ok"), finish(10, 1)]);
-    const result = await agent.stream({ messages: [], usageLimits: { run: { costUsd: 0 } } }).result();
-    expect(result.finishReason).toBe("stop");
+  test("an unpriced call counts 0 and is warned once; the priced ones still reach the cap", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    // "other" has no price: its calls count 0, "fake"'s count $1 each.
+    Usage.configure({ pricing: prices });
+    const generating = AgentTool.create({
+      name: "work",
+      description: "x",
+      inputSchema: s.object({}),
+      execute: async (_input: unknown, ctx: ToolContext) => {
+        const other = Object.assign(
+          fakeProvider([{ type: "output-delta", delta: '{"ok":true}' }, finish(5_000_000, 0)]),
+          { model: "other" },
+        );
+        await ctx.generate({
+          provider: other as ReturnType<typeof fakeProvider>,
+          prompt: "x",
+          output: s.object({ ok: s.boolean() }),
+        });
+        return "done";
+      },
+    });
+    const provider = fakeProvider(
+      [toolCall("c1"), finish(1_000_000, 0)],
+      [toolCall("c2"), finish(1_000_000, 0)],
+      [toolCall("c3"), finish(1_000_000, 0)],
+    );
+    const agent = Agent.create({ name: "worker", provider, tools: [generating], maxSteps: 20 });
+    const result = await agent.stream({ messages: [], usageLimits: { run: { costUsd: 2 } } }).result();
+
+    expect(result.usage.costUsd).toBeNull();
+    expect(provider.calls).toHaveLength(2);
+    expect(result.error?.usageLimit).toMatchObject({ metric: "costUsd", used: 2 });
+    const warnings = logged.mock.calls
+      .map((call) => String(call[0]))
+      .filter((message) => message.includes("the cap counts the priced calls only"));
+    expect(warnings).toHaveLength(1);
+  });
+
+  test("a sub-run gets what is left of the budget", async () => {
+    Usage.configure({ pricing: prices });
+    const subProvider = fakeProvider(
+      [toolCall("s1"), finish(1_000_000, 0)],
+      [toolCall("s2"), finish(1_000_000, 0)],
+      [toolCall("s3"), finish(1_000_000, 0)],
+    );
+    const sub = worker().agent;
+    const subAgent = Agent.create({ name: "sub", provider: subProvider, tools: sub.tools, maxSteps: 20 });
+    const delegate = AgentTool.create({
+      name: "delegate",
+      description: "x",
+      inputSchema: s.object({}),
+      execute: async (_input: unknown, ctx: ToolContext) => {
+        await ctx.runAgent(subAgent, { prompt: "go" });
+        return "done";
+      },
+    });
+    const provider = fakeProvider([toolCall("c1", "delegate"), finish(1_000_000, 0)], [text("ok"), finish(10, 1)]);
+    const agent = Agent.create({ name: "lead", provider, tools: [delegate], maxSteps: 20 });
+    const result = await agent.stream({ messages: [], usageLimits: { run: { costUsd: 2.5 } } }).result();
+
+    // The lead spent $1; the sub-run had $1.5 left: two calls, then stopped.
+    expect(subProvider.calls).toHaveLength(2);
+    // The lead stops before its next call: $3 spent across the tree.
+    expect(provider.calls).toHaveLength(1);
+    expect(result.error?.usageLimit).toMatchObject({ metric: "costUsd", limit: 2.5, used: 3 });
   });
 
   test("a limit that can't be meant throws at stream", () => {

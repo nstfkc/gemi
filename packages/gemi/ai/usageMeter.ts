@@ -161,7 +161,7 @@ class Meter implements UsageMeter {
     this.cost += cost ?? 0;
     bump(this.byModel, model, usage, cost ?? 0);
     if (label !== undefined) bump(this.byLabel, label, usage, cost ?? 0);
-    this.onCall?.(model, usage, cost);
+    this.onCall?.(model, usage, cacheWriteFactor);
   }
 
   recordCost(label: string, cost: number) {
@@ -428,8 +428,8 @@ export function priceUsage(
   );
 }
 
-/** Told each model call a meter records, priced at its pricing. @internal */
-export type MeterCallListener = (model: string, usage: UsageType, cost: number | undefined) => void;
+/** Told each model call a meter records, with the provider's cache-write factor. @internal */
+export type MeterCallListener = (model: string, usage: UsageType, cacheWriteFactor: number | undefined) => void;
 
 type InternalMeterOptions = UsageMeterOptions & { warn?: CostWarn; onCall?: MeterCallListener };
 

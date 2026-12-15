@@ -31,9 +31,12 @@ export type UsageLimit = {
  * A run's own budget: `UsageLimit` plus `costUsd`, the most the run may cost
  * in USD (`Usage.costUsd`, #1477), priced at the `ModelPrices` table in effect
  * (`Usage.configure({ pricing })`). Checked before every model call, like
- * `tokens`: the run stops once its cost has reached the limit. A call priced
- * `null` (a model the table lacks, already warned in the run's log) leaves the
- * run's cost unknown, and the limit is then not checked.
+ * `tokens`: the run stops once its cost has reached the limit. Only calls the
+ * table prices in full count: one it can't price (no table, a pricing
+ * function, a model or token kind without a price) counts 0 and is warned
+ * once in the run's log, so the cap is checked against a lower bound. Calls
+ * told with `Usage.record` count; `meter.add` costs don't. A sub-run gets
+ * what is left of it as its own.
  */
 export type RunUsageLimit = UsageLimit & { costUsd?: number };
 
@@ -131,11 +134,12 @@ export type ModelCallReport = {
   /** The call's tokens: input (cached and cache-write included), output, total. */
   usage: Usage;
   /**
-   * The call's cost at the pricing in effect (`Usage.configure`, or a
-   * `Usage.meter` around the run): USD for a `ModelPrices` table, the app's
-   * unit for a pricing function. Absent when the call isn't priced.
+   * The call's cost in USD, as `Usage.costUsd` prices it at the `ModelPrices`
+   * table in effect (`Usage.configure`, or a `Usage.meter` around the run).
+   * Absent when it can't be known: no table, a pricing function, the model
+   * or one of its token kinds (cached, cache-write, image) not priced.
    */
-  cost?: number;
+  costUsd?: number;
 };
 
 /**
@@ -161,8 +165,13 @@ export type AgentUsageLimits = {
    * Hears every model call made inside the run as it finishes (#1477): the
    * run's own steps, its tools' `generate` calls and images, its sub-runs'
    * steps, and calls cut or stopped halfway, each with its model, tokens and
-   * cost. Not awaited, so it can't hold the call up: a throw or a rejected
-   * promise is logged and the run goes on.
+   * USD cost. Called synchronously as each call is recorded, and not
+   * awaited: a slow synchronous hook delays the call it hears, so hand
+   * slow work off. A throw or a rejected promise is logged and the run goes
+   * on. A run started inside another run (an `agent.stream` in a tool) with
+   * its own `onModelCall` hears its calls, and so does the outer run's: bill
+   * from one of them. `Usage.record` calls are heard; `meter.add` costs are
+   * not.
    */
   onModelCall?: (call: ModelCallReport) => void | Promise<void>;
 };
