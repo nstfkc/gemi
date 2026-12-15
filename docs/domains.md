@@ -241,7 +241,7 @@ The cookie is marked `Secure` when the request came in over `https` — through 
 
 ## Behind a proxy
 
-Behind a proxy that rewrites `Host`, the request reaches the app addressed to the proxy's idea of it, not the client's. `trustProxy` tells gemi which header carries the host the client really addressed. That host then drives everything that reads the host: matching the group, `req.domain.host`, `useDomain()`, `Url.forDomain` and the session cookie's domain.
+Behind a proxy that rewrites `Host`, the request reaches the app addressed to the proxy's idea of it, not the client's. `trustProxy` tells gemi which header carries the host the client really addressed. That host then drives everything that reads the host: matching the group, `req.domain.host`, `useDomain()`, `Url.forDomain`, the session cookie's domain and the host the [remote MCP endpoint](./mcp.md) answers on.
 
 ```ts
 domains: {

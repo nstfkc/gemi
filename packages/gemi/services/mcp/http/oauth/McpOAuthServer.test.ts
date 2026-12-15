@@ -102,7 +102,11 @@ const oauth = (options: Partial<ConstructorParameters<typeof McpOAuthServer>[0]>
     ...options,
   });
 
-function appWith(server: McpOAuthServer, remote: Record<string, unknown> = {}) {
+function appWith(
+  server: McpOAuthServer,
+  remote: Record<string, unknown> = {},
+  domains?: Record<string, unknown>,
+) {
   class AppKernel extends Kernel {
     protected providers = [StubAuthProvider];
     config = {
@@ -110,6 +114,7 @@ function appWith(server: McpOAuthServer, remote: Record<string, unknown> = {}) {
       route: {
         api: { rootRouter: Api },
         view: { root: createRoot(() => createElement("div")), rootRouter: class extends ViewRouter {} },
+        ...(domains ? { domains } : {}),
         mcp: {
           router: Mcp,
           remote: {
@@ -1176,5 +1181,98 @@ describe("behind a proxy that rewrites Host", () => {
     for (const host of ["https://localhost:5192", "localhost/mcp", ""]) {
       await expect(appWith(oauth(), { hosts: [host] }).waitForBoot()).rejects.toThrow(/route.mcp.remote.hosts/);
     }
+  });
+});
+
+describe("behind a proxy route.domains trusts (#1484)", () => {
+  // One origin, two sites: the proxy forwards both shop.test and
+  // blog.shop.test to origin.internal, naming the public host in
+  // X-Forwarded-Host and proving itself with a secret.
+  const PROXY_SECRET = "proxy-secret-0123456789";
+  const domains = {
+    root: "shop.test",
+    groups: [{ subdomain: "blog" }],
+    trustProxy: { secret: { header: "x-proxy-secret", value: PROXY_SECRET } },
+  };
+  const behindProxy = appWith(oauth(), {}, domains);
+  // The workaround the issue describes: the origin host in `hosts`.
+  const withOriginHost = appWith(oauth(), { hosts: ["origin.internal"] }, domains);
+  const noProxy = appWith(oauth(), { hosts: ["origin.internal"] });
+
+  const viaOrigin = (
+    target: App,
+    path: string,
+    headers: Record<string, string>,
+    init: RequestInit = {},
+  ): Promise<unknown> =>
+    target.fetch(
+      new Request(`http://origin.internal${path}`, {
+        ...init,
+        headers: { "x-forwarded-for": `10.0.2.${ip}`, "x-forwarded-proto": "https", ...headers },
+      }),
+    );
+  const proven = (host: string) => ({ "x-forwarded-host": host, "x-proxy-secret": PROXY_SECRET });
+  const mcpPost = { method: "POST", body: "{}" };
+  const mcpHeaders = { "Content-Type": "application/json" };
+
+  test("the endpoint and its metadata answer on the public host the proxy vouches for", async () => {
+    const challenge = (await viaOrigin(behindProxy, "/mcp", { ...proven("shop.test"), ...mcpHeaders }, mcpPost)) as Response;
+    expect(challenge).toBeInstanceOf(Response);
+    expect(challenge.status).toBe(401);
+    expect(challenge.headers.get("www-authenticate")).toContain(
+      'resource_metadata="https://shop.test/.well-known/oauth-protected-resource/mcp"',
+    );
+    const metadata = (await viaOrigin(behindProxy, "/.well-known/oauth-authorization-server", proven("shop.test"))) as Response;
+    expect(metadata).toBeInstanceOf(Response);
+    expect(await metadata.json()).toMatchObject({ issuer: "https://shop.test" });
+    const resource = (await viaOrigin(behindProxy, "/.well-known/oauth-protected-resource/mcp", proven("shop.test"))) as Response;
+    expect(resource).toBeInstanceOf(Response);
+    expect(await resource.json()).toMatchObject({ resource: "https://shop.test/mcp" });
+  });
+
+  test("another site forwarded to the same origin gets none of it, even with the origin host in `hosts`", async () => {
+    for (const target of [behindProxy, withOriginHost]) {
+      for (const path of ["/mcp", "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/mcp"]) {
+        const init = path === "/mcp" ? mcpPost : {};
+        const res = await viaOrigin(target, path, { ...proven("blog.shop.test"), ...mcpHeaders }, init);
+        // The blog's own routes answer: a view, not the endpoint.
+        expect(res).not.toBeInstanceOf(Response);
+      }
+    }
+  });
+
+  test("a forwarded host without the proxy's secret is ignored", async () => {
+    for (const headers of [
+      { "x-forwarded-host": "shop.test" },
+      { "x-forwarded-host": "shop.test", "x-proxy-secret": "not-the-proxy-secret-00" },
+    ]) {
+      // Routed by its own host, origin.internal, which no domain group serves.
+      const res = (await viaOrigin(behindProxy, "/.well-known/oauth-authorization-server", headers)) as Response;
+      expect(res.status).toBe(404);
+      expect(await res.text()).toBe("Unknown host");
+      // With the origin host listed, the raw Host is what is matched: the
+      // spoofed header neither grants nor moves anything.
+      const raw = (await viaOrigin(withOriginHost, "/mcp", { ...headers, ...mcpHeaders }, mcpPost)) as Response;
+      expect(raw).toBeInstanceOf(Response);
+      expect(raw.status).toBe(401);
+    }
+  });
+
+  test("without a trusted proxy the raw Host is matched, as before", async () => {
+    // A forwarded host is never read: no `route.domains.trustProxy` vouches for it.
+    const listed = (await viaOrigin(noProxy, "/mcp", { "x-forwarded-host": "blog.shop.test", ...mcpHeaders }, mcpPost)) as Response;
+    expect(listed).toBeInstanceOf(Response);
+    expect(listed.status).toBe(401);
+    const spoofed = await noProxy.fetch(
+      new Request("http://elsewhere.internal/.well-known/oauth-authorization-server", {
+        headers: { "x-forwarded-host": "shop.test", "x-forwarded-for": `10.0.2.${ip}` },
+      }),
+    );
+    expect(spoofed).not.toBeInstanceOf(Response);
+    const direct = await noProxy.fetch(
+      new Request("https://shop.test/.well-known/oauth-authorization-server", { headers: { "x-forwarded-for": `10.0.2.${ip}` } }),
+    );
+    expect(direct).toBeInstanceOf(Response);
+    expect((direct as Response).status).toBe(200);
   });
 });

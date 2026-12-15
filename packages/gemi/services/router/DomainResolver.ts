@@ -512,6 +512,19 @@ export class DomainResolver {
     req.headers.delete("x-real-ip");
   }
 
+  /**
+   * The host (`host[:port]`, lowercased) the trusted proxy says the client
+   * addressed, or `null` when no proxy's secret matches, the one that does
+   * has no host header, or what it sent is not a host. Unlike `hostOf` it
+   * keeps the port and never falls back to the request's own `Host`, so a
+   * caller can tell "the proxy vouched for this" from "no proxy did" — the
+   * MCP endpoint's host check (#1484) falls back to the raw `Host` itself.
+   */
+  trustedHost(req: Request): string | null {
+    const forwarded = this.forwardedHost(req);
+    return forwarded && normalizeHost(forwarded) ? hostAndPort(forwarded) : null;
+  }
+
   /** The hostname the request is addressed to, honouring `trustProxy`. */
   hostOf(req: Request): string | null {
     return normalizeHost(this.forwardedHost(req)) ?? normalizeHost(new URL(req.url).host);
@@ -549,9 +562,7 @@ export class DomainResolver {
     // Through `normalizeHost` so userinfo, whitespace and an unparseable header
     // cannot ride into the origin — and back through `URL` so the port
     // survives, which `normalizeHost` drops.
-    const forwardedHost = this.forwardedHost(req);
-    const host = forwardedHost && normalizeHost(forwardedHost) ? hostAndPort(forwardedHost) : null;
-    return `${proto}://${host ?? url.host}`;
+    return `${proto}://${this.trustedHost(req) ?? url.host}`;
   }
 
   /** The group serving `req`, or `null` when no group, and no fallback, serves its host. */

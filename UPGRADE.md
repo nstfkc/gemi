@@ -1,5 +1,24 @@
 # Unreleased
 
+## The remote MCP endpoint matches the host a trusted proxy forwards (#1484)
+
+**Behaviour change, only behind `route.domains.trustProxy`.**
+`route.mcp.remote` used to match the request's own `Host` against `url`'s host
+and `hosts`, even behind a proxy `route.domains` trusts. It now matches the
+host that proxy forwards (its host header, behind its secret when it has one),
+the same host domain routing uses. The OAuth metadata and endpoints
+(`/.well-known/oauth-*`, `/mcp/oauth/…`) follow it.
+
+- An app that put the origin host (the `Host` the proxy reaches it on) in
+  `route.mcp.remote.hosts` to make the endpoint answer behind such a proxy:
+  the endpoint now answers on `url`'s public host without it, and only there.
+  Remove the origin host from `hosts`. Requests the proxy forwards for another
+  site sharing that origin no longer reach `/mcp` and the OAuth metadata; that
+  site's own routes answer them.
+- A request no trusted proxy vouches for (no secret, or a wrong one) is matched
+  by its own `Host`, as before, so a client cannot pick the host with a header.
+- Without `route.domains.trustProxy` nothing changes.
+
 ## MCP OAuth: an app context from the consent page to the grant (#1485)
 
 `mcpOAuth.consent(request, user, { context })` signs an app-owned, JSON
