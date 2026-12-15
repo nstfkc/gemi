@@ -48,7 +48,7 @@ export class ToolError extends Error {
  * one.
  *
  * With `endRunOnRepeatedRefusal` on the agent, the same refusal (same tool,
- * same code) twice in one run ends the run, so a model that keeps asking for
+ * same code) again in a later step of the run ends the run, so a model that keeps asking for
  * what it was refused cannot loop until `maxSteps`.
  */
 export class ToolRefusal<Code extends string = string> extends ToolError {

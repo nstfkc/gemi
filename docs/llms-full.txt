@@ -11602,7 +11602,7 @@ The call's `tool-result` is:
 
 ## Ending the run on a repeated refusal
 
-A model that doesn't take no for an answer calls again, gets the same refusal, and can spend every step up to `maxSteps` on it. `endRunOnRepeatedRefusal` on the agent stops that: the same tool refusing with the same code a second time in one run ends the run.
+A model that doesn't take no for an answer calls again, gets the same refusal, and can spend every step up to `maxSteps` on it. `endRunOnRepeatedRefusal` on the agent stops that: the same tool refusing with the same code again, in a later step of the same run, ends the run.
 
 ```ts
 export const builder = Agent.create({
@@ -11623,8 +11623,9 @@ export const builder = Agent.create({
 | `false`, `null` or `undefined` | carries on; asked again at the next repeat |
 
 - **Off by default.** Without the option, refusals go back to the model as many times as it asks.
-- **What counts as the same.** Same tool name and same refusal code, whatever the input. Two alike in one step count too. Different codes, or the same code from different tools, don't.
-- **Per run.** A run is one turn: the next user message starts from zero.
+- **What counts as the same.** Same tool name and same refusal code, whatever the input, against a refusal from an *earlier step* of the run. Calls the model makes in parallel in one step were all asked before it read any refusal, so two alike in one step aren't a repeat; the model's next call with that tool and code is. Different codes, or the same code from different tools, don't count.
+- **Several repeats in one step.** The function is asked about each distinct tool and code that repeated, in call order, until one answer ends the run. If every answer carries on, the run carries on.
+- **Per run, and only the run's own steps.** The count lives in one run and starts from zero in every run: the next user message, and a turn resumed after an approval or a client tool's answer, start fresh. Calls that run when a turn is resumed (an approved call, or one re-entered with its answer) are not counted either: only the calls the model makes in the run's own steps are.
 - **How it ends.** Once the step with the repeat has settled, with `finishReason: "stop"`. The closing text is streamed and stored like a reply, and no model call is made for it, as with a tool's [`endsRun`](./ai-tool-ends-run.md). A step that leaves a call pending still ends `awaiting-input`.
 - **The function** gets a `RepeatedToolRefusal`: `name`, `code`, `message`, `toolCallId`, `input`, and the run's `context` (typed by `Agent.withContext<Ctx>()`). It may be async. One that throws is logged and ends the run with no closing text.
 

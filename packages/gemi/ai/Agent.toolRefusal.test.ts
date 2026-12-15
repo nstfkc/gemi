@@ -304,22 +304,79 @@ describe("endRunOnRepeatedRefusal", () => {
     expect(texts(result.messages.at(-1))).toBe("stopped asking");
   });
 
-  test("two identical refusals in one step count as a repeat", async () => {
+  test("two identical refusals in one step are not a repeat: the model has seen neither", async () => {
     const provider = fakeProvider(
       step(toolCall("c1", "assign", {}), toolCall("c2", "assign", {})),
+      step(toolCall("c3", "assign", {})),
       reply("never"),
     );
+    const decide = vi.fn(() => "Nothing could be assigned while the check-in is open.");
     const agent = Agent.create({
       name: "builder",
       provider,
       tools: [assignTool()],
-      endRunOnRepeatedRefusal: () => "Nothing could be assigned while the check-in is open.",
+      endRunOnRepeatedRefusal: decide,
     });
 
     const result = await run(agent);
 
-    expect(provider.calls).toHaveLength(1);
+    // The parallel pair goes back to the model; the next step's call repeats.
+    expect(provider.calls).toHaveLength(2);
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(decide.mock.calls[0][0]).toMatchObject({ toolCallId: "c3" });
     expect(texts(result.messages.at(-1))).toBe("Nothing could be assigned while the check-in is open.");
+  });
+
+  test("each distinct repeat in a step is asked about, in call order, until one ends the run", async () => {
+    const provider = fakeProvider(
+      step(toolCall("c1", "start", { note: "a" }), toolCall("c2", "assign", {})),
+      step(
+        toolCall("c3", "start", { note: "b" }),
+        toolCall("c4", "start", { note: "c" }),
+        toolCall("c5", "assign", {}),
+      ),
+      reply("never"),
+    );
+    const decide = vi.fn((refusal: RepeatedToolRefusal) =>
+      refusal.code === "checkin_waits" ? "A check-in is open, so nothing was assigned." : false,
+    );
+    const agent = Agent.create({
+      name: "builder",
+      provider,
+      tools: [startTool(), assignTool()],
+      endRunOnRepeatedRefusal: decide,
+    });
+
+    const result = await run(agent);
+
+    expect(provider.calls).toHaveLength(2);
+    // Once per tool and code: c4 repeats what c3 already reported.
+    expect(decide.mock.calls.map(([refusal]) => [refusal.toolCallId, refusal.code])).toEqual([
+      ["c3", "not_at_checkin"],
+      ["c5", "checkin_waits"],
+    ]);
+    expect(texts(result.messages.at(-1))).toBe("A check-in is open, so nothing was assigned.");
+  });
+
+  test("every repeat in a step answered with carry-on carries on", async () => {
+    const provider = fakeProvider(
+      step(toolCall("c1", "start", { note: "a" }), toolCall("c2", "assign", {})),
+      step(toolCall("c3", "start", { note: "b" }), toolCall("c4", "assign", {})),
+      reply("carried on"),
+    );
+    const decide = vi.fn(() => null);
+    const agent = Agent.create({
+      name: "builder",
+      provider,
+      tools: [startTool(), assignTool()],
+      endRunOnRepeatedRefusal: decide,
+    });
+
+    const result = await run(agent);
+
+    expect(provider.calls).toHaveLength(3);
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect(texts(result.messages.at(-1))).toBe("carried on");
   });
 
   test("the count is per run: the next run starts from zero", async () => {

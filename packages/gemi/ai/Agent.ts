@@ -1578,7 +1578,9 @@ export interface CreateAgentParams<
   rememberDenials?: RememberDenials;
   /**
    * Ends the run when a tool refuses the same thing twice in it (#1474): the
-   * same tool answering a `ToolRefusal` with the same `code` a second time.
+   * same tool answering a `ToolRefusal` with the same `code` as it did in an
+   * earlier step. Two alike in one step (parallel calls) are not a repeat:
+   * the model had read neither when it made them.
    * Off by default, and then a refusal goes back to the model like any other
    * result, as many times as the model asks.
    *
@@ -1596,8 +1598,14 @@ export interface CreateAgentParams<
    * happy to see repeated. A function that throws is logged and ends the run
    * with no text.
    *
-   * Counted per run, which is one turn: the next user message starts again
-   * from zero. Input does not matter, only tool and code. A step that leaves
+   * When a step repeats several refusals (different tools or codes), the
+   * function is asked about each, in call order, until one ends the run.
+   *
+   * Counted per run, from zero in every run: the next user message, and a
+   * turn resumed after an approval or a client tool's answer, start again.
+   * Only calls made in the run's own steps count, not the approved or
+   * answered calls a resumed turn executes before its first model call.
+   * Input does not matter, only tool and code. A step that leaves
    * a call pending still ends `awaiting-input`. No model call is made for
    * the closing text.
    */
@@ -4701,7 +4709,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       }
 
       const pending = calls.length > 0 ? await this.runTools(message, calls, step) : [];
-      const repeated = this.repeatedRefusal(message, calls);
+      const repeats = this.repeatedRefusals(message, calls);
       await this.limiter?.report(this.spent(), false, this.cost);
       // A tool call refused by a limit ends the run once its step is closed:
       // another model call would only meet the same refusal. A step that left
@@ -4738,7 +4746,7 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       // end it instead (#1474).
       const closing =
         (cut ? null : await this.closingText(message, calls, step)) ??
-        (repeated ? await this.refusalClosingText(repeated) : null);
+        (repeats.length > 0 ? await this.refusalClosingText(repeats) : null);
       if (closing !== null) {
         await this.finalizeMessage(outcome.reason);
         if (closing) {
@@ -5773,16 +5781,18 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
   }
 
   /**
-   * Records this step's refusals and answers the first that the run had
-   * already seen (same tool, same code), when the agent ends runs on one
-   * (`endRunOnRepeatedRefusal`). Two alike in one step count as a repeat.
+   * Records this step's refusals and answers those the run had already seen
+   * in an earlier step (same tool, same code), one per tool and code in call
+   * order, when the agent ends runs on one (`endRunOnRepeatedRefusal`).
+   *
+   * Only an earlier step counts: calls made in parallel in one step were all
+   * asked before the model read any refusal, so two alike there are not the
+   * model ignoring a no.
    */
-  private repeatedRefusal(
-    message: AgentMessage,
-    calls: ToolCallPart[],
-  ): RepeatedToolRefusal | undefined {
-    if (!this.config.endRunOnRepeatedRefusal) return undefined;
-    let repeated: RepeatedToolRefusal | undefined;
+  private repeatedRefusals(message: AgentMessage, calls: ToolCallPart[]): RepeatedToolRefusal[] {
+    if (!this.config.endRunOnRepeatedRefusal) return [];
+    const repeats = new Map<string, RepeatedToolRefusal>();
+    const seen: string[] = [];
     for (const call of calls) {
       const result = message.content.find(
         (part): part is ToolResultPart =>
@@ -5790,28 +5800,41 @@ class AgentRunImpl implements AgentRun<ToolShapes, unknown> {
       );
       if (result?.status !== "error" || !result.refusal) continue;
       const key = `${String(call.name)}\u0000${result.refusal.code}`;
-      if (this.refusals.has(key)) {
-        repeated ??= {
+      seen.push(key);
+      if (this.refusals.has(key) && !repeats.has(key)) {
+        repeats.set(key, {
           name: String(call.name),
           code: result.refusal.code,
           message: result.error.message,
           toolCallId: call.toolCallId,
           input: call.input,
           context: this.context,
-        };
+        });
       }
-      this.refusals.add(key);
     }
-    return repeated;
+    for (const key of seen) this.refusals.add(key);
+    return [...repeats.values()];
   }
 
   /**
-   * `endRunOnRepeatedRefusal`'s answer for a repeated refusal, in
+   * `endRunOnRepeatedRefusal`'s answer for this step's repeated refusals, in
    * `closingText`'s terms: `null` to carry on, a string (possibly empty) to
-   * end the run. A function that throws ends it with no text: the run is
-   * stuck either way, and carrying on is what the option is there to stop.
+   * end the run. The function is asked about each in turn until one ends it.
    */
-  private async refusalClosingText(refusal: RepeatedToolRefusal): Promise<string | null> {
+  private async refusalClosingText(repeats: RepeatedToolRefusal[]): Promise<string | null> {
+    for (const refusal of repeats) {
+      const closing = await this.refusalAnswer(refusal);
+      if (closing !== null) return closing;
+    }
+    return null;
+  }
+
+  /**
+   * The answer for one repeated refusal. A function that throws ends the run
+   * with no text: the run is stuck either way, and carrying on is what the
+   * option is there to stop.
+   */
+  private async refusalAnswer(refusal: RepeatedToolRefusal): Promise<string | null> {
     const rule = this.config.endRunOnRepeatedRefusal;
     let answer: string | boolean | null | undefined = true;
     if (typeof rule === "function") {
