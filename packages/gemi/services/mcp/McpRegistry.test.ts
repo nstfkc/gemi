@@ -167,7 +167,24 @@ class Api extends ApiRouter {
       handled.push({ route: "title", user: userOf(req), params: req.params, body });
       return { pageId: req.params.pageId, body };
     }).middleware(["auth"]),
-    "/text": this.get(async () => new Response("plain words", { headers: { "Content-Type": "text/plain" } })),
+    // An edit form's route: a hidden marker beside the value says which
+    // fields the user touched, and `source` where the edit came from (#1492).
+    "/items/:id": this.put(
+      async (
+        _: HttpRequest<
+          { name?: string; nameChanged?: string; source: "mcp" | "web" },
+          { id: string }
+        >,
+      ) => {
+        const req = new HttpRequest<any, any>();
+        const body = (await req.input()).toJSON();
+        handled.push({ route: "item", user: userOf(req), params: req.params, body });
+        return { id: req.params.id, body };
+      },
+    ).middleware(["auth"]),
+    "/text": this.get(
+      async () => new Response("plain words", { headers: { "Content-Type": "text/plain" } }),
+    ),
     "/boom": this.post(async () => {
       throw new Error("connection refused at db.internal:5432");
     }),
@@ -1145,6 +1162,173 @@ describe("params the model names in its own terms (#767)", () => {
   });
 });
 
+describe("body fields the server fills (#1492)", () => {
+  const derived: { input: unknown; call: McpCallContext }[] = [];
+
+  class ItemMcp extends McpRouter<CreateRPC<Api>> {
+    routes = {
+      update_item: this.fromApiRoute("PUT", "/items/:id", {
+        description: "Rename an item",
+        input: s.object({ name: s.string().optional() }),
+        params: { id: "input" },
+        body: {
+          nameChanged: (input, call) => {
+            derived.push({ input, call });
+            return input.name !== undefined ? "true" : undefined;
+          },
+          source: "mcp",
+        },
+      }),
+      // Read off the call: the run's context.
+      update_item_from: this.fromApiRoute("PUT", "/items/:id", {
+        description: "Rename an item",
+        input: s.object({ name: s.string() }),
+        params: { id: "input" },
+        body: {
+          source: async (_input, { ctx }) =>
+            (ctx?.context as { via?: "web" } | undefined)?.via ?? "mcp",
+        },
+      }),
+      update_item_refused: this.fromApiRoute("PUT", "/items/:id", {
+        description: "Rename an item",
+        input: s.object({ name: s.string() }),
+        params: { id: "input" },
+        body: {
+          source: (input) => {
+            if (input.name === "") throw new McpToolError("Give the item a name.", 400);
+            throw new Error("connection refused at db.internal:5432");
+          },
+        },
+      }),
+      // A GET's filled fields go in its query, beside the model's.
+      outline_expanded: this.fromApiRoute("GET", "/pages/:pageId/outline", {
+        description: "Outline a page",
+        input: s.object({ depth: s.number() }),
+        params: { pageId: "input" },
+        body: { expand: "all", deep: (input) => (input.depth > 2 ? "yes" : undefined) },
+      }),
+    };
+  }
+  const registry = () => new McpRegistry(new ItemMcp(), resolve(ApiRouteDispatcher));
+  const run = (name: string, args: unknown, context: Record<string, unknown> = {}) =>
+    runTool(alice, name, args, { registry: registry(), context });
+
+  beforeEach(() => {
+    derived.length = 0;
+  });
+
+  test("the tool's input schema leaves the filled fields out", async () => {
+    const [tool] = registry().descriptors({ names: ["update_item"] });
+    expect(Object.keys(tool.inputSchema.toJSONSchema().properties!)).toEqual(["name", "id"]);
+
+    const { offered } = await run("update_item", { id: "i1", name: "Lamp" });
+    const spec = offered.find((tool) => tool.name === "update_item")!;
+    expect(Object.keys(spec.parameters.properties!)).toEqual(["name", "id"]);
+  });
+
+  test("the handler receives the filled fields beside the model's", async () => {
+    const { result } = await run("update_item", { id: "i1", name: "Lamp" });
+
+    expect(result).toMatchObject({
+      status: "ok",
+      output: { id: "i1", body: { name: "Lamp", nameChanged: "true", source: "mcp" } },
+    });
+    expect(handled).toEqual([
+      {
+        route: "item",
+        user: 1,
+        params: { id: "i1" },
+        body: { name: "Lamp", nameChanged: "true", source: "mcp" },
+      },
+    ]);
+  });
+
+  test("a field derived from another is left out when its function answers undefined", async () => {
+    const { result } = await run("update_item", { id: "i1" });
+
+    expect(result).toMatchObject({ status: "ok", output: { body: { source: "mcp" } } });
+    expect((handled[0].body as Record<string, unknown>).nameChanged).toBeUndefined();
+  });
+
+  test("the model cannot send a filled field itself", async () => {
+    await run("update_item", { id: "i1", nameChanged: "true", source: "web" });
+
+    expect(handled[0].body).toEqual({ source: "mcp" });
+  });
+
+  test("a function is handed the model's input fields and the call", async () => {
+    await run("update_item", { id: "i1", name: "Lamp" }, { siteId: "site_9" });
+
+    expect(derived).toHaveLength(1);
+    const [{ input, call }] = derived;
+    // The input fields alone: not the path param, which is not the body's.
+    expect(input).toEqual({ name: "Lamp" });
+    expect(call.tool.name).toBe("update_item");
+    expect(call.input).toEqual({ id: "i1", name: "Lamp" });
+    expect(call.ctx?.context).toEqual({ siteId: "site_9" });
+  });
+
+  test("a field can be read off the run, and may be async", async () => {
+    await run("update_item_from", { id: "i1", name: "Lamp" }, { via: "web" });
+    await run("update_item_from", { id: "i2", name: "Desk" });
+
+    expect(handled.map((entry) => entry.body)).toEqual([
+      { name: "Lamp", source: "web" },
+      { name: "Desk", source: "mcp" },
+    ]);
+  });
+
+  test("an McpToolError reaches the model; any other throw is a server failure", async () => {
+    const refused = await run("update_item_refused", { id: "i1", name: "" });
+    expect(refused.result).toMatchObject({
+      status: "error",
+      error: { message: "Give the item a name." },
+    });
+
+    const failed = await run("update_item_refused", { id: "i1", name: "Lamp" });
+    expect(failed.result).toMatchObject({
+      status: "error",
+      error: { message: '"update_item_refused" failed on the server.' },
+    });
+    expect(console.error).toHaveBeenCalledWith(
+      '[gemi/mcp] Binding the body field "source" of "update_item_refused" failed:',
+      expect.any(Error),
+    );
+    expect(handled).toEqual([]);
+  });
+
+  test("a GET carries the filled fields in its query", async () => {
+    const shallow = await run("outline_expanded", { pageId: "pg_1", depth: 1 });
+    const deep = await run("outline_expanded", { pageId: "pg_1", depth: 3 });
+
+    expect(shallow.result.output.search).toBe("?depth=1&expand=all");
+    expect(deep.result.output.search).toBe("?depth=3&expand=all&deep=yes");
+  });
+
+  test("the boot refuses a field that is also the model's, a file, or a body that is not a record", async () => {
+    await app.waitForBoot();
+    const boot = (body: unknown, extra: Record<string, unknown> = {}) => {
+      class Bad extends McpRouter<CreateRPC<Api>> {
+        routes = {
+          bad: this.fromApiRoute("POST", "/:orgId/products", {
+            description: "x",
+            input: s.object({ name: s.string(), price: s.number() }),
+            params: { orgId: "input" },
+            files: { image: "input" },
+            ...extra,
+            body,
+          } as any),
+        };
+      }
+      return () => new McpRegistry(new Bad(), resolve(ApiRouteDispatcher));
+    };
+    expect(boot({ name: "x" })).toThrow(/"name" is both a body field the server fills/);
+    expect(boot({ image: "x" })).toThrow(/"image" is a file field, set through files/);
+    expect(boot((input: unknown) => input)).toThrow(/body must be an object of the fields/);
+    expect(boot(null)).toThrow(/body must be an object/);
+  });
+});
+
 describe("projecting what the route answers (#757)", () => {
   const registry = () => new McpRegistry(new ProjectingMcp(), resolve(ApiRouteDispatcher));
   const run = (name: string, headers: Record<string, string> = {}) =>
@@ -1926,11 +2110,11 @@ describe("one route for several audiences (#1018)", () => {
     expect(byName.retitlePage).toMatchObject({ requiresApproval: true, tags: [] });
     expect(byName.retitlePage.inputSchema.toJSONSchema().properties).toEqual({
       title: { type: "string" },
-      pageId: { type: "string", description: "The \":pageId\" segment of the url." },
+      pageId: { type: "string", description: 'The ":pageId" segment of the url.' },
     });
     expect(byName.retitle_page.inputSchema.toJSONSchema().properties).toEqual({
       title: { type: "string", description: "At most 60 characters." },
-      pageId: { type: "string", description: "The \":pageId\" segment of the url." },
+      pageId: { type: "string", description: 'The ":pageId" segment of the url.' },
     });
   });
 

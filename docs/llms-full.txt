@@ -4556,6 +4556,32 @@ read_domain: this.fromApiRoute("GET", "/sites/:siteId/domain", {
 - `await registry.available(caller, filter?)` is `list()` narrowed by features. `list()` and `descriptors()` do not apply them, and each descriptor's `feature` names its key.
 - **`server.version` does not change** when a feature flips. Tools behind a `when` differ per user, so a version derived from what one caller sees would give two callers of the same server different versions. Clients get the change from `tools/list`, which modern clients cache privately for 60 seconds. If you derive `version` from your tool names, hash every declared tool (`registry.descriptors()`), not just the ones a caller sees.
 
+### Body fields the server fills
+
+Some routes take fields the model should never be asked for. An edit form sends a hidden marker such as `nameChanged: "true"` beside `name`, so the handler knows which fields the user touched, and a route may want a constant such as `source: "mcp"`. If a field like that is in `input`, the model has to fill it. A model that forgets it gets a success answer while nothing was written.
+
+`body` fills those fields on the server, before the route runs. Each entry is a fixed value, or a function of the model's parsed `input` and the call:
+
+```ts
+update_item: this.fromApiRoute("PUT", "/items/:itemId", {
+  description: "Rename an item",
+  input: s.object({ name: s.string().optional() }),
+  params: { itemId: "input" },
+  body: {
+    nameChanged: (input) => (input.name !== undefined ? "true" : undefined),
+    source: "mcp",
+  },
+}),
+```
+
+- **The model never sees them.** A field in `body` is not in the tool's input schema. If the model sends a field with that name anyway, it is dropped.
+- **Checked like `input`.** Each field must exist in the route's body and have its type, and `input` is checked against the rest of the body: a required field that `body` fills is not required in `input`, and a field in both is a compile error (and a boot error for a router written in JavaScript).
+- **A function** gets the model's input fields (not path params or files) and, as its second argument, the whole call, the same one a `params` binder gets: `caller`, `tool`, `input` and the run's `ctx`. It may be async. If it returns `undefined`, the field is left out.
+- **Errors:** an `McpToolError` thrown by a function reaches the model, which can correct the call. Any other throw is a server failure: logged, and the model is told only that the tool failed. Either way the route does not run.
+- **Where the fields go:** into the JSON or multipart body, or into the query string of a GET, next to the model's fields. Files are still set through `files`, and path params through `params`.
+
+`body` is for `fromApiRoute`. `fromApiRouteFor` does not take it yet.
+
 ## One route, several audiences
 
 An app often offers the same route to two kinds of caller that want it said differently: the app's own agent, which works inside one chat and has its resource bound, and a connected app, which names the resource itself and is reached through scopes. `fromApiRouteFor` declares the route once and expands to one tool per audience, to spread into `routes`:

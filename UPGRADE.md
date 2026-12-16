@@ -1,5 +1,15 @@
 # Unreleased
 
+## MCP: body fields the server fills (#1492)
+
+`fromApiRoute` meta takes `body`: body fields set on the server, from a fixed
+value or a function of the model's input and the call, before the route runs.
+They are left out of the tool's input schema, so the model is never asked for
+a hidden marker such as `nameChanged: "true"`. Each field is type-checked
+against the route's body, and `input` is checked against the rest. Nothing
+changes for a route without `body`. See
+[Body fields the server fills](docs/mcp.md#body-fields-the-server-fills).
+
 ## The remote MCP endpoint matches the host a trusted proxy forwards (#1484)
 
 **Behaviour change, only behind `route.domains.trustProxy`.**

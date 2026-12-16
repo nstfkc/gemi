@@ -14,6 +14,7 @@ import { s, type AnySchema, type JSONSchema, type Schema } from "../../ai/Schema
 import type { RouteSource } from "../../http/ApiRouter";
 import type { HttpRequest } from "../../http/HttpRequest";
 import type {
+  McpBodyField,
   McpFileBinder,
   McpMethod,
   McpModelParam,
@@ -370,6 +371,8 @@ type Plan = {
   modelParams: Map<string, { key: string; param: McpModelParam<any, any> }>;
   fileFields: { name: string; binder: McpFileBinder | "input" }[];
   jsonKeys: string[];
+  /** Body fields the server fills, beside the model's input fields (#1492). */
+  body?: Record<string, McpBodyField>;
   result?: McpResultProjection;
 };
 
@@ -635,10 +638,11 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       throw new McpToolError(`"${name}" has nothing at ${path}.`, 404);
     }
 
-    const json: Record<string, unknown> = {};
+    let json: Record<string, unknown> = {};
     for (const key of plan.jsonKeys) {
       if (input[key] !== undefined) json[key] = input[key];
     }
+    if (plan.body) json = await this.buildBody(plan, json, call);
 
     let body: FormData | Record<string, unknown> | undefined;
     let query = "";
@@ -646,7 +650,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       body = await this.formData(plan, json, call);
     } else if (descriptor.method === "GET") {
       query = toQuery(json);
-    } else if (plan.jsonKeys.length > 0) {
+    } else if (plan.jsonKeys.length > 0 || plan.body) {
       body = json;
     }
 
@@ -787,6 +791,15 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     if (meta.result !== undefined && typeof meta.result !== "function") {
       throw new Error(`${where}: result must be a function.`);
     }
+    if (
+      meta.body !== undefined &&
+      (typeof meta.body !== "object" || meta.body === null || Array.isArray(meta.body))
+    ) {
+      throw new Error(
+        `${where}: body must be an object of the fields the server fills, each a value or a function.`,
+      );
+    }
+    const bodyKeys = meta.body === undefined ? [] : Object.keys(meta.body);
     if (meta.output !== undefined && typeof meta.output?.safeParse !== "function") {
       throw new Error(`${where}: output must be a schema, built with s.`);
     }
@@ -845,12 +858,24 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     }
     // A bound file is not the model's, but it shares the form with the input,
     // so it collides all the same.
-    const bodyKeys = [...Object.keys(extras), ...fileFields.map((file) => file.name)];
-    for (const key of new Set(bodyKeys)) {
+    const formKeys = [...Object.keys(extras), ...fileFields.map((file) => file.name)];
+    for (const key of new Set(formKeys)) {
       if (jsonKeys.includes(key)) {
         throw new Error(
           `${where}: "${key}" is both an input field and a param or file, and the model can only send one.`,
         );
+      }
+    }
+    // A field the server fills is not the model's: it may not also be asked
+    // for, or share a name with a file the form carries.
+    for (const key of bodyKeys) {
+      if (jsonKeys.includes(key)) {
+        throw new Error(
+          `${where}: "${key}" is both a body field the server fills and one of the model's input fields.`,
+        );
+      }
+      if (fileFields.some((file) => file.name === key)) {
+        throw new Error(`${where}: "${key}" is a file field, set through files, not body.`);
       }
     }
 
@@ -893,6 +918,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       modelParams,
       fileFields,
       jsonKeys,
+      ...(bodyKeys.length > 0 ? { body: meta.body } : {}),
       ...(meta.result ? { result: meta.result } : {}),
     };
   }
@@ -1572,6 +1598,32 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       return `${serialised.slice(0, MAX_RESULT_BODY)}… [cut at ${MAX_RESULT_BODY} of ${serialised.length} characters]`;
     }
     return value;
+  }
+
+  /**
+   * Adds the fields the route's `body` meta fills (#1492) to the model's
+   * input fields. Each function is handed the model's fields as they were
+   * sent, not as an earlier body field left them. A field that comes out
+   * `undefined` is left out, as an absent optional input field is. A
+   * `ToolError` a function throws reaches the model; anything else is the
+   * server's failure.
+   */
+  private async buildBody(
+    plan: Plan,
+    json: Record<string, unknown>,
+    call: McpCallContext,
+  ): Promise<Record<string, unknown>> {
+    const out: Record<string, unknown> = { ...json };
+    for (const [key, field] of Object.entries(plan.body!)) {
+      const value =
+        typeof field === "function"
+          ? await this.bind(plan, `the body field "${key}"`, () => field({ ...json }, call), {
+              refusals: true,
+            })
+          : field;
+      if (value !== undefined) out[key] = value;
+    }
+    return out;
   }
 
   /**

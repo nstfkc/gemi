@@ -214,6 +214,11 @@ type BinaryKeys<B> =
 /** What the model fills in as JSON: the body minus its binary fields. */
 type JsonBody<B> = Omit<B, BinaryKeys<B>>;
 
+/** `JsonBody` minus the fields a `body` meta fills (#1492). */
+type ModelBody<B, BK extends PropertyKey> = [BK] extends [never]
+  ? JsonBody<B>
+  : Omit<JsonBody<B>, BK>;
+
 // --- checking the meta -------------------------------------------------------
 
 /**
@@ -223,25 +228,30 @@ type JsonBody<B> = Omit<B, BinaryKeys<B>>;
  * the handler would otherwise leave the schema asking the model for the old
  * name, and the route would quietly never receive it.
  *
+ * `BK` are the fields `body` fills (#1492): the model is not asked for them,
+ * so `input` is checked against the rest, and naming one is refused.
+ *
  * The extra keys are checked first. Against a body whose fields are all
  * optional, `{ title }` fails `extends` only as a weak-type mismatch, and the
  * `Schema<…>` fallback then let the builder through, so the rename went
  * unreported.
  */
-type InputCheck<I, B> =
+type InputCheck<I, B, BK extends PropertyKey = never> =
   IsLoose<B> extends true
     ? unknown
     : I extends AnySchema
-      ? [Exclude<keyof Infer<I>, keyof JsonBody<B>>] extends [never]
-        ? Infer<I> extends JsonBody<B>
-          ? unknown
-          : Schema<JsonBody<B>>
-        : {
-            "input has fields the route's body does not": Exclude<
-              keyof Infer<I>,
-              keyof JsonBody<B>
-            >;
-          }
+      ? [Extract<keyof Infer<I>, BK>] extends [never]
+        ? [Exclude<keyof Infer<I>, keyof ModelBody<B, BK>>] extends [never]
+          ? Infer<I> extends ModelBody<B, BK>
+            ? unknown
+            : Schema<ModelBody<B, BK>>
+          : {
+              "input has fields the route's body does not": Exclude<
+                keyof Infer<I>,
+                keyof JsonBody<B>
+              >;
+            }
+        : { "input has fields body fills": Extract<keyof Infer<I>, BK> }
       : unknown;
 
 type ParamsOf<K> = UrlParser<`${K & string}`>;
@@ -339,29 +349,87 @@ type MetaBase<T> = {
   feature?: FeatureKey;
 };
 
-/**
- * `input` is required as soon as the JSON part of the body has a required
- * field. Leaving it optional there would let `I` default to `undefined`, which
- * `InputCheck` has nothing to compare, so a route exposed without a schema
- * would compile, offer the model `{}`, and answer every call with a 400 — and
- * a body-less route that later gains a required field would keep a green
- * build. A body whose fields are all optional, or that has none, may leave it
- * out; so may a loose body, which states no fields to require.
- */
-type InputMeta<B, I> =
-  IsLoose<B> extends true
-    ? Partial<InputProp<B, I>>
-    : {} extends JsonBody<B>
-      ? Partial<InputProp<B, I>>
-      : InputProp<B, I>;
+/** The model's parsed `input`, as a derived `body` field is handed it. */
+export type McpInputValue<I> = [I] extends [undefined] ? {} : I extends AnySchema ? Infer<I> : {};
 
-type InputProp<B, I> = {
+/**
+ * One body field the server fills (#1492): a fixed value, or a function of
+ * the model's parsed `input` and the call, as a param binder gets it. A
+ * function that answers `undefined` leaves the field out. See `BodyInputMeta`.
+ */
+export type McpBodyField<V = unknown, In = any> =
+  | V
+  | ((input: In, call: McpCallContext) => V | undefined | Promise<V | undefined>);
+
+/**
+ * The fields `body` declares, each checked against the route's body: a key it
+ * does not have, or a binary one (a file goes through `files`), is `never`.
+ */
+type BodyFields<B, I, BK extends string> = {
+  [K in BK]: IsLoose<B> extends true
+    ? McpBodyField<unknown, McpInputValue<I>>
+    : K extends keyof JsonBody<B>
+      ? McpBodyField<JsonBody<B>[K], McpInputValue<I>>
+      : never;
+};
+
+/**
+ * `input` is the fields the model fills, `body` the ones the server does; the
+ * two together are what the route is sent. `input` is checked against the
+ * route's body minus the fields `body` declares, so a required field `body`
+ * fills is not asked of the model, and one both declare is refused.
+ *
+ * `BK` is inferred from `body`'s keys alone, which a literal states even while
+ * its functions are still waiting for `input`'s type — through a mapped type
+ * over `BK` rather than one over `keyof` an inferred record, which TypeScript
+ * does not infer from a literal whose every field is such a function. That is
+ * also why `body` is a record of fields rather than one function building the
+ * whole body: the checks on `input` run before such a function is looked at,
+ * so they could not know which fields it fills.
+ *
+ * `input` is required as soon as that remainder has a required field. Leaving
+ * it optional there would let `I` default to `undefined`, which `InputCheck`
+ * has nothing to compare, so a route exposed without a schema would compile,
+ * offer the model `{}`, and answer every call with a 400 — and a body-less
+ * route that later gains a required field would keep a green build. A body
+ * whose fields are all optional, or that has none, may leave it out; so may a
+ * loose body, which states no fields to require.
+ */
+type BodyInputMeta<B, I, BK extends string> = {
   /**
    * The JSON fields the model fills in. Checked against the route's body
-   * minus its binary fields. Must be an `s.object(...)`.
+   * minus its binary fields and the fields `body` fills. Must be an
+   * `s.object(...)`.
    */
-  input: I & NoInfer<InputCheck<I, B>>;
-};
+  input?: I & NoInfer<InputCheck<I, B, BK>>;
+  /**
+   * Body fields the server fills before the route runs, never the model
+   * (#1492): each one is absent from the tool's input schema, and set here
+   * from a fixed value or a function of the model's parsed `input` and the
+   * call. For a marker an edit form sends beside a value, or a constant
+   * naming where the call came from:
+   *
+   * ```ts
+   * input: s.object({ name: s.string().optional() }),
+   * body: {
+   *   nameChanged: (input) => (input.name !== undefined ? "true" : undefined),
+   *   source: "mcp",
+   * },
+   * ```
+   *
+   * Each field is checked against the route's body, as `input` is. A
+   * function is handed the model's parsed `input` and, second, the whole
+   * call, as a param binder gets it — the caller, the tool and the run's
+   * `ToolContext` — and its answer is sent as the field, in the body or the
+   * query of a GET; `undefined` leaves the field out. A `McpToolError` it
+   * throws reaches the model; any other throw is the server's failure,
+   * logged. Files are set through `files`, path params through `params`.
+   */
+  body?: BodyFields<B, I, BK>;
+} & NoInfer<InputRequired<B, BK>>;
+
+type InputRequired<B, BK extends PropertyKey> =
+  IsLoose<B> extends true ? unknown : {} extends ModelBody<B, BK> ? unknown : { input: unknown };
 
 /**
  * What `result` is handed beside the route's answer: the whole call, as the
@@ -458,8 +526,9 @@ export type McpRouteMeta<
   F = {},
   T = readonly string[],
   RR = never,
+  BK extends string = never,
 > = MetaBase<T> &
-  InputMeta<BodyOf<H>, I> &
+  BodyInputMeta<BodyOf<H>, I, BK> &
   ParamsMeta<K, P> &
   FilesMeta<BodyOf<H>, F> &
   ResultMeta<H, O, RR>;
@@ -514,6 +583,7 @@ export type McpRouteMetaRuntime = {
   feature?: string;
   params?: Record<string, McpParamDeclaration>;
   files?: Record<string, McpFileBinder | "input">;
+  body?: Record<string, McpBodyField>;
   result?: McpResultProjection;
   output?: AnySchema;
 };
@@ -1064,10 +1134,11 @@ export class McpRouter<R = McpRoutes> {
     const F extends Record<string, McpFileBinder | "input"> = {},
     const T extends readonly string[] = readonly [],
     RR = never,
+    const BK extends string = never,
   >(
     method: M,
     url: K,
-    meta: McpRouteMeta<RoutesOf<R>[M][K], K, I, O, P, F, T, RR>,
+    meta: McpRouteMeta<RoutesOf<R>[M][K], K, I, O, P, F, T, RR, BK>,
   ): McpRouteDeclaration<
     M,
     K,
