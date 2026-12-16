@@ -119,7 +119,8 @@ export function classify(body: unknown): Incoming {
  * `outputSchema` goes out as written for a modern client, which takes any
  * JSON Schema. A legacy one requires an object at its root, as it requires
  * `structuredContent` to be an object, so a tool whose output is not one is
- * listed without it there and answers text only.
+ * listed without it there and answers text only. The meta's `_meta` is listed
+ * as written, to both (#1490).
  */
 export function toolJson(tool: McpToolDescriptor, modern: boolean): Record<string, unknown> {
   const outputSchema = tool.outputSchema?.toJSONSchema();
@@ -131,6 +132,8 @@ export function toolJson(tool: McpToolDescriptor, modern: boolean): Record<strin
     inputSchema: tool.inputSchema.toJSONSchema(),
     ...(outputSchema && (modern || outputSchema.type === "object") ? { outputSchema } : {}),
     ...(Object.keys(annotations).length > 0 ? { annotations } : {}),
+    // As written (#1490), as an McpEndpoint tool's is (#1432).
+    ...(tool._meta ? { _meta: tool._meta } : {}),
   };
 }
 

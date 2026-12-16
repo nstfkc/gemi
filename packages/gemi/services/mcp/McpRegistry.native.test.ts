@@ -172,6 +172,7 @@ class Mcp extends McpRouter<CreateRPC<Api>> {
       tags: ["build"],
       title: "Summarize the site",
       annotations: { readOnlyHint: true },
+      _meta: { ui: { resourceUri: "ui://site/summary.html" } },
       remote: {
         context: ({ caller }) => ({ userId: caller.req.ctx().user.id }) as any,
       },
@@ -322,6 +323,8 @@ describe("descriptors", () => {
     expect(tool.inputSchema.toJSONSchema()).toEqual(summarize.inputSchema.toJSONSchema!());
     expect(tool.outputSchema).toBe(summarize.outputSchema);
     expect(tool.annotations).toEqual({ readOnlyHint: true });
+    expect(tool._meta).toEqual({ ui: { resourceUri: "ui://site/summary.html" } });
+    expect(route).not.toHaveProperty("_meta");
     expect(tool.tags).toEqual(["build"]);
     expect(tool.requiresApproval).toBe(false);
   });
