@@ -10,6 +10,56 @@ against the route's body, and `input` is checked against the rest. Nothing
 changes for a route without `body`. See
 [Body fields the server fills](docs/mcp.md#body-fields-the-server-fills).
 
+## MCP: a plain param binder may refuse a call with its own reason (#1486)
+
+A plain param binder (a function in a route tool's `params`) may now throw an
+`McpToolError` to refuse the call: the model reads its message as written, the
+route is not dispatched, and nothing is logged. `route.mcp.remote.onCall`
+reports the call as `outcome: "denied"`, `reason: "refused"`, with the error's
+`reason` (`new McpToolError(message, { reason })`) as the new `refusalReason`.
+A `ToolRefusal` thrown from a binder is refused the same way, its `code` as the
+reason. Any other throw from a binder, a bare `ToolError` included, is still a
+logged `"<tool>" failed on the server.` See
+[A param binder that refuses the call](docs/mcp.md#a-param-binder-that-refuses-the-call).
+
+**Behaviour changes:**
+
+- A binder that used to throw an `McpToolError` got a logged server failure;
+  it now refuses the call with its message. Throw a plain `Error` to keep the
+  old behaviour.
+- A remote native tool's `ToolRefusal` (returned or thrown) was reported to
+  `onCall` as `error`; it is now `denied` for `refused`, with its `code` as
+  `refusalReason`. The model still reads the same message.
+- `McpCallDenial` gains `"refused"`. An exhaustive `switch` over it needs a
+  `"refused"` case.
+
+`new McpToolError(message, status)` still works; the second argument may now
+also be `{ status?, reason?, cause? }`.
+
+## ai: reading a stored thread never throws (#1476)
+
+`controller.readThread()` (and every turn on a thread) no longer fails on what
+the thread holds. What this version can't use is left out: a message with no
+id or a role other than `system`/`user`/`assistant`, a part of an unknown type
+or missing what makes it usable (a `text` part with no text, a `tool-call`
+with no id or name), a sub-run under a tool call that isn't a run with a list
+of messages, and a message left with no usable part. Content stored as a plain
+string is kept as one text part. A partial `output` part in a message a dead
+run left unfinished is dropped when that message is closed as `interrupted`.
+A finished message is left as stored, open tool calls included (an `error`
+message's calls never ran; the next turn closes them as before).
+
+None of that is written back: the store keeps what it had, and a turn does not
+rewrite a message it repaired. `DatabaseAgentStore.loadThread` leaves out a
+row that isn't JSON (and now also reads a message the driver hands back as
+bytes); a thread none of whose rows can be read throws instead of reading as
+empty. Each repair is logged once per process through the app's logger
+(`Log.warning`, `[gemi/ai] Thread <id>: ...`), or `console.warn` outside an
+application. A store or run registry (`isRunLive`) that can't be reached still
+throws.
+
+Apps that wrapped `readThread` to survive broken threads can drop the wrapper.
+
 ## The remote MCP endpoint matches the host a trusted proxy forwards (#1484)
 
 **Behaviour change, only behind `route.domains.trustProxy`.**

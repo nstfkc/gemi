@@ -421,9 +421,10 @@ type BodyInputMeta<B, I, BK extends string> = {
    * function is handed the model's parsed `input` and, second, the whole
    * call, as a param binder gets it — the caller, the tool and the run's
    * `ToolContext` — and its answer is sent as the field, in the body or the
-   * query of a GET; `undefined` leaves the field out. A `McpToolError` it
-   * throws reaches the model; any other throw is the server's failure,
-   * logged. Files are set through `files`, path params through `params`.
+   * query of a GET; `undefined` leaves the field out. It refuses the call
+   * as a param binder does: an `McpToolError` or a `ToolRefusal` it throws
+   * reaches the model, and any other throw is the server's failure, logged.
+   * Files are set through `files`, path params through `params`.
    */
   body?: BodyFields<B, I, BK>;
 } & NoInfer<InputRequired<B, BK>>;
