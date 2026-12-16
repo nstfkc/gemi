@@ -10,6 +10,7 @@ import { RequestContext } from "../../../http/requestContext";
 import {
   McpCallRefusedError,
   McpToolError,
+  isMcpRefusal,
   type McpCaller,
   type McpImageContent,
   type McpRegistry,
@@ -174,6 +175,10 @@ export type McpCallOutcome = "ok" | "error" | "denied";
  *   could not be recorded.
  * - `approval-required`: the registry refused to run it unapproved.
  * - `forbidden`: the route answered 401 or 403.
+ * - `refused`: the app refused the call (#1486): a param binder threw an
+ *   `McpToolError`, or a native tool a `ToolRefusal`. `message` is what the
+ *   model was told; `refusalReason` is the error's `reason` (a
+ *   `ToolRefusal`'s `code`), when it has one.
  */
 export type McpCallDenial =
   | "unknown-tool"
@@ -182,7 +187,8 @@ export type McpCallDenial =
   | "approval-invalid"
   | "approval-replayed"
   | "approval-required"
-  | "forbidden";
+  | "forbidden"
+  | "refused";
 
 /** What `route.mcp.remote.onCall` is told about one remote tool call. */
 export type McpCallEvent = {
@@ -203,6 +209,12 @@ export type McpCallEvent = {
   outcome: McpCallOutcome;
   /** For `denied`, why. */
   reason?: McpCallDenial;
+  /**
+   * For a call the app `refused`: the `reason` its `McpToolError` carried (a
+   * `ToolRefusal`'s `code`), when there was one (#1486). Never sent to the
+   * client.
+   */
+  refusalReason?: string;
   /** For `error` and `denied`: what the client was told. */
   message?: string;
   /** The HTTP status the tool's route answered, when it answered an error. */
@@ -218,7 +230,9 @@ export type McpCallEvent = {
 };
 
 /** What `callTool` found out, for the `onCall` event. */
-type CallAudit = Partial<Pick<McpCallEvent, "outcome" | "reason" | "message" | "status" | "error">> & {
+type CallAudit = Partial<
+  Pick<McpCallEvent, "outcome" | "reason" | "refusalReason" | "message" | "status" | "error">
+> & {
   approved: boolean;
   /** An `input_required` answer: not the end of the call. */
   pending?: boolean;
@@ -765,6 +779,7 @@ export class McpHttpServer {
         arguments: args,
         outcome: audit.outcome ?? "ok",
         ...(audit.reason !== undefined ? { reason: audit.reason } : {}),
+        ...(audit.refusalReason !== undefined ? { refusalReason: audit.refusalReason } : {}),
         ...(audit.message !== undefined ? { message: audit.message } : {}),
         ...(audit.status !== undefined ? { status: audit.status } : {}),
         ...(audit.error !== undefined ? { error: audit.error } : {}),
@@ -833,7 +848,12 @@ export class McpHttpServer {
       });
     } catch (error) {
       if (error instanceof McpToolError) {
-        if (error.status === 401 || error.status === 403) {
+        if (isMcpRefusal(error)) {
+          // The app's own refusal (#1486): its words reach the model, and
+          // its reason the call log.
+          deny("refused", error.message);
+          if (error.reason !== undefined) audit.refusalReason = error.reason;
+        } else if (error.status === 401 || error.status === 403) {
           deny("forbidden", error.message);
           audit.status = error.status;
         } else {
