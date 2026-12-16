@@ -329,6 +329,23 @@ type MetaBase<T> = {
    */
   annotations?: McpToolAnnotations;
   /**
+   * The tool's `_meta`, listed as written in the remote `tools/list` entry
+   * (#1490), as an `McpEndpoint` tool's is (#1432). Some clients read it to
+   * decide how to call the tool; ChatGPT's Apps SDK, for one, reads
+   * `openai/fileParams` to send a file the user attached as a file reference:
+   *
+   * ```ts
+   * files: { image: "input" },
+   * _meta: { "openai/fileParams": ["image"] },
+   * ```
+   *
+   * Advice to the client, like `annotations`: it changes no authorization,
+   * scope or validation, and an in-process agent never sees it. gemi writes
+   * no key of its own into a route tool's `_meta`; if a later version does,
+   * the keys declared here win, key by key.
+   */
+  _meta?: Record<string, unknown>;
+  /**
    * Offers the tool only while this `app/features` flag is on for the
    * request (#885). Off: a remote `tools/list` leaves it out and a call is
    * answered as for a tool that does not exist; a local agent that holds it
@@ -511,6 +528,7 @@ export type McpRouteMetaRuntime = {
   requiresApproval?: boolean;
   title?: string;
   annotations?: McpToolAnnotations;
+  _meta?: Record<string, unknown>;
   feature?: string;
   params?: Record<string, McpParamDeclaration>;
   files?: Record<string, McpFileBinder | "input">;
@@ -594,6 +612,12 @@ export type McpNativeToolMeta<T = readonly string[], Progress = unknown, Ctx = A
    */
   annotations?: McpToolAnnotations;
   /**
+   * The tool's `_meta`, listed as written in the remote `tools/list` entry
+   * (#1490). As for a route: advice to the client, which changes no
+   * authorization, scope or validation.
+   */
+  _meta?: Record<string, unknown>;
+  /**
    * `true` asks the user before the tool runs even when the tool itself does
    * not. A tool that requires approval keeps requiring it: `false` there is
    * refused at boot rather than quietly dropping the question.
@@ -609,6 +633,7 @@ export type McpNativeToolMetaRuntime = {
   tags?: readonly string[];
   title?: string;
   annotations?: McpToolAnnotations;
+  _meta?: Record<string, unknown>;
   requiresApproval?: boolean;
   remote?: McpNativeToolRemote<any, any>;
 };
@@ -733,6 +758,8 @@ export type McpAudienceMeta<D = any> = {
   tags?: readonly string[];
   requiresApproval?: boolean;
   annotations?: McpToolAnnotations;
+  /** Replaces the shared `_meta`, as a whole (#1490). */
+  _meta?: Record<string, unknown>;
   feature?: FeatureKey;
   input?: AnySchema;
   /** Merged over the shared `params`, param by param. */
@@ -883,6 +910,8 @@ export type McpAudienceRouteMeta<H, K, N extends string, A, I, O, P, F, SR, D, T
   tags?: T;
   requiresApproval?: boolean;
   annotations?: McpToolAnnotations;
+  /** Shared by every audience that does not give its own (#1490). */
+  _meta?: Record<string, unknown>;
   feature?: FeatureKey;
   /** As `fromApiRoute`'s, checked against the route's body. */
   input?: I & NoInfer<InputCheck<I, BodyOf<H>>>;
