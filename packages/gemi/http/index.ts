@@ -20,6 +20,7 @@ export {
 export {
   McpRouter,
   McpRouteDeclaration,
+  type McpBodyField,
   type McpFileBinder,
   type McpMethod,
   McpModelParam,

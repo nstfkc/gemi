@@ -1,5 +1,15 @@
 # Unreleased
 
+## MCP: body fields the server fills (#1492)
+
+`fromApiRoute` meta takes `body`: body fields set on the server, from a fixed
+value or a function of the model's input and the call, before the route runs.
+They are left out of the tool's input schema, so the model is never asked for
+a hidden marker such as `nameChanged: "true"`. Each field is type-checked
+against the route's body, and `input` is checked against the rest. Nothing
+changes for a route without `body`. See
+[Body fields the server fills](docs/mcp.md#body-fields-the-server-fills).
+
 ## MCP: a plain param binder may refuse a call with its own reason (#1486)
 
 A plain param binder (a function in a route tool's `params`) may now throw an
@@ -25,6 +35,7 @@ logged `"<tool>" failed on the server.` See
 
 `new McpToolError(message, status)` still works; the second argument may now
 also be `{ status?, reason?, cause? }`.
+
 ## ai: reading a stored thread never throws (#1476)
 
 `controller.readThread()` (and every turn on a thread) no longer fails on what
