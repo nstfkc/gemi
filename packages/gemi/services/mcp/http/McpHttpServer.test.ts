@@ -146,12 +146,14 @@ class Mcp extends McpRouter<CreateRPC<Api>> {
       params: { id: "input" },
       requiresApproval: true,
       tags: ["write"],
+      _meta: { "openai/toolInvocation/invoking": "Deleting the page", nested: { kept: [1, 2] } },
     }),
     slow: this.fromApiRoute("POST", "/slow", { description: "Takes a while", tags: ["write"] }),
     admin: this.fromApiRoute("GET", "/admin", { description: "Admins only", tags: ["admin"] }),
     boom: this.fromApiRoute("GET", "/boom", { description: "Fails", tags: ["admin"] }),
     build: this.fromTool(build, {
       tags: ["write"],
+      _meta: { ui: { resourceUri: "ui://site/build.html" } },
       remote: { context: ({ caller }) => ({ userId: caller.req.ctx().user.id }) as any },
     }),
     "build-locally": this.fromTool(build, { tags: ["write"] }),
@@ -508,6 +510,15 @@ describe("a modern client (2026-07-28)", () => {
       outputSchema: { type: "object" },
     });
     expect(listPages.inputSchema.properties).not.toHaveProperty("orgId");
+    // A route or native tool's _meta is listed as written (#1490); without one there is none.
+    expect(listPages).not.toHaveProperty("_meta");
+    expect(all.tools.find((tool: any) => tool.name === "delete-page")._meta).toEqual({
+      "openai/toolInvocation/invoking": "Deleting the page",
+      nested: { kept: [1, 2] },
+    });
+    expect(all.tools.find((tool: any) => tool.name === "build")._meta).toEqual({
+      ui: { resourceUri: "ui://site/build.html" },
+    });
 
     const reader = (await (await modern("tools/list", {}, { key: "tk_mcp_reader" })).json()).result;
     expect(reader.tools.map((tool: any) => tool.name)).toEqual(["whoami", "list-pages"]);
@@ -909,6 +920,11 @@ describe("a legacy client (initialize, Mcp-Session-Id)", () => {
     expect(list.result.tools.find((t: any) => t.name === "list-pages").annotations).toMatchObject({
       title: "List pages",
     });
+    expect(list.result.tools.find((t: any) => t.name === "delete-page")._meta).toEqual({
+      "openai/toolInvocation/invoking": "Deleting the page",
+      nested: { kept: [1, 2] },
+    });
+    expect(list.result.tools.find((t: any) => t.name === "list-pages")).not.toHaveProperty("_meta");
 
     const call = await (
       await legacy(session, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list-pages", arguments: {} } })

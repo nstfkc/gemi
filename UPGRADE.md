@@ -59,6 +59,24 @@ application. A store or run registry (`isRunLive`) that can't be reached still
 throws.
 
 Apps that wrapped `readThread` to survive broken threads can drop the wrapper.
+## McpRouter: a route or native tool's `_meta` in `tools/list` (#1490)
+
+`fromApiRoute`, `fromApiRouteFor` (shared or per audience) and `fromTool` take
+an optional `_meta`, listed as written in the tool's remote `tools/list`
+entry, as an `McpEndpoint` tool's is (#1432). For example, ChatGPT's
+`openai/fileParams` on a route with a file field:
+
+```ts
+this.fromApiRoute("POST", "/media/:orgId/upload", {
+  description: "Stores an image so a later tool can use it.",
+  files: { image: "input" },
+  _meta: { "openai/fileParams": ["image"] },
+});
+```
+
+It is advice to the client: it changes no authorization, scope or validation.
+A `_meta` that is not an object fails the boot. Nothing changes for a tool
+without one. See [A tool's `_meta`](docs/mcp.md#a-tools-_meta).
 
 ## The remote MCP endpoint matches the host a trusted proxy forwards (#1484)
 
