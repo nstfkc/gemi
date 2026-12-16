@@ -157,8 +157,7 @@ function repairNested(
 }
 
 function isUsablePart(part: unknown): boolean {
-  if (typeof part !== "object" || part === null || Array.isArray(part))
-    return false;
+  if (typeof part !== "object" || part === null || Array.isArray(part)) return false;
   const p = part as Record<string, unknown>;
   switch (p.type) {
     case "text":
@@ -172,10 +171,7 @@ function isUsablePart(part: unknown): boolean {
     case "tool-result":
       return (
         typeof p.toolCallId === "string" &&
-        (p.status === "ok" ||
-          p.status === "error" ||
-          p.status === "running" ||
-          p.status === "denied")
+        (p.status === "ok" || p.status === "error" || p.status === "running" || p.status === "denied")
       );
     case "output":
       return "value" in p;
