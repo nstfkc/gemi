@@ -1883,6 +1883,43 @@ describe("McpRegistry", () => {
     });
   });
 
+  describe("a route tool's _meta (#1490)", () => {
+    const build = (meta: Record<string, unknown>) =>
+      new McpRegistry(
+        Object.assign(new McpRouter(), {
+          routes: {
+            tool: (new McpRouter() as any).fromApiRoute("POST", "/boom", { description: "x", ...meta }),
+          },
+        }) as any,
+        resolve(ApiRouteDispatcher),
+      ).descriptors()[0];
+
+    test("is carried as written, as a frozen copy, and absent without one", () => {
+      const declared = { "openai/fileParams": ["image"], ui: { resourceUri: "ui://shop/card.html" } };
+      const tool = build({ _meta: declared });
+      expect(tool._meta).toEqual(declared);
+      expect(Object.isFrozen(tool._meta)).toBe(true);
+      expect(tool._meta).not.toBe(declared);
+      expect(build({})).not.toHaveProperty("_meta");
+    });
+
+    test("changes nothing else about the tool", () => {
+      const { _meta, ...withMeta } = build({ _meta: { "openai/fileParams": ["image"] } });
+      const plain = build({});
+      expect(_meta).toBeDefined();
+      expect({ ...withMeta, inputSchema: withMeta.inputSchema.toJSONSchema() }).toEqual({
+        ...plain,
+        inputSchema: plain.inputSchema.toJSONSchema(),
+      });
+    });
+
+    test("refuses a _meta that is not an object", () => {
+      for (const bad of ["openai/fileParams", ["image"], null, 1]) {
+        expect(() => build({ _meta: bad })).toThrow(/_meta must be an object/);
+      }
+    });
+  });
+
   test("the tool schema is the input plus the input params, in strict form", () => {
     const tool = registry().descriptors({ names: ["rename-product"] })[0];
 
@@ -2177,10 +2214,12 @@ describe("one route for several audiences (#1018)", () => {
         input: s.object({ title: s.string() }),
         params: { pageId: "input" },
         requiresApproval: true,
+        _meta: { "example/shared": true },
         audiences: {
           agent: { casing: "camel" },
           remote: {
             casing: "snake",
+            _meta: { "openai/fileParams": [] },
             input: s.object({ title: s.string().describe("At most 60 characters.") }),
           },
         },
@@ -2224,6 +2263,13 @@ describe("one route for several audiences (#1018)", () => {
       title: { type: "string", description: "At most 60 characters." },
       pageId: { type: "string", description: 'The ":pageId" segment of the url.' },
     });
+  });
+
+  test("_meta is shared unless an audience gives its own, which replaces it (#1490)", () => {
+    const byName = Object.fromEntries(registry().descriptors().map((tool) => [tool.name, tool]));
+    expect(byName.retitlePage._meta).toEqual({ "example/shared": true });
+    expect(byName.retitle_page._meta).toEqual({ "openai/fileParams": [] });
+    expect(byName.readOutline).not.toHaveProperty("_meta");
   });
 
   test("each audience binds its params and projects the answer its own way", async () => {

@@ -257,6 +257,11 @@ interface McpToolDescriptorBase {
   /** The meta's `title`: a name for a client to show. Absent when it declares none. */
   readonly title?: string;
   readonly annotations: Readonly<McpToolAnnotations>;
+  /**
+   * The meta's `_meta` (#1490), listed as written in the remote `tools/list`
+   * entry. Absent when it declares none.
+   */
+  readonly _meta?: Readonly<Record<string, unknown>>;
   readonly tags: readonly string[];
   readonly requiresApproval: boolean;
   /**
@@ -861,6 +866,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       throw new Error(`${where}: title must be a non-empty string.`);
     }
     const annotations = annotationsFor(where, method, meta.annotations);
+    const _meta = toolMetaFor(where, meta._meta);
     if (fileFields.length > 0 && method === "GET") {
       throw new Error(`${where}: a GET has no body to carry a file.`);
     }
@@ -943,6 +949,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       ...(meta.output ? { outputSchema: meta.output } : {}),
       ...(meta.title ? { title: meta.title } : {}),
       annotations,
+      ...(_meta ? { _meta } : {}),
       tags: Object.freeze([...(meta.tags ?? [])]),
       requiresApproval: meta.requiresApproval === true,
       ...(meta.feature !== undefined ? { feature: meta.feature } : {}),
@@ -1109,6 +1116,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
         throw new Error(`${where}: remote.progress must be a function.`);
       }
     }
+    const _meta = toolMetaFor(where, meta._meta);
     const description = meta.description ?? tool.description;
     if (typeof description !== "string" || description.trim() === "") {
       throw new Error(`${where} needs a description: the tool's own, or the meta's.`);
@@ -1122,6 +1130,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       ...(tool.outputSchema ? { outputSchema: tool.outputSchema as AnySchema } : {}),
       ...(meta.title ? { title: meta.title } : {}),
       annotations: annotationsFor(where, undefined, meta.annotations),
+      ...(_meta ? { _meta } : {}),
       tags: Object.freeze([...(meta.tags ?? [])]),
       requiresApproval: tool.requiresApproval || meta.requiresApproval === true,
     });
@@ -2034,6 +2043,22 @@ function verbAnnotations(method: McpMethod): McpToolAnnotations {
     default:
       return {};
   }
+}
+
+/**
+ * A meta's `_meta` (#1490): a plain object, kept as a frozen copy and listed
+ * as written in `tools/list`. Checked for a router written in JavaScript or
+ * behind a cast, where a string or a list would reach clients as nonsense.
+ */
+function toolMetaFor(
+  where: string,
+  meta: Record<string, unknown> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  if (meta === undefined) return undefined;
+  if (typeof meta !== "object" || meta === null || Array.isArray(meta)) {
+    throw new Error(`${where}: _meta must be an object, listed as written in tools/list.`);
+  }
+  return Object.freeze({ ...meta });
 }
 
 /**

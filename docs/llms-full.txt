@@ -4539,6 +4539,25 @@ export class AppMcpRouter extends McpRouter<RPC> {
 
 Hints are advice to the client, never a defence: authorization is the route's middleware.
 
+### A tool's `_meta`
+
+`_meta` is listed as written in the tool's remote `tools/list` entry, as an [`McpEndpoint` tool's](#resources-and-an-mcp-apps-ui) is. Some clients read tool-level `_meta` keys to decide how to call a tool. ChatGPT's Apps SDK, for one, reads `openai/fileParams` to know that an argument is a file the user attached, and then sends it as a file reference instead of asking the model to write base64 or a URL:
+
+```ts
+upload_image: this.fromApiRoute("POST", "/media/:orgId/upload", {
+  description: "Stores an image so a later tool can use it.",
+  params: { orgId: bindOrg },
+  files: { image: "input" },
+  _meta: { "openai/fileParams": ["image"] },
+}),
+```
+
+- `fromApiRoute`, `fromApiRouteFor` (shared, or per audience, where an audience's `_meta` replaces the shared one as a whole) and `fromTool` all take it.
+- It must be an object; anything else fails the boot. The descriptor keeps a frozen copy (`descriptor._meta`).
+- A tool without `_meta` is listed exactly as before.
+- It is advice to the client, like `annotations`: it changes no authorization, scope or validation, and an agent in this server (`toAgentTools`) never sees it.
+- gemi writes no `_meta` key of its own into a route or native tool's entry today. If a later version does, what you declare wins, key by key.
+
 ### Behind a feature flag
 
 `feature` offers a tool only while an [`app/features`](./feature-flags.md) flag is on for the request:
@@ -4606,7 +4625,7 @@ routes = {
 // => listPages (the agent's) and list_pages (the connected app's)
 ```
 
-- **Shared parts:** everything `fromApiRoute` takes (`description`, `input`, `params`, `files`, `result`, `output`, `tags`, `title`, `annotations`, `requiresApproval`, `feature`) may be written once beside `audiences`.
+- **Shared parts:** everything `fromApiRoute` takes (`description`, `input`, `params`, `files`, `result`, `output`, `tags`, `title`, `annotations`, `_meta`, `requiresApproval`, `feature`) may be written once beside `audiences`.
 - **Each audience** may say any of it differently. Its keys replace the shared ones, except `params` and `files`, which are merged field by field (the audience's win), so a shared `"input"` param can stay while an audience binds another. `description` may be a function of the shared one, for an audience that adds a sentence. Without a shared `description`, every audience needs its own.
 - **Names:** `name` is the base name. An audience takes it as written, re-cases it with `casing: "camel" | "snake" | "kebab"` (words split at `_`, `-` and before each capital, so write the base in snake_case or camelCase), or gives its own `name`. Two audiences that end up with the same name fail at declaration.
 - **Checks:** each audience is checked as the `fromApiRoute` call it stands for, with the shared parts merged in: every path param declared, `input` against the body (and required when the body needs it), file fields declared, and `result`/`output` against the route's answer. The tool names are literals, so a typed `toAgentTools` keeps every tool's input and output type.
@@ -4653,7 +4672,7 @@ export class AppMcpRouter extends McpRouter<RPC> {
 }
 ```
 
-- The `routes` key is the tool's name. The input and output schemas, `requiresApproval`, `timeoutMs` and `async` come from the tool. The meta can set `description` (overrides the tool's), `tags`, `title`, `annotations` (no verb defaults: only what you write) and `requiresApproval: true`. `false` on a tool that requires approval fails the boot. A tool whose `requiresApproval` is a function keeps deciding per call, for an agent in this server and for a remote client; the meta's `true` makes it ask every time instead (see [AI Tool Approvals](./ai-tool-approvals.md#through-the-mcp-registry)).
+- The `routes` key is the tool's name. The input and output schemas, `requiresApproval`, `timeoutMs` and `async` come from the tool. The meta can set `description` (overrides the tool's), `tags`, `title`, `annotations` (no verb defaults: only what you write), `_meta` (see [A tool's `_meta`](#a-tools-_meta)) and `requiresApproval: true`. `false` on a tool that requires approval fails the boot. A tool whose `requiresApproval` is a function keeps deciding per call, for an agent in this server and for a remote client; the meta's `true` makes it ask every time instead (see [AI Tool Approvals](./ai-tool-approvals.md#through-the-mcp-registry)).
 - The tool must be a server tool with a fixed `inputSchema`. A client tool, or one whose schema is resolved per run, fails the boot.
 - **For the app's agents** (`toAgentTools`), the tool runs with the run's own `ToolContext`, as if the agent held it directly: its yields are `tool-progress`, `ctx.jobs` starts background jobs, and a `ToolError` reaches the model.
 - **For a remote client**, the tool is listed and callable only when the meta has `remote`, and only for scopes that reach it. `requiresApproval` asks through the same elicitation as a route. The tool runs with a `ToolContext` built for the call: `context` is what `remote.context(call)` answers, `body` is `{}`, `runId` is fresh, there is no `threadId`, and `signal` aborts when the client cancels or the tool's `timeoutMs` passes. `ctx.generate` works. `ctx.attachments.put(blob, { showModel: true })` works for an image (see below). The rest of `ctx.attachments`, `generateImage`, `editImage`, `runAgent` and `jobs` throw a sentence saying a remote call has none, because there is no run, thread or attachment store behind it.
