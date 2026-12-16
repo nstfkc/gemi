@@ -138,7 +138,7 @@ export class AppMcpRouter extends McpRouter<RPC> {
 - **For a remote client**, the tool is listed and callable only when the meta has `remote`, and only for scopes that reach it. `requiresApproval` asks through the same elicitation as a route. The tool runs with a `ToolContext` built for the call: `context` is what `remote.context(call)` answers, `body` is `{}`, `runId` is fresh, there is no `threadId`, and `signal` aborts when the client cancels or the tool's `timeoutMs` passes. `ctx.generate` works. `ctx.attachments.put(blob, { showModel: true })` works for an image (see below). The rest of `ctx.attachments`, `generateImage`, `editImage`, `runAgent` and `jobs` throw a sentence saying a remote call has none, because there is no run, thread or attachment store behind it.
 - Yields become `notifications/progress`. A yield with a numeric `progress` is sent as it is, a string as the message, and anything else as one step. `remote.progress(value, n)` maps each yield yourself (answer `undefined` to skip one).
 - **A native tool is its own authorization.** A route tool goes through the route's middleware, but a native tool runs its own code, so it can do whatever that code does. Before you add `remote`, make sure the tool (or `remote.context`) checks what the caller may do. `call.caller.principal` holds the credential's user and scopes. A route the tool composes through `registry.execute(call.caller, ...)` is still dispatched through that route's middleware and held to the caller's scopes.
-- A `ToolError` is an error result the model reads. Any other throw is logged and answered "failed on the server". When the tool has an `outputSchema`, its answer is parsed with it and sent as `structuredContent`.
+- A `ToolError` is an error result the model reads. A `ToolRefusal`, returned or thrown, is one too, and `onCall` reports it as `denied` for `refused` with its code as `refusalReason`. Any other throw is logged and answered "failed on the server". When the tool has an `outputSchema`, its answer is parsed with it and sent as `structuredContent`.
 - **Images.** An image the tool shows the model with `ctx.attachments.put(blob, { showModel: true })` reaches a remote client as MCP image content (`{ type: "image", data, mimeType }`, base64), after the answer's text and in the order the tool put them. So one tool serves both audiences: an agent in this server sees the image through its run, a remote client sees it in the tool result. A tool that answers nothing (`undefined`) and shows images is answered with the images alone. `structuredContent` is unchanged. Remotely, the type (`mimeType`, else `blob.type`) must be `image/*`, other types throw a `ToolError`. A `put` without `showModel` still throws, and the record a remote `put` answers names no stored bytes, so `get`, `read` and `file` of its id throw. The images are only sent when the tool succeeds.
 
 ```ts
@@ -591,6 +591,32 @@ A body field the route can go without (`logo?: File`) may be declared with `this
 
 A `McpToolError` thrown by a route is the tool's answer: the client gets its message as an `isError` result, which the model can read and act on. Any other error answers a generic error result, and the details stay in the server log.
 
+#### A param binder that refuses the call
+
+A plain param binder (a function in `params` that reads nothing of the model's, such as the workspace a credential acts for) may decide the call must not run. Throw an `McpToolError` and the call is refused with your words:
+
+```ts
+params: {
+  tenantId: async (req) => {
+    const tenant = await tenantOf(req);
+    if (!tenant.allowed) {
+      throw new McpToolError("This connection can no longer read this workspace. Reconnect it.", {
+        reason: "not-allowed",
+      });
+    }
+    return tenant.id;
+  },
+},
+```
+
+- The model reads the message as written, and the route is not dispatched. Write it for the model: it is the app's own text, and the model may relay it to the user.
+- `onCall` reports the call as `denied` for `refused`, with the error's `reason` as `refusalReason`. The reason is for your log and is never sent to the client.
+- A `ToolRefusal` (see [tool refusals](./ai-tool-refusals.md)) thrown from a binder is refused the same way, its `code` as the reason.
+- Nothing else passes. Any other throw from a plain binder, a bare `ToolError` included, is still a server failure: it is logged, and the model reads only `"<tool>" failed on the server.`
+- A model-facing param's resolver (`this.param({ bind })`) is unchanged: a `ToolError` it throws is passed on for the model to correct its input, and is reported as an `error`.
+
+`new McpToolError(message, status)` still works. The second argument may instead be `{ status?, reason?, cause? }`.
+
 ### Auditing calls
 
 `onCall` is told about every remote tool call once it has been answered: the ones that ran, the ones that failed, and the ones that were refused. Use it for an audit log.
@@ -622,7 +648,8 @@ remote: {
 | `user`, `via`, `credentialId`, `clientId`, `scopes` | Who called, from the resolver's principal. `credentialId` is the OAuth grant (one user's consent to one client) or the API key's id, never the secret. `clientId` is `null` for an API key. |
 | `tool`, `arguments` | The tool's name and the arguments as the client sent them, file data included. Keep only what you need. |
 | `outcome` | `ok`, `error` (invalid arguments, a `McpToolError`, a route that answered 4xx or 5xx, a timeout, a crash) or `denied`. |
-| `reason` | For `denied`: `unknown-tool` (out of the credential's scopes, behind a feature that is off, or not there), `approval-declined`, `approval-unavailable` (the client cannot ask), `approval-invalid`, `approval-replayed`, `approval-required`, or `forbidden` (the route answered 401 or 403). |
+| `reason` | For `denied`: `unknown-tool` (out of the credential's scopes, behind a feature that is off, or not there), `approval-declined`, `approval-unavailable` (the client cannot ask), `approval-invalid`, `approval-replayed`, `approval-required`, `forbidden` (the route answered 401 or 403), or `refused` (the app refused the call: a param binder threw an `McpToolError`, or a native tool a `ToolRefusal`; see [above](#a-param-binder-that-refuses-the-call)). |
+| `refusalReason` | For `refused`: the `McpToolError`'s `reason`, or the `ToolRefusal`'s `code`, when there is one. Never sent to the client. |
 | `message`, `status`, `error` | What the client was told, the route's error status, and, for an unexpected failure, what was thrown (logged; the client is only told the tool failed). |
 | `approved` | Whether the user approved this call. |
 | `durationMs` | How long the call took to answer. For a legacy client that includes the wait for the user's approval. |

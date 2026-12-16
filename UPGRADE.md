@@ -11,6 +11,32 @@ the tool from being offered remotely (remotely it is never sent). `"input"` and
 binders without `optionalFile` behave exactly as before: the file is required,
 and a tool with a required bound file is still local only.
 
+## MCP: a plain param binder may refuse a call with its own reason (#1486)
+
+A plain param binder (a function in a route tool's `params`) may now throw an
+`McpToolError` to refuse the call: the model reads its message as written, the
+route is not dispatched, and nothing is logged. `route.mcp.remote.onCall`
+reports the call as `outcome: "denied"`, `reason: "refused"`, with the error's
+`reason` (`new McpToolError(message, { reason })`) as the new `refusalReason`.
+A `ToolRefusal` thrown from a binder is refused the same way, its `code` as the
+reason. Any other throw from a binder, a bare `ToolError` included, is still a
+logged `"<tool>" failed on the server.` See
+[A param binder that refuses the call](docs/mcp.md#a-param-binder-that-refuses-the-call).
+
+**Behaviour changes:**
+
+- A binder that used to throw an `McpToolError` got a logged server failure;
+  it now refuses the call with its message. Throw a plain `Error` to keep the
+  old behaviour.
+- A remote native tool's `ToolRefusal` (returned or thrown) was reported to
+  `onCall` as `error`; it is now `denied` for `refused`, with its `code` as
+  `refusalReason`. The model still reads the same message.
+- `McpCallDenial` gains `"refused"`. An exhaustive `switch` over it needs a
+  `"refused"` case.
+
+`new McpToolError(message, status)` still works; the second argument may now
+also be `{ status?, reason?, cause? }`.
+
 ## The remote MCP endpoint matches the host a trusted proxy forwards (#1484)
 
 **Behaviour change, only behind `route.domains.trustProxy`.**

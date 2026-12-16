@@ -29,6 +29,7 @@ import {
   McpCallRefusedError,
   McpRegistry,
   McpToolError,
+  isMcpRefusal,
   mcpCallOf,
   type McpCallContext,
   type McpCaller,
@@ -540,6 +541,9 @@ describe("for a remote caller", () => {
     const returned = await run().catch((error) => error);
     expect(returned).toBeInstanceOf(McpToolError);
     expect(returned.message).toBe("That page is locked.");
+    // Reported to onCall as the app's refusal, its code the reason (#1486).
+    expect(returned.reason).toBe("locked");
+    expect(isMcpRefusal(returned)).toBe(true);
 
     behave = async () => {
       throw new ToolRefusal("locked", "That page is locked.");
@@ -547,6 +551,8 @@ describe("for a remote caller", () => {
     const thrown = await run().catch((error) => error);
     expect(thrown).toBeInstanceOf(McpToolError);
     expect(thrown.message).toBe("That page is locked.");
+    expect(thrown.reason).toBe("locked");
+    expect(isMcpRefusal(thrown)).toBe(true);
     expect(console.error).not.toHaveBeenCalled();
   });
 
