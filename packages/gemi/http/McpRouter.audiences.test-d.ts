@@ -27,11 +27,16 @@ class CreateProductRequest extends HttpRequest<
 
 class RenameRequest extends HttpRequest<{ name: string; note?: string }, {}> {}
 
+class UpdateItemRequest extends HttpRequest<{ name: string; logo?: File; cover: File }, {}> {}
+
 class ProductController extends Controller {
   create(req = new CreateProductRequest()) {
     return { id: 1, orgId: req.params.orgId };
   }
   rename(req = new RenameRequest()) {
+    return { ok: true };
+  }
+  updateItem(req = new UpdateItemRequest()) {
     return { ok: true };
   }
 }
@@ -59,6 +64,7 @@ class Api extends ApiRouter {
     "/:orgId/products": this.post(ProductController, "create"),
     "/:orgId/orders/:orderId": this.resource(OrderController),
     "/products/:id/name": this.put(ProductController, "rename"),
+    "/items/:itemId": this.put(ProductController, "updateItem"),
     "/health": this.get(() => ({ ok: true })),
   };
 }
@@ -243,6 +249,27 @@ describe("fromApiRouteFor", () => {
             agent: { files: { image: "input" } },
             // @ts-expect-error the body has an `image: File`
             remote: { casing: "camel" },
+          },
+        }),
+      };
+    }
+    void Mcp;
+  });
+
+  test("optionalFile is for an optional body field, in every audience (#1491)", () => {
+    class Mcp extends McpRouter<Routes> {
+      routes = {
+        ...this.fromApiRouteFor("PUT", "/items/:itemId", {
+          name: "update_item",
+          description: "x",
+          input: s.object({ name: s.string() }),
+          params: { itemId: "input" },
+          files: { logo: "input", cover: "input" },
+          audiences: {
+            agent: { files: { logo: this.optionalFile((ctx) => ctx.turn.attachments[0]) } },
+            remote: { files: { logo: this.optionalFile("input") } },
+            // @ts-expect-error `cover` is required by the body
+            other: { files: { cover: this.optionalFile("input") } },
           },
         }),
       };

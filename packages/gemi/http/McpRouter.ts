@@ -138,6 +138,32 @@ export type McpFileBinder = (
   call: McpCallContext,
 ) => string | undefined | Promise<string | undefined>;
 
+/**
+ * A file field the route may go without (#1491): the body's field is optional
+ * (`logo?: File`), and a call that sends no file still reaches the route.
+ * Built with `McpRouter.optionalFile`, around what a required field would be
+ * declared with:
+ *
+ * - `this.optionalFile("input")`: the model may name an attachment, or send
+ *   nothing. A remote caller may send a file object, `null`, or nothing.
+ * - `this.optionalFile(binder)`: the binder picks the file, and its `undefined`
+ *   sends none rather than refusing the call. A remote caller has no tool
+ *   context to run a binder with, so remotely the field is never sent — and,
+ *   unlike a required bound file, it does not keep the tool from being
+ *   offered remotely.
+ *
+ * Accepted only for an optional body field: on a required one the route would
+ * refuse the call that sends no file.
+ */
+export class McpOptionalFile<D extends McpFileBinder | "input" = McpFileBinder | "input"> {
+  readonly __internal_brand = "McpOptionalFile";
+
+  constructor(readonly binder: D) {}
+}
+
+/** One file field's declaration: bound, the model's, or either of those, optional. */
+export type McpFileDeclaration = McpFileBinder | "input" | McpOptionalFile;
+
 // --- reading the route table -------------------------------------------------
 
 /** `Methods[M][K]`, exactly as `useMutation` splits `RPC` — plus `GET`. */
@@ -214,6 +240,19 @@ type BinaryKeys<B> =
 /** What the model fills in as JSON: the body minus its binary fields. */
 type JsonBody<B> = Omit<B, BinaryKeys<B>>;
 
+/** The binary fields the body may go without, `logo?: File`. */
+type OptionalBinaryKeys<B> = {
+  [K in BinaryKeys<B>]-?: {} extends Pick<B, K> ? K : never;
+}[BinaryKeys<B>];
+
+/**
+ * What a binary field may be declared as: `McpOptionalFile` only when the body
+ * field is optional, since a required one would refuse a call without a file.
+ */
+type FileDeclarationFor<B, X> = X extends OptionalBinaryKeys<B>
+  ? McpFileDeclaration
+  : McpFileBinder | "input";
+
 // --- checking the meta -------------------------------------------------------
 
 /**
@@ -282,7 +321,7 @@ type FilesMeta<B, F> =
       : {
           files: F &
             NoInfer<
-              { [X in BinaryKeys<B>]: McpFileBinder | "input" } & {
+              { [X in BinaryKeys<B>]: FileDeclarationFor<B, X> } & {
                 [X in Exclude<keyof F, BinaryKeys<B>>]: never;
               }
             >;
@@ -469,7 +508,8 @@ export type McpRouteMeta<
 /**
  * What the model sends a tool, as the registry builds its `inputSchema`: the
  * `input` schema's fields, a string for every `"input"` path param (optional
- * when the url makes it optional) and every `"input"` file field, and the
+ * when the url makes it optional) and every `"input"` file field (optional when
+ * declared `this.optionalFile("input")`), and the
  * model-facing field of every `this.param(...)`, under its `as` or the param's
  * own name. Bound params and files are not in it.
  */
@@ -488,6 +528,8 @@ export type McpToolInput<I, K, P, F> = Prettify<
       : never]-?: P[X] extends McpModelParam<infer V, any> ? V : never;
   } & {
     -readonly [X in keyof F as F[X] extends "input" ? X : never]-?: string;
+  } & {
+    -readonly [X in keyof F as F[X] extends McpOptionalFile<"input"> ? X : never]?: string;
   }
 >;
 
@@ -513,7 +555,7 @@ export type McpRouteMetaRuntime = {
   annotations?: McpToolAnnotations;
   feature?: string;
   params?: Record<string, McpParamDeclaration>;
-  files?: Record<string, McpFileBinder | "input">;
+  files?: Record<string, McpFileDeclaration>;
   result?: McpResultProjection;
   output?: AnySchema;
 };
@@ -738,7 +780,7 @@ export type McpAudienceMeta<D = any> = {
   /** Merged over the shared `params`, param by param. */
   params?: Record<string, McpParamDeclaration>;
   /** Merged over the shared `files`, field by field. */
-  files?: Record<string, McpFileBinder | "input">;
+  files?: Record<string, McpFileDeclaration>;
   /** Replaces the shared `result`. Handed the route's answer and the call. */
   result?: (data: D, call: McpResultContext) => unknown;
   output?: AnySchema;
@@ -772,12 +814,24 @@ type AudienceInputCheck<B, I, A1> = "input" extends keyof A1
         : { input: Schema<JsonBody<B>> }
     : unknown;
 
+type RequiredDeclaredOptional<B, MF> = {
+  [X in keyof MF]: MF[X] extends McpOptionalFile<any>
+    ? X extends OptionalBinaryKeys<B>
+      ? never
+      : X
+    : never;
+}[keyof MF];
+
 type AudienceFilesCheck<B, MF> =
   IsLoose<B> extends true
     ? unknown
     : [Exclude<BinaryKeys<B>, keyof MF>] extends [never]
       ? [Exclude<keyof MF, BinaryKeys<B>>] extends [never]
-        ? unknown
+        ? [RequiredDeclaredOptional<B, MF>] extends [never]
+          ? unknown
+          : {
+              "optionalFile on a field the route's body requires": RequiredDeclaredOptional<B, MF>;
+            }
         : { "files the route's body does not have": Exclude<keyof MF, BinaryKeys<B>> }
       : { "file fields left undeclared": Exclude<BinaryKeys<B>, keyof MF> };
 
@@ -1014,6 +1068,27 @@ export class McpRouter<R = McpRoutes> {
   }
 
   /**
+   * Declares a file field the route may go without (#1491), for a body field
+   * like `logo?: File`:
+   *
+   * ```ts
+   * "update-item": this.fromApiRoute("PUT", "/items/:itemId", {
+   *   description: "Rename an item, and optionally replace its logo.",
+   *   input: s.object({ name: s.string() }),
+   *   params: { itemId: "input" },
+   *   files: { logo: this.optionalFile("input") },
+   * }),
+   * ```
+   *
+   * With `"input"`, the model (or a remote caller) may send a file or nothing.
+   * With a binder, its `undefined` sends no file; remotely the field is never
+   * sent, and the tool is still offered. See `McpOptionalFile`.
+   */
+  optionalFile<const D extends McpFileBinder | "input">(binder: D): McpOptionalFile<D> {
+    return new McpOptionalFile(binder);
+  }
+
+  /**
    * Registers an `AgentTool` as a tool of the registry (#759): an operation
    * that is not one route — it composes several, runs a model, or reports
    * progress while it works — listed, filtered, scoped and projected beside the
@@ -1061,7 +1136,7 @@ export class McpRouter<R = McpRoutes> {
     I extends AnySchema | undefined = undefined,
     O extends AnySchema | undefined = undefined,
     const P extends Record<string, McpParamDeclaration> = {},
-    const F extends Record<string, McpFileBinder | "input"> = {},
+    const F extends Record<string, McpFileDeclaration> = {},
     const T extends readonly string[] = readonly [],
     RR = never,
   >(
@@ -1124,7 +1199,7 @@ export class McpRouter<R = McpRoutes> {
     I extends AnySchema | undefined = undefined,
     O extends AnySchema | undefined = undefined,
     const P extends Record<string, McpParamDeclaration> = {},
-    const F extends Record<string, McpFileBinder | "input"> = {},
+    const F extends Record<string, McpFileDeclaration> = {},
     SR = never,
     D extends string | undefined = undefined,
     const T extends readonly string[] = readonly [],

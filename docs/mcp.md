@@ -568,7 +568,24 @@ A remote client has no attachment store, so a file input is `{ name, mimeType, d
 remote: { /* ... */ files: { maxBytes: 5 * 1024 * 1024, fetchUrls: { allow: ["cdn.example.com"] } } },
 ```
 
-Tools with a bound (non-`input`) file are not offered remotely.
+Tools with a required bound (non-`input`) file are not offered remotely: a binder needs the agent run's tool context, and a remote call has none.
+
+#### Optional files
+
+A body field the route can go without (`logo?: File`) may be declared with `this.optionalFile(...)`, around `"input"` or a binder, so the tool can change other fields without an upload:
+
+```ts
+"update-item": this.fromApiRoute("PUT", "/items/:itemId", {
+  description: "Rename an item, and optionally replace its logo",
+  input: s.object({ name: s.string() }),
+  params: { itemId: "input" },
+  files: { logo: this.optionalFile("input") },
+}),
+```
+
+- **`this.optionalFile("input")`:** a local model may name an attachment or send `null`. A remote caller's `logo` is left out of the tool's `required`, and may be a file object, `null`, or left out. `null` or left out sends no file to the route.
+- **`this.optionalFile(binder)`:** the binder's `undefined` sends no file instead of refusing the call. A remote caller has no tool context to run the binder with, so remotely the field is not in the input schema and no file is sent, and the tool is still offered remotely.
+- It is accepted only on an optional body field: on a required one it is a type error, since the route would refuse a call without a file. A plain `"input"` or binder on an optional field works as before, with the file required.
 
 ### Errors
 

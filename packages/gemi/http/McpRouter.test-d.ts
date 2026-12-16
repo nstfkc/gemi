@@ -28,6 +28,8 @@ class RenameRequest extends HttpRequest<{ name: string; note?: string }, {}> {}
 
 class TouchRequest extends HttpRequest<{ note?: string }, {}> {}
 
+class UpdateItemRequest extends HttpRequest<{ name: string; logo?: File; cover: File }, {}> {}
+
 class ProductController extends Controller {
   create(req = new CreateProductRequest()) {
     return { id: 1, orgId: req.params.orgId };
@@ -36,6 +38,9 @@ class ProductController extends Controller {
     return { ok: true };
   }
   touch(req = new TouchRequest()) {
+    return { ok: true };
+  }
+  updateItem(req = new UpdateItemRequest()) {
     return { ok: true };
   }
 }
@@ -70,6 +75,7 @@ class Api extends ApiRouter {
     "/org": OrgRouter,
     "/products/:id/name": this.put(ProductController, "rename"),
     "/products/:id/touch": this.patch(ProductController, "touch"),
+    "/items/:itemId": this.put(ProductController, "updateItem"),
     "/health": this.get(() => ({ ok: true })),
   };
 }
@@ -278,6 +284,52 @@ describe("fromApiRoute", () => {
         }),
       };
     }
+  });
+
+  test("an optional file field may be declared optionalFile, a required one may not (#1491)", () => {
+    class Mcp extends McpRouter<Routes> {
+      routes = {
+        "update-item": this.fromApiRoute("PUT", "/items/:itemId", {
+          description: "Update an item",
+          input: s.object({ name: s.string() }),
+          params: { itemId: "input" },
+          files: { logo: this.optionalFile("input"), cover: "input" },
+        }),
+        "update-item-bound": this.fromApiRoute("PUT", "/items/:itemId", {
+          description: "Update an item",
+          input: s.object({ name: s.string() }),
+          params: { itemId: "input" },
+          files: { logo: this.optionalFile((ctx) => ctx.turn.attachments[0]), cover: "input" },
+        }),
+        // Today's declarations of an optional field still compile.
+        "update-item-required-logo": this.fromApiRoute("PUT", "/items/:itemId", {
+          description: "Update an item",
+          input: s.object({ name: s.string() }),
+          params: { itemId: "input" },
+          files: { logo: "input", cover: "input" },
+        }),
+        "update-item-optional-cover": this.fromApiRoute("PUT", "/items/:itemId", {
+          description: "Update an item",
+          input: s.object({ name: s.string() }),
+          params: { itemId: "input" },
+          // @ts-expect-error `cover` is required by the body, so it cannot be optional
+          files: { logo: "input", cover: this.optionalFile("input") },
+        }),
+      };
+    }
+    type InputOf<D> = D extends McpRouteDeclaration<any, any, infer I, any> ? I : never;
+    const mcp = new Mcp();
+    expectTypeOf<InputOf<(typeof mcp.routes)["update-item"]>>().toEqualTypeOf<{
+      name: string;
+      itemId: string;
+      cover: string;
+      logo?: string;
+    }>();
+    expectTypeOf<InputOf<(typeof mcp.routes)["update-item-bound"]>>().toEqualTypeOf<{
+      name: string;
+      itemId: string;
+      cover: string;
+    }>();
   });
 
   test("credentials answers headers and cookies, and nothing else", () => {
