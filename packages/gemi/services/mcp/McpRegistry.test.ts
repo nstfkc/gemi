@@ -11,6 +11,7 @@ import { AgentController, MemoryAgentStore, MemoryLiveRuns } from "../../ai/Agen
 import { toResponsesTools } from "../../ai/providers/request";
 import { fakeProvider } from "../../ai/providers/fakeProvider";
 import { s } from "../../ai/Schema";
+import { ToolError, ToolRefusal } from "../../ai/redact";
 import { MemoryAttachmentStore, ScopedAttachments } from "../../ai/store/Attachments";
 import type { AgentMessage, ClientTurn } from "../../ai/types";
 import { App } from "../../app/App";
@@ -33,7 +34,7 @@ import type { ReadResult } from "../file-storage/drivers/types";
 import { ServiceProvider } from "../../support/ServiceProvider";
 import { ApiRouteDispatcher } from "../router/ApiRouteDispatcher";
 import { createFlatApiRoutes } from "../router/createFlatApiRoutes";
-import { McpRegistry, McpToolError, type McpCallContext, type McpCaller } from "./McpRegistry";
+import { McpRegistry, McpToolError, isMcpRefusal, type McpCallContext, type McpCaller } from "./McpRegistry";
 import { toAgentTools } from "./toAgentTools";
 
 /**
@@ -962,6 +963,97 @@ describe("binders given the call (#756)", () => {
   });
 });
 
+describe("a plain binder refusing the call (#1486)", () => {
+  /** What the tenant binder does this call. */
+  let tenant: () => string = () => "org_alice";
+
+  class TenantMcp extends McpRouter<CreateRPC<Api>> {
+    routes = {
+      "tenant-orders": this.fromApiRoute("GET", "/:orgId/orders", {
+        description: "List the orders of the workspace this connection acts for",
+        input: s.object({ status: s.string() }),
+        params: { orgId: () => tenant() },
+      }),
+    };
+  }
+  const registry = () => new McpRegistry(new TenantMcp(), resolve(ApiRouteDispatcher));
+  const local = () =>
+    ({ kind: "local", req: new HttpRequest(new Request("http://gemi.dev/api/agent", { headers: alice })) }) as const;
+  const REFUSAL = "This connection can no longer read this workspace. Reconnect it.";
+
+  beforeEach(() => {
+    tenant = () => "org_alice";
+  });
+
+  test("an McpToolError from a plain binder reaches the model with its own message, and nothing is dispatched", async () => {
+    tenant = () => {
+      throw new McpToolError(REFUSAL, { reason: "not-allowed" });
+    };
+    const { result } = await runTool(alice, "tenant-orders", { status: "open" }, { registry: registry() });
+
+    expect(result).toMatchObject({ status: "error", error: { message: REFUSAL } });
+    expect(handled).toEqual([]);
+    expect(console.error).not.toHaveBeenCalled();
+
+    const error = await registry()
+      .execute(local(), "tenant-orders", { status: "open" })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(McpToolError);
+    expect(error).toMatchObject({ message: REFUSAL, reason: "not-allowed" });
+    expect(isMcpRefusal(error)).toBe(true);
+  });
+
+  test("a ToolRefusal from a plain binder is the same refusal, its code the reason", async () => {
+    tenant = () => {
+      throw new ToolRefusal("plan_changed", "This workspace's plan no longer includes orders.");
+    };
+    const error = await registry()
+      .execute(local(), "tenant-orders", { status: "open" })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(McpToolError);
+    expect(error).toMatchObject({
+      message: "This workspace's plan no longer includes orders.",
+      reason: "plan_changed",
+    });
+    expect(isMcpRefusal(error)).toBe(true);
+  });
+
+  test("any other throw from a plain binder, a bare ToolError too, stays the server's and is logged", async () => {
+    for (const thrown of [new Error("connection refused at db.internal:5432"), new ToolError("internal words")]) {
+      vi.mocked(console.error).mockClear();
+      tenant = () => {
+        throw thrown;
+      };
+      const { result } = await runTool(alice, "tenant-orders", { status: "open" }, { registry: registry() });
+      expect(result).toMatchObject({
+        status: "error",
+        error: { message: '"tenant-orders" failed on the server.' },
+      });
+
+      const error = await registry()
+        .execute(local(), "tenant-orders", { status: "open" })
+        .catch((e: unknown) => e);
+      expect(error).toMatchObject({ message: '"tenant-orders" failed on the server.', status: 500 });
+      expect(isMcpRefusal(error)).toBe(false);
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining('Binding the param "orgId" of "tenant-orders" failed'),
+        thrown,
+      );
+    }
+    expect(handled).toEqual([]);
+  });
+
+  test("an McpToolError keeps its status when given as a number or in options", () => {
+    expect(new McpToolError("gone", 404)).toMatchObject({ status: 404 });
+    expect(new McpToolError("gone", { status: 404, reason: "deleted" })).toMatchObject({
+      status: 404,
+      reason: "deleted",
+    });
+    expect(new McpToolError("plain")).not.toHaveProperty("reason");
+    expect(isMcpRefusal(new McpToolError("made by the app"))).toBe(false);
+  });
+});
+
 describe("params the model names in its own terms (#767)", () => {
   /** The site's pages by path, as an app would look them up. */
   const PAGE_IDS: Record<string, string> = { "/": "pg_home", "/about": "pg_about", "/a/b": "a/b" };
@@ -1097,6 +1189,8 @@ describe("params the model names in its own terms (#767)", () => {
       .catch((e: McpToolError) => e);
     expect(error).toBeInstanceOf(McpToolError);
     expect((error as McpToolError).status).toBe(404);
+    // The resolver's error is passed on as it is, not as the app refusing the call (#1486).
+    expect(isMcpRefusal(error)).toBe(false);
   });
 
   test("any other throw is a server failure, logged, without its message", async () => {

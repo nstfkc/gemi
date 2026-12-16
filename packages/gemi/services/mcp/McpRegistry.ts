@@ -300,20 +300,74 @@ export type McpToolFilter = {
   tags?: readonly string[];
 };
 
+/** What an `McpToolError` carries besides its message. */
+export type McpToolErrorOptions = {
+  /** The HTTP status the failure stands for, if any. */
+  status?: number;
+  /**
+   * The app's own reason, for its call log rather than the model: reported to
+   * `route.mcp.remote.onCall` as `refusalReason` when the error is a refusal
+   * (#1486). Never shown to the model.
+   */
+  reason?: string;
+  cause?: unknown;
+};
+
 /**
  * A failure the model is meant to read: a 4xx from the route, a missing file,
  * a bad argument. v2 turns it into `isError: true` rather than a protocol
  * error. Anything else thrown from `execute` is the caller's mistake or the
  * server's, not the model's.
+ *
+ * A param binder may throw one to refuse the call (#1486): the message is the
+ * app's, and the model reads it as written.
+ *
+ * ```ts
+ * throw new McpToolError("This connection can no longer read this workspace. Reconnect it.", {
+ *   reason: "not-allowed",
+ * });
+ * ```
  */
 export class McpToolError extends ToolError {
-  constructor(
-    message: string,
-    readonly status?: number,
-  ) {
-    super(message);
+  readonly status?: number;
+  /** The app's own reason (#1486), from `options.reason`. */
+  declare readonly reason?: string;
+
+  constructor(message: string, statusOrOptions?: number | McpToolErrorOptions) {
+    const options: McpToolErrorOptions =
+      typeof statusOrOptions === "number" ? { status: statusOrOptions } : (statusOrOptions ?? {});
+    super(message, options.cause !== undefined ? { cause: options.cause } : {});
     this.name = "McpToolError";
+    if (options.status !== undefined) this.status = options.status;
+    if (options.reason !== undefined) this.reason = options.reason;
   }
+}
+
+/**
+ * The refusals `execute` passes on as the app's (#1486): an `McpToolError` a
+ * plain param binder threw, and a native tool's `ToolRefusal`. Kept here
+ * rather than on the error, so an app cannot mark its own error as one.
+ */
+const refusals = new WeakSet<McpToolError>();
+
+/** Marks `error` as the app refusing the call, and returns it. */
+function asRefusal(error: McpToolError): McpToolError {
+  refusals.add(error);
+  return error;
+}
+
+/**
+ * Whether `error` is the app refusing the call (#1486) rather than a failure:
+ * what `route.mcp.remote.onCall` reports as `denied` for `"refused"`.
+ * @internal
+ */
+export function isMcpRefusal(error: unknown): boolean {
+  return error instanceof McpToolError && refusals.has(error);
+}
+
+/** A `ToolRefusal` as the remote model reads it: its message, with its code as the reason. */
+function refusalOf(refusal: ToolRefusal): McpToolError {
+  return asRefusal(new McpToolError(refusal.message, { reason: refusal.code, cause: refusal }));
 }
 
 /**
@@ -1261,6 +1315,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
         throw new McpToolError(`"${name}" did not finish within ${timeoutMs} ms.`, 504);
       }
       if (error instanceof McpToolError) throw error;
+      if (error instanceof ToolRefusal) throw refusalOf(error);
       if (error instanceof ToolError || error instanceof McpCallRefusedError) {
         // The tool's own refusal, for the model to read and correct — or a
         // route it composes that this caller cannot reach.
@@ -1272,8 +1327,9 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
 
     // A returned refusal (#1474) reaches the remote model as the tool's
     // error, as a thrown one does, never as a result: its message is not
-    // enumerable, so serialised it would read as an empty success.
-    if (output instanceof ToolRefusal) throw new McpToolError(output.message);
+    // enumerable, so serialised it would read as an empty success. Its code
+    // is the refusal's reason for `onCall` (#1486).
+    if (output instanceof ToolRefusal) throw refusalOf(output);
 
     const failed = (why: string) => {
       console.error(`[gemi/mcp] "${name}" ${why}`);
@@ -1327,7 +1383,9 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
               () => modelParam.param.bind(input[modelParam.key], req, call),
               { refusals: true },
             )
-          : await this.bind(plan, `the param "${param.name}"`, () => binder!(req, call));
+          : await this.bind(plan, `the param "${param.name}"`, () => binder!(req, call), {
+              appRefusals: true,
+            });
         if (value === undefined || value === null || value === "") {
           console.error(
             `[gemi/mcp] The ${modelParam ? "resolver" : "binder"} for "${param.name}" of "${plan.descriptor.name}" returned ${JSON.stringify(value)}.`,
@@ -1593,17 +1651,27 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
    * own words, so "there is no such page" is something the model can fix. A
    * plain binder reads nothing of the model's, and its throw stays the
    * server's.
+   *
+   * With `appRefusals`, a plain binder may still refuse the call on purpose
+   * (#1486): an `McpToolError` (the app's own words, by an explicit class) or
+   * a `ToolRefusal` is passed on for the model to read and reported to
+   * `onCall` as refused, with its reason. Nothing else is: a crash, or a bare
+   * `ToolError`, stays the server's and is logged.
    */
   private async bind<T>(
     plan: { descriptor: { name: string } },
     what: string,
     fn: () => T | Promise<T>,
-    options: { refusals?: boolean } = {},
+    options: { refusals?: boolean; appRefusals?: boolean } = {},
   ): Promise<T> {
     try {
       return await fn();
     } catch (error) {
       if (options.refusals && error instanceof ToolError) throw error;
+      if (options.appRefusals) {
+        if (error instanceof McpToolError) throw asRefusal(error);
+        if (error instanceof ToolRefusal) throw refusalOf(error);
+      }
       console.error(`[gemi/mcp] Binding ${what} of "${plan.descriptor.name}" failed:`, error);
       throw new McpToolError(`"${plan.descriptor.name}" failed on the server.`, 500);
     }

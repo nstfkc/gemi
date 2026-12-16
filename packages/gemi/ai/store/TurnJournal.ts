@@ -191,7 +191,14 @@ function snapshot(message: AgentMessage): AgentMessage {
  *   without one, so the history stays valid for the provider (a call with no
  *   output is a 400) and the model reads what happened to it;
  * - the same reason on any sub-run under its tool calls that never finished,
- *   which would otherwise draw a cursor of its own.
+ *   which would otherwise draw a cursor of its own;
+ * - a partial `output` part left out: an answer object cut off mid-stream.
+ *
+ * A finished message is left as it is, open calls and all. Some finishes leave
+ * calls that never ran on purpose (`awaiting-input` for the next turn to
+ * answer, `error` when the model call failed before its tools ran), and an
+ * `interrupted` result would tell the model they may have run, which is false.
+ * The next turn closes such calls the way it always has.
  *
  * `settled` is the messages that changed, for the caller to write back. Running
  * this again on its own output changes nothing, which is what makes it safe to
@@ -205,39 +212,51 @@ export async function settleInterrupted(
   let resolved: Set<string> | null = null;
   const out = messages.slice();
 
+  const resolvedIds = () =>
+    // Computed once, and only for a thread that has something to settle,
+    // which is almost never.
+    (resolved ??= new Set(
+      messages.flatMap((held) =>
+        held.content.flatMap((part) => (part.type === "tool-result" ? [part.toolCallId] : [])),
+      ),
+    ));
+
   for (let at = 0; at < out.length; at++) {
     const message = out[at]!;
     if (message.role !== "assistant" || message.finishReason !== undefined) continue;
     if (message.runId && (await isLive(message.runId))) continue;
 
-    // Computed once, and only for a thread that has something to settle,
-    // which is almost never.
-    resolved ??= new Set(
-      messages.flatMap((held) =>
-        held.content.flatMap((part) => (part.type === "tool-result" ? [part.toolCallId] : [])),
-      ),
-    );
-
-    const content = message.content.map((part) =>
-      part.type === "tool-call" ? closeCall(part as ToolCallPart) : part,
-    );
-    for (const part of message.content) {
-      if (part.type !== "tool-call" || resolved.has(part.toolCallId)) continue;
-      const result: ToolResultPart = {
-        type: "tool-result",
-        toolCallId: part.toolCallId,
-        name: part.name,
-        status: "denied",
-        cause: "interrupted",
-      };
-      content.push(result);
-    }
+    const content = message.content.flatMap((part): AgentMessage["content"] => {
+      if (part.type === "tool-call") return [closeCall(part as ToolCallPart)];
+      // An answer object cut off mid-stream is not one: it was never checked
+      // against the schema, and a UI would draw it as still arriving.
+      if (part.type === "output" && part.partial) return [];
+      return [part];
+    });
+    content.push(...openCalls(message, resolvedIds()));
     const closed: AgentMessage = { ...message, content, finishReason: "interrupted" };
     out[at] = closed;
     settled.push(closed);
   }
 
   return { messages: out, settled };
+}
+
+/** A `denied` result with `cause: "interrupted"` for each call in `message`
+ *  that has no result anywhere in the thread. */
+function openCalls(message: AgentMessage, resolved: Set<string>): ToolResultPart[] {
+  const results: ToolResultPart[] = [];
+  for (const part of message.content) {
+    if (part.type !== "tool-call" || resolved.has(part.toolCallId)) continue;
+    results.push({
+      type: "tool-result",
+      toolCallId: part.toolCallId,
+      name: part.name,
+      status: "denied",
+      cause: "interrupted",
+    });
+  }
+  return results;
 }
 
 /** A call as a dead run left it: its arguments are all there will ever be,

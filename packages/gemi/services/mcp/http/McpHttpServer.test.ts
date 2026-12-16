@@ -15,6 +15,7 @@ import { McpRouter } from "../../../http/McpRouter";
 import { ViewRouter } from "../../../http/ViewRouter";
 import { Kernel } from "../../../kernel";
 import { MemoryNonceStore } from "../../../ai/store/Nonces";
+import { ToolError, ToolRefusal } from "../../../ai/redact";
 import { McpToolError } from "../McpRegistry";
 import { McpApiKeyResolver } from "./callers";
 import type { McpCallEvent } from "./McpHttpServer";
@@ -89,6 +90,10 @@ const build = AgentTool.create({
   },
 });
 
+/** The workspace `list-pages` acts for: its plain binder (#1486). */
+const ownOrg = (req: HttpRequest<any, any>): string => req.ctx().user.orgId;
+let tenantOf: (req: HttpRequest<any, any>) => string = ownOrg;
+
 /** Asks unless `allow` says otherwise (#944). */
 let allow = true;
 const drawn: number[] = [];
@@ -131,7 +136,7 @@ class Mcp extends McpRouter<CreateRPC<Api>> {
     "list-pages": this.fromApiRoute("GET", "/:orgId/pages", {
       description: "List the pages",
       title: "List pages",
-      params: { orgId: (req) => req.ctx().user.orgId },
+      params: { orgId: (req) => tenantOf(req) },
       result: (pages) => ({ pages: pages.map(({ path }) => ({ path })) }),
       output: s.object({ pages: s.array(s.object({ path: s.string() })) }),
       tags: ["read"],
@@ -265,6 +270,7 @@ beforeEach(() => {
   handled.length = 0;
   drawn.length = 0;
   allow = true;
+  tenantOf = ownOrg;
   slow = async () => ({});
   noncesDown = false;
   audited.length = 0;
@@ -1119,6 +1125,80 @@ describe("onCall: an audit hook for every remote tool call", () => {
     expect(audited.map(({ outcome, reason }) => ({ outcome, reason }))).toEqual([
       { outcome: "denied", reason: "approval-unavailable" },
     ]);
+  });
+
+  describe("a plain binder refusing the call (#1486)", () => {
+    const REFUSAL = "This connection can no longer read this workspace. Reconnect it.";
+    const text = (result: any) => result.content[0].text;
+
+    test("an McpToolError reaches the model as written, and onCall hears it refused, with its reason", async () => {
+      tenantOf = () => {
+        throw new McpToolError(REFUSAL, { reason: "not-allowed" });
+      };
+      const { result } = await (await call("list-pages")).json();
+
+      expect(result.isError).toBe(true);
+      expect(text(result)).toBe(REFUSAL);
+      expect(handled).toEqual([]);
+      expect(console.error).not.toHaveBeenCalled();
+      expect(audited).toHaveLength(1);
+      expect(audited[0]).toMatchObject({
+        tool: "list-pages",
+        outcome: "denied",
+        reason: "refused",
+        refusalReason: "not-allowed",
+        message: REFUSAL,
+      });
+      expect(audited[0]).not.toHaveProperty("error");
+      expect(audited[0]).not.toHaveProperty("status");
+    });
+
+    test("without a reason, it is refused all the same, and has none", async () => {
+      tenantOf = () => {
+        throw new McpToolError(REFUSAL);
+      };
+      const { result } = await (await call("list-pages")).json();
+
+      expect(text(result)).toBe(REFUSAL);
+      expect(audited[0]).toMatchObject({ outcome: "denied", reason: "refused", message: REFUSAL });
+      expect(audited[0]).not.toHaveProperty("refusalReason");
+    });
+
+    test("a ToolRefusal is refused with its code as the reason", async () => {
+      tenantOf = () => {
+        throw new ToolRefusal("plan_changed", "This workspace's plan no longer includes pages.");
+      };
+      const { result } = await (await call("list-pages")).json();
+
+      expect(text(result)).toBe("This workspace's plan no longer includes pages.");
+      expect(audited[0]).toMatchObject({ outcome: "denied", reason: "refused", refusalReason: "plan_changed" });
+    });
+
+    test("any other throw stays a server failure: 500, logged, its words kept from the model", async () => {
+      for (const thrown of [new Error("connection refused at db.internal:5432"), new ToolError("internal words")]) {
+        audited.length = 0;
+        vi.mocked(console.error).mockClear();
+        tenantOf = () => {
+          throw thrown;
+        };
+        const { result } = await (await call("list-pages")).json();
+
+        expect(result.isError).toBe(true);
+        expect(text(result)).toBe('"list-pages" failed on the server.');
+        expect(audited[0]).toMatchObject({
+          outcome: "error",
+          status: 500,
+          message: '"list-pages" failed on the server.',
+        });
+        expect(audited[0]).not.toHaveProperty("reason");
+        expect(audited[0]).not.toHaveProperty("refusalReason");
+        expect(console.error).toHaveBeenCalledWith(
+          expect.stringContaining('Binding the param "orgId" of "list-pages" failed'),
+          thrown,
+        );
+      }
+      expect(handled).toEqual([]);
+    });
   });
 
   test("the hook is awaited before the answer is sent", async () => {
