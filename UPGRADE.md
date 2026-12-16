@@ -1,5 +1,16 @@
 # Unreleased
 
+## McpRouter: optional file fields, `this.optionalFile(...)` (#1491)
+
+New, no change to existing tools. A route whose body has an optional upload
+(`logo?: File`) can declare it `files: { logo: this.optionalFile("input") }`
+or `this.optionalFile(binder)`. The tool can then be called without a file, by
+a local agent and a remote MCP caller: the remote input schema leaves the field
+out of `required` and takes `null`, and an optional bound file no longer keeps
+the tool from being offered remotely (remotely it is never sent). `"input"` and
+binders without `optionalFile` behave exactly as before: the file is required,
+and a tool with a required bound file is still local only.
+
 ## MCP: body fields the server fills (#1492)
 
 `fromApiRoute` meta takes `body`: body fields set on the server, from a fixed

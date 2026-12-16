@@ -19,6 +19,7 @@ import type {
   McpMethod,
   McpModelParam,
   McpNativeToolMetaRuntime,
+  McpOptionalFile,
   McpParamBinder,
   McpResultProjection,
   McpRouteDeclaration,
@@ -413,6 +414,9 @@ const READABLE = /^(text\/|application\/([\w.+-]*\+)?(json|xml))/i;
 
 type PathParam = { name: string; modifier: string };
 
+/** One file field: who picks the file, and whether the route can go without one (#1491). */
+type FileField = { name: string; binder: McpFileBinder | "input"; optional: boolean };
+
 type Plan = {
   kind: "route";
   descriptor: McpRouteToolDescriptor;
@@ -420,15 +424,16 @@ type Plan = {
    * The same tool as a remote caller sees it: its `"input"` files are a file
    * object (`name`, `mimeType`, and base64 `data` or a `url`) rather than an
    * attachment id, since a remote client has no attachment store. `null` when
-   * the tool cannot be called remotely at all — it has a bound file, whose
-   * binder needs the run's tool context.
+   * the tool cannot be called remotely at all — it has a required bound
+   * file, whose binder needs the run's tool context. An optional bound file
+   * (`McpOptionalFile`) is left out of it, and never sent remotely.
    */
   remote: McpRouteToolDescriptor | null;
   params: PathParam[];
   paramBinders: Map<string, McpParamBinder>;
   /** Params the model names in its own terms: the input key, and the resolver. */
   modelParams: Map<string, { key: string; param: McpModelParam<any, any> }>;
-  fileFields: { name: string; binder: McpFileBinder | "input" }[];
+  fileFields: FileField[];
   jsonKeys: string[];
   /** Body fields the server fills, beside the model's input fields (#1492). */
   body?: Record<string, McpBodyField>;
@@ -840,13 +845,12 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       jsonKeys = Object.keys(base.properties);
     }
 
-    const fileFields = Object.entries(meta.files ?? {}).map(([field, binder]) => ({
-      name: field,
-      binder,
-    }));
-    for (const file of fileFields) {
-      assertBinder(where, `files.${file.name}`, file.binder);
-    }
+    const fileFields: FileField[] = Object.entries(meta.files ?? {}).map(([field, binder]) => {
+      const optional = isOptionalFile(binder);
+      const declared = optional ? binder.binder : binder;
+      assertBinder(where, optional ? `files.${field}'s optionalFile` : `files.${field}`, declared);
+      return { name: field, binder: declared, optional };
+    });
     if (meta.result !== undefined && typeof meta.result !== "function") {
       throw new Error(`${where}: result must be a function.`);
     }
@@ -905,15 +909,16 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     const remoteFiles: Record<string, AnySchema> = {};
     for (const file of fileFields) {
       if (file.binder === "input") {
+        const id = s.string();
         addExtra(
           file.name,
-          s
-            .string()
-            .describe(
-              "The id of an attachment the user uploaded or a tool produced (gemi_att_…), whose file is sent as this field.",
-            ),
+          (file.optional ? id.optional() : id).describe(
+            file.optional
+              ? "The id of an attachment the user uploaded or a tool produced (gemi_att_…), whose file is sent as this field, or null to send none."
+              : "The id of an attachment the user uploaded or a tool produced (gemi_att_…), whose file is sent as this field.",
+          ),
         );
-        remoteFiles[file.name] = this.remoteFileSchema();
+        remoteFiles[file.name] = this.remoteFileSchema(file.optional);
       }
     }
     // A bound file is not the model's, but it shares the form with the input,
@@ -955,7 +960,10 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       ...(meta.feature !== undefined ? { feature: meta.feature } : {}),
       ...(entry.source ? { source: entry.source } : {}),
     });
-    const remotelyCallable = fileFields.every((file) => file.binder === "input");
+    // A bound file needs the run's tool context, which a remote call has not
+    // got. An optional one is simply not sent; a required one keeps the tool
+    // local.
+    const remotelyCallable = fileFields.every((file) => file.binder === "input" || file.optional);
     const remote = !remotelyCallable
       ? null
       : fileFields.length === 0
@@ -967,6 +975,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
               base,
               s.object(withoutKeys(extras, Object.keys(remoteFiles))),
               remoteFiles,
+              new Set(fileFields.filter((file) => file.optional).map((file) => file.name)),
             ),
           });
 
@@ -994,8 +1003,11 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
    * against that would demand `data` and `url` both. Exactly one of the two is
    * checked when the file is read (`remoteFile`), where the refusal can say
    * so.
+   *
+   * An optional field (#1491) also takes `null`, which sends no file; it is
+   * left out of the tool's `required` by `combineSchemas`.
    */
-  private remoteFileSchema(): AnySchema {
+  private remoteFileSchema(optional = false): AnySchema {
     const { maxBytes, fetch } = this.files;
     // `contentEncoding` and `format` are JSON Schema 2020-12 keywords the
     // builder's own type does not name; they are hints for the client.
@@ -1015,17 +1027,23 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
         description: "An https URL the server downloads the file from, instead of data.",
       };
     }
+    const described = fetch
+      ? "A file, sent as base64 in data or fetched from url: exactly one of the two."
+      : "A file, sent as base64 in data.";
     const json: JSONSchema = {
-      type: "object",
-      description: fetch
-        ? "A file, sent as base64 in data or fetched from url: exactly one of the two."
-        : "A file, sent as base64 in data.",
+      // `required` and `additionalProperties` constrain only an object, so a
+      // `null` passes them.
+      type: (optional ? ["object", "null"] : "object") as JSONSchema["type"],
+      description: optional ? `${described} Optional: null or left out sends none.` : described,
       properties,
       required: ["name", "mimeType"],
       additionalProperties: false,
     };
     const keys = Object.keys(properties);
     const safeParse = (value: unknown) => {
+      if (optional && (value === null || value === undefined)) {
+        return { ok: true as const, value: undefined };
+      }
       if (typeof value !== "object" || value === null || Array.isArray(value)) {
         return { ok: false as const, errors: ["a file must be an object"] };
       }
@@ -1448,7 +1466,11 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
         appendField(form, key, value);
       }
       for (const field of plan.fileFields) {
-        form.append(field.name, await this.remoteFile(name, field.name, input[field.name]));
+        // An optional bound file has no binder to run remotely: never sent.
+        if (field.binder !== "input") continue;
+        const value = input[field.name];
+        if (field.optional && (value === undefined || value === null)) continue;
+        form.append(field.name, await this.remoteFile(name, field.name, value));
       }
       return form;
     }
@@ -1468,6 +1490,8 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
           : await this.bind(plan, `the file "${field.name}"`, () =>
               (field.binder as McpFileBinder)(ctx, call),
             );
+      // The route goes without it: nothing named, nothing sent.
+      if (field.optional && (id === undefined || id === null)) continue;
       if (typeof id !== "string" || id === "") {
         throw new McpToolError(
           `"${name}" needs a file for "${field.name}", and this turn has none. Ask the user to attach one.`,
@@ -2010,6 +2034,11 @@ function isModelParam(value: unknown): value is McpModelParam<any, any> {
   return value instanceof Object && (value as McpModelParam).__internal_brand === "McpModelParam";
 }
 
+/** A `this.optionalFile(...)` (#1491), by brand like `isModelParam`. */
+function isOptionalFile(value: unknown): value is McpOptionalFile {
+  return value instanceof Object && (value as McpOptionalFile).__internal_brand === "McpOptionalFile";
+}
+
 /** A `this.param(...)`, checked for a router written in JavaScript or behind a cast. */
 function assertModelParam(where: string, at: string, param: McpModelParam<any, any>) {
   if (param.as !== undefined && (typeof param.as !== "string" || param.as === "")) {
@@ -2113,10 +2142,13 @@ function combineSchemas(
   base: JSONSchema | undefined,
   extras: AnySchema,
   /**
-   * Required fields whose schemas are not `s`'s — a remote caller's files —
-   * each parsing its own value. `s.object` refuses a schema it did not build.
+   * Fields whose schemas are not `s`'s — a remote caller's files — each
+   * parsing its own value, required unless in `optional`. `s.object` refuses
+   * a schema it did not build.
    */
   handBuilt: Record<string, AnySchema> = {},
+  /** The hand-built fields that may be left out (#1491): not in `required`. */
+  optional: ReadonlySet<string> = new Set(),
 ): Schema<Record<string, unknown>> {
   const extra = extras.toJSONSchema();
   const handBuiltJson = Object.fromEntries(
@@ -2126,7 +2158,11 @@ function combineSchemas(
     ...(base ?? {}),
     type: "object",
     properties: { ...(base?.properties ?? {}), ...extra.properties, ...handBuiltJson },
-    required: [...(base?.required ?? []), ...(extra.required ?? []), ...Object.keys(handBuilt)],
+    required: [
+      ...(base?.required ?? []),
+      ...(extra.required ?? []),
+      ...Object.keys(handBuilt).filter((key) => !optional.has(key)),
+    ],
     additionalProperties: false,
   };
 
@@ -2146,13 +2182,13 @@ function combineSchemas(
     else out = { ...out, ...more.value };
     for (const [key, schema] of Object.entries(handBuilt)) {
       const field = (value as Record<string, unknown>)[key];
-      if (field === undefined) {
+      if (field === undefined && !optional.has(key)) {
         errors.push(`"${key}" is required`);
         continue;
       }
       const own = schema.safeParse(field);
       if (own.ok === false) errors.push(...own.errors.map((error) => `${key}: ${error}`));
-      else out[key] = own.value;
+      else if (own.value !== undefined) out[key] = own.value;
     }
     return errors.length > 0 ? { ok: false as const, errors } : { ok: true as const, value: out };
   };

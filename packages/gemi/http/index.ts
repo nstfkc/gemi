@@ -22,6 +22,8 @@ export {
   McpRouteDeclaration,
   type McpBodyField,
   type McpFileBinder,
+  type McpFileDeclaration,
+  McpOptionalFile,
   type McpMethod,
   McpModelParam,
   type McpModelParamOptions,
