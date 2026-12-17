@@ -3855,7 +3855,7 @@ In development the list also covers the dev server's own `/refresh.js` and `/ren
 
 ## Custom middleware
 
-Write a middleware by subclassing `Middleware` from `gemi/http` and implementing `run(...)`. The instance has `this.req` (the [`HttpRequest`](./controllers.md)); DSL parameters arrive as arguments to `run`. Return nothing (or an object of extra `headers`/`cookies` to merge into the response), or throw a `RequestBreakerError` subclass to stop the request.
+Write a middleware by subclassing `Middleware` from `gemi/http` and implementing `run(...)`. The instance has `this.req` (the [`HttpRequest`](./controllers.md)); DSL parameters arrive as arguments to `run`. Return nothing (or an object of extra `headers`/`cookies` to merge into the response), throw a `RequestBreakerError` subclass to stop the request, or [return a `Response`](#answering-with-your-own-response) to answer it yourself.
 
 ```typescript
 import { Auth } from "gemi/facades";
@@ -3981,6 +3981,40 @@ class SiteChatController extends AgentController {
   }
 }
 ```
+
+### Answering with your own `Response`
+
+A middleware can answer the request itself by returning a `Response` from `run()`. The response goes out as is, whatever its status: a 404 page of your own, a redirect, a 200 page served ahead of the route table. The route's handler and the rest of the chain don't run.
+
+```typescript
+import { Middleware, type MiddlewareResult } from "gemi/http";
+
+class PreviewMiddleware extends Middleware {
+  async run(): Promise<MiddlewareResult> {
+    const token = this.req.search.get("preview");
+    if (!token) return; // not a preview: the route answers as usual
+    const doc = await findPreview(token);
+    if (!doc) {
+      return new Response(renderExpiredPage(), {
+        status: 404,
+        headers: { "Content-Type": "text/html; charset=utf-8", "X-Robots-Tag": "noindex" },
+      });
+    }
+    return new Response(renderPreview(doc), {
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+    });
+  }
+}
+```
+
+This differs from throwing a `RequestBreakerError`. On a view route, a thrown 403 or 404 breaker (`InsufficientPermissionsError`, `NotFoundError`) renders the app's `404` view and drops the breaker's body and headers. A returned `Response` is never replaced.
+
+- **It works on every chain.** That covers view and api routes and the [global list](#global-middleware).
+- **[`runsOnRefusal`](#middleware-that-runs-on-refusals) middleware still run.** These are the middleware after it in the chain, such as `cors`. The headers and cookies set on the request context are merged into the response, and the response's own headers win.
+- **A `.json` view navigation gets a directive instead.** The client router can't render a page of your own, so the navigation answers with a `Redirect` directive to the page's absolute URL. The router then loads the page in full, and the browser gets your `Response`.
+- **You can also throw it.** `throw new RespondWith(response)` (from `gemi/http`) does the same. It works where returning isn't possible, such as a helper deep inside the middleware, a loader or an api handler.
+
+`run()` is typed as returning `MiddlewareResult`: `void`, an object, or a `Response`.
 
 ### Middleware that runs on refusals
 
