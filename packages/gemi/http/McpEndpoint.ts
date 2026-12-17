@@ -14,8 +14,13 @@ import {
   LEGACY_VERSIONS,
   META_PROTOCOL_VERSION,
   META_SERVER_INFO,
+  serverInfo,
   SUPPORTED_VERSIONS,
+  type McpServerIcon,
+  type McpServerInfo,
 } from "../services/mcp/http/protocol";
+
+export type { McpServerIcon, McpServerInfo };
 import type { DomainRouter } from "../services/router/DomainRouter";
 import type { User } from "../auth/types";
 import { requestPublicOrigin } from "../auth/oauth/client";
@@ -292,35 +297,6 @@ export class McpEndpointError extends Error {
     this.headers = options.headers;
   }
 }
-
-/** An icon for `McpServerInfo.icons`, as MCP 2025-11-25 defines it. */
-export type McpServerIcon = {
-  /** An https URL or a `data:` URI. */
-  src: string;
-  /** `"image/png"`, `"image/svg+xml"`, ... when the source's own type is missing or generic. */
-  mimeType?: string;
-  /** `"48x48"`, `"96x96"`, or `"any"` for a scalable one. */
-  sizes?: string[];
-  /** The background it is drawn for. */
-  theme?: "light" | "dark";
-};
-
-/**
- * What `initialize` and `server/discover` say about the server (#1458).
- * `name` and `version` default to `"gemi"` and `"1.0.0"`; the rest is sent
- * only when it is set.
- */
-export type McpServerInfo = {
-  name?: string;
-  version?: string;
-  /** The name clients show people, in their connector lists. */
-  title?: string;
-  description?: string;
-  websiteUrl?: string;
-  icons?: McpServerIcon[];
-  /** The `instructions` the model reads about the server. */
-  instructions?: string;
-};
 
 const RESULT = Symbol("McpEndpoint.result");
 
@@ -1014,26 +990,6 @@ export abstract class McpEndpoint<C = undefined> {
 }
 
 /** MCP's `Implementation`: name and version always, the rest only when set. */
-function serverInfo(info: McpServerInfo): Record<string, unknown> {
-  return {
-    name: info.name ?? "gemi",
-    version: info.version ?? "1.0.0",
-    ...(info.title ? { title: info.title } : {}),
-    ...(info.description ? { description: info.description } : {}),
-    ...(info.websiteUrl ? { websiteUrl: info.websiteUrl } : {}),
-    ...(Array.isArray(info.icons) && info.icons.length > 0 ? { icons: info.icons.map(icon) } : {}),
-  };
-}
-
-function icon(given: McpServerIcon): McpServerIcon {
-  return {
-    src: given.src,
-    ...(given.mimeType ? { mimeType: given.mimeType } : {}),
-    ...(given.sizes ? { sizes: given.sizes } : {}),
-    ...(given.theme ? { theme: given.theme } : {}),
-  };
-}
-
 /**
  * What `this.mcp(Endpoint)` mounts: POST runs the endpoint, GET and DELETE
  * answer 405 (no stream to open, no session to end). `.middleware()` and
