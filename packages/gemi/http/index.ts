@@ -96,9 +96,9 @@ export {
   type StateKey,
 } from "./requestState";
 export { InvalidValidationRuleError } from "./validate";
-export { Middleware } from "./Middleware";
+export { Middleware, type MiddlewareResult } from "./Middleware";
 export { getCookies } from "./getCookies";
-export { RequestBreakerError, type RequestBreakerOptions } from "./Error";
+export { RequestBreakerError, RespondWith, type RequestBreakerOptions } from "./Error";
 export type { Refusal, RefusalKind } from "./refusal";
 export {
   HttpResponse,

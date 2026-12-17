@@ -94,3 +94,57 @@ export function stringEraRefusal<K extends Exclude<RefusalKind, "validation_erro
 ): Refusal<K> | string {
   return RequestBreakerError.legacyStringPayload ? message : refusal(kind, message, status);
 }
+
+/**
+ * Ends the request with `response` as is, whatever its status: a 404 page of a
+ * middleware's own, a redirect, a 200 served ahead of the route table (#1481).
+ * Unlike a 403 or 404 `RequestBreakerError` on a view route, it is not turned
+ * into the app's `404` view.
+ *
+ * A middleware usually just returns the Response from `run()`, which throws
+ * this for it. Thrown directly, it works from a loader or an api handler too.
+ *
+ * The middleware after it in the chain do not run, except those with
+ * `static runsOnRefusal = true` (`cors`), and the headers and cookies on the
+ * request context are merged into it, as for any break. A `.json` view
+ * navigation answers with a directive that makes the client router load the
+ * page in full, so the browser gets this Response itself.
+ *
+ * ```ts
+ * class PreviewMiddleware extends Middleware {
+ *   async run() {
+ *     const doc = await findPreview(this.req);
+ *     if (!doc) return new Response(notFoundPage(), { status: 404 });
+ *     return new Response(render(doc), { headers: { "Content-Type": "text/html" } });
+ *   }
+ * }
+ * ```
+ */
+export class RespondWith extends RequestBreakerError {
+  constructor(public readonly response: Response) {
+    super("Responded with a Response", { status: response.status });
+    this.name = "RespondWith";
+    this.payload = {
+      api: { response },
+      view: { response },
+      viewData: { response },
+    };
+  }
+}
+
+/**
+ * The Response a `RespondWith` payload carries, copied so its headers can be
+ * written to (`Response.redirect`'s are immutable), or `null` for any other
+ * payload.
+ *
+ * @internal
+ */
+export function respondWithResponse(payload: Record<string, any> | undefined): Response | null {
+  const response = payload?.response;
+  if (!(response instanceof Response)) return null;
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: new Headers(response.headers),
+  });
+}

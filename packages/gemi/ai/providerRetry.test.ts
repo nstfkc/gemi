@@ -228,7 +228,9 @@ describe("Agent: onProviderRetry and the retry frame", () => {
       code: "rate_limited",
       delayMs: 250,
     });
-    expect(JSON.stringify(frame)).not.toMatch(/slow down|req_1|429/);
+    // Without the random `messageId`: a UUID can contain "429" by chance.
+    const { messageId: _messageId, ...rest } = frame as Record<string, unknown>;
+    expect(JSON.stringify(rest)).not.toMatch(/slow down|req_1|429/);
   });
 
   test("a hook that throws or rejects does not fail the run", async () => {
