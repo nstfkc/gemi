@@ -4802,7 +4802,7 @@ export class ShopMcp extends McpEndpoint<Shop> {
 
 ### Resources and an MCP Apps UI
 
-An `McpEndpoint` can serve static resources beside its tools: `resources` maps a URI to `{ name, title?, description?, mimeType, _meta?, offered?, read(context, req) }`, where `read` answers the text. A tool's `_meta` is listed in `tools/list` exactly as written. Together they serve an [MCP Apps](https://modelcontextprotocol.io/extensions/apps) UI (`io.modelcontextprotocol/ui`): the tool's `_meta.ui.resourceUri` names a `ui://` resource, the host reads its HTML with `resources/read`, renders it in a sandboxed iframe and hands it the tool's result.
+An `McpEndpoint` can serve static resources beside its tools: `resources` maps a URI to `{ name, title?, description?, mimeType, _meta?, offered?, ttlMs?, cacheScope?, read(context, req) }`, where `read` answers the text. A tool's `_meta` is listed in `tools/list` exactly as written. Together they serve an [MCP Apps](https://modelcontextprotocol.io/extensions/apps) UI (`io.modelcontextprotocol/ui`): the tool's `_meta.ui.resourceUri` names a `ui://` resource, the host reads its HTML with `resources/read`, renders it in a sandboxed iframe and hands it the tool's result.
 
 ```ts
 export class ShopMcp extends McpEndpoint<Shop> {
@@ -4832,7 +4832,7 @@ export class ShopMcp extends McpEndpoint<Shop> {
 - **Capability.** `initialize` (and `server/discover`) declares `resources` only when the map is not empty. Without resources, `resources/list`, `resources/read` and `resources/templates/list` answer `-32601 Method not found`, as before.
 - **`resources/list`** lists the resources this host is offered, each with its `_meta`. `read` does not run for it.
 - **`resources/templates/list`** answers `{ resourceTemplates: [] }`: a server that declares `resources` answers it, and only static resources are served.
-- **`resources/read`** answers `{ contents: [{ uri, mimeType, text, _meta? }] }`. A URI that is not in the map, or whose `offered(context, req)` answers false, answers `-32002 Resource not found` with `data: { uri }`, and its `read` does not run.
+- **`resources/read`** answers `{ contents: [{ uri, mimeType, text, _meta? }] }`. On a 2026-07-28 request it also carries `ttlMs` and `cacheScope`, which that version requires: a resource's own `ttlMs` (milliseconds, default `60_000`) and `cacheScope` (`"public"` when the contents are the same for every caller, default `"private"`). A static MCP Apps HTML document fits `ttlMs: 3_600_000, cacheScope: "public"`; strict clients (ChatGPT's) refuse a server whose answer lacks them. `server/discover` carries `ttlMs: 60_000, cacheScope: "private"`. A URI that is not in the map, or whose `offered(context, req)` answers false, answers `-32002 Resource not found` with `data: { uri }`, and its `read` does not run.
 - **Errors.** `read` (and a `_meta` function) follows a tool's path: an `McpEndpointError` is answered as the JSON-RPC error it names, and anything else thrown (or a `read` that answers no string) is handed to `onRequestFail`, logged and answered with a 500 `Internal error.`.
 - **Not served:** subscriptions, `listChanged`, resource templates and prompts.
 

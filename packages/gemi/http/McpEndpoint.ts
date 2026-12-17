@@ -253,6 +253,18 @@ export type McpEndpointResource<C> = {
    * answered as an internal error.
    */
   read: (context: C, req: HttpRequest<any, any>, caller: McpEndpointUser | null) => string | Promise<string>;
+  /**
+   * On a 2026-07-28 request: how long a client may keep the contents of
+   * `resources/read`, in milliseconds (#1498). Default 60_000. A static MCP
+   * Apps HTML document can say longer, say 3_600_000.
+   */
+  ttlMs?: number;
+  /**
+   * On a 2026-07-28 request: `"public"` when the contents are the same for
+   * every caller of this endpoint, `"private"` when they depend on the caller
+   * or the host (#1498). Default `"private"`.
+   */
+  cacheScope?: "public" | "private";
 };
 
 /**
@@ -543,6 +555,12 @@ export abstract class McpEndpoint<C = undefined> {
         if (resource._meta !== undefined && typeof resource._meta !== "function" && !isObject(resource._meta)) {
           throw new Error(`${at}: _meta must be an object or a function of the context and the request.`);
         }
+        if (resource.ttlMs !== undefined && !(Number.isSafeInteger(resource.ttlMs) && resource.ttlMs >= 0)) {
+          throw new Error(`${at}: ttlMs must be a whole number of milliseconds, 0 or more.`);
+        }
+        if (resource.cacheScope !== undefined && resource.cacheScope !== "public" && resource.cacheScope !== "private") {
+          throw new Error(`${at}: cacheScope must be "public" or "private".`);
+        }
       }
     }
     if (this.server !== undefined && typeof this.server !== "function" && !isObject(this.server)) {
@@ -769,6 +787,10 @@ export abstract class McpEndpoint<C = undefined> {
           supportedVersions: SUPPORTED_VERSIONS,
           capabilities: { tools: {}, ...(this.hasResources() ? { resources: {} } : {}) },
           ...(info.instructions ? { instructions: info.instructions } : {}),
+          // Required on a DiscoverResult (#1498). The answer can depend on the
+          // host and the caller (server, offered tools), so it stays private.
+          ttlMs: 60_000,
+          cacheScope: "private",
         };
       }
       case "ping":
@@ -801,7 +823,7 @@ export abstract class McpEndpoint<C = undefined> {
           : { resourceTemplates: [] };
       case "resources/read":
         if (!this.hasResources()) break;
-        return await this.read(req, context, caller, params);
+        return await this.read(req, context, caller, params, modern);
     }
     throw new JsonRpcError(ErrorCode.MethodNotFound, `Method not found: ${method.slice(0, 100)}`);
   }
@@ -871,6 +893,7 @@ export abstract class McpEndpoint<C = undefined> {
     context: C,
     caller: McpEndpointUser | null,
     params: Record<string, unknown>,
+    modern: boolean,
   ): Promise<Record<string, unknown>> {
     const uri = params.uri;
     const resource =
@@ -891,7 +914,12 @@ export abstract class McpEndpoint<C = undefined> {
       return text;
     });
     const _meta = await this.guard(req, uri as string, () => resourceMeta(resource, context, req, caller));
-    return { contents: [{ uri, mimeType: resource.mimeType, text, ...(_meta ? { _meta } : {}) }] };
+    const contents = [{ uri, mimeType: resource.mimeType, text, ...(_meta ? { _meta } : {}) }];
+    // A ReadResourceResult of the 2026-07-28 era requires both (#1498); the
+    // legacy era has neither.
+    return modern
+      ? { contents, ttlMs: resource.ttlMs ?? 60_000, cacheScope: resource.cacheScope ?? "private" }
+      : { contents };
   }
 
   /**
