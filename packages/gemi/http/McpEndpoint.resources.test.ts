@@ -63,6 +63,8 @@ class ShopMcp extends McpEndpoint<Shop> {
       description: "A product with its photos.",
       mimeType: "text/html;profile=mcp-app",
       _meta: UI_META,
+      ttlMs: 3_600_000,
+      cacheScope: "public" as const,
       offered: (shop: Shop) => shop.cards,
       read: (shop: Shop, req: HttpRequest<any, any>) => {
         reads.push({ uri: "ui://shop/product-card.html", shop: shop.slug, host: new URL(req.rawRequest.url).host });
@@ -360,6 +362,44 @@ describe("resources/read", () => {
     const body = (await response.json()) as any;
     expect(body.result.resultType).toBe("complete");
     expect(body.result.contents[0].text).toBe("About acme");
+    // ReadResourceResult requires ttlMs and cacheScope (#1498): the defaults
+    // for a resource that says neither.
+    expect(body.result.ttlMs).toBe(60_000);
+    expect(body.result.cacheScope).toBe("private");
+    for (const key of ["cacheScope", "contents", "resultType", "ttlMs"]) expect(body.result).toHaveProperty(key);
+  });
+
+  test("a modern request carries the resource's own ttlMs and cacheScope, a legacy one neither", async () => {
+    const modern = (await (
+      (await app.fetch(
+        new Request("https://acme.shop.test/api/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "mcp-protocol-version": "2026-07-28",
+            "mcp-method": "resources/read",
+            "mcp-name": "ui://shop/product-card.html",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "resources/read",
+            params: {
+              uri: "ui://shop/product-card.html",
+              _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+            },
+          }),
+        }),
+      )) as Response
+    ).json()) as any;
+    expect(modern.result).toMatchObject({ resultType: "complete", ttlMs: 3_600_000, cacheScope: "public" });
+
+    const legacy = await read("ui://shop/product-card.html");
+    expect(legacy.body.result).not.toHaveProperty("ttlMs");
+    expect(legacy.body.result).not.toHaveProperty("cacheScope");
+    // Nor does the listing carry them, in either era.
+    const listed = await rpc("acme.shop.test", "resources/list");
+    expect(listed.body.result.resources[0]).not.toHaveProperty("ttlMs");
   });
 });
 
@@ -489,5 +529,13 @@ describe("mounting", () => {
       /_meta must be an object or a function/,
     );
     expect(mount({ "ui://a": { name: "a", mimeType: "text/html", read: () => "", _meta: () => ({}) } })).not.toThrow();
+    expect(mount({ "ui://a": { name: "a", mimeType: "text/html", read: () => "", ttlMs: -1 } })).toThrow(/ttlMs/);
+    expect(mount({ "ui://a": { name: "a", mimeType: "text/html", read: () => "", ttlMs: 1.5 } })).toThrow(/ttlMs/);
+    expect(mount({ "ui://a": { name: "a", mimeType: "text/html", read: () => "", cacheScope: "shared" } })).toThrow(
+      /cacheScope/,
+    );
+    expect(
+      mount({ "ui://a": { name: "a", mimeType: "text/html", read: () => "", ttlMs: 0, cacheScope: "public" } }),
+    ).not.toThrow();
   });
 });

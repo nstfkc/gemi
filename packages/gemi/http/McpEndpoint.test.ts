@@ -443,7 +443,13 @@ describe("McpEndpoint", () => {
       resultType: "complete",
       capabilities: { tools: {} },
       _meta: { "io.modelcontextprotocol/serverInfo": { name: "shop-ucp", version: "2026-08-25" } },
+      // DiscoverResult requires both (#1498).
+      ttlMs: 60_000,
+      cacheScope: "private",
     });
+    for (const key of ["cacheScope", "capabilities", "resultType", "supportedVersions", "ttlMs"]) {
+      expect(discover.body.result).toHaveProperty(key);
+    }
     const called = await modern("tools/call", { name: "search_catalog", arguments: { catalog: { query: "x" } } }, "search_catalog");
     expect(called.body.result).toMatchObject({ resultType: "complete", isError: false });
     // Headers that disagree with the body are refused.

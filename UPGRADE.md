@@ -1,5 +1,16 @@
 # Unreleased
 
+## McpEndpoint: `ttlMs` and `cacheScope` on modern `resources/read` and `server/discover` (#1498)
+
+On a 2026-07-28 request, `McpEndpoint` answered `resources/read` and
+`server/discover` without `ttlMs` and `cacheScope`, which that version
+requires on both results; ChatGPT's client refused to add such a server once it
+read an MCP Apps resource. Both now carry them: `server/discover` says
+`60_000` / `"private"`, and `resources/read` says the resource's own `ttlMs`
+and `cacheScope` (new optional fields), else `60_000` / `"private"`. A static
+UI resource can say `ttlMs: 3_600_000, cacheScope: "public"`. Legacy-era
+answers are unchanged.
+
 ## Middleware: return a `Response` to answer the request (#1481, #1496)
 
 A middleware's `run()` may now return a `Response` (type `MiddlewareResult`
