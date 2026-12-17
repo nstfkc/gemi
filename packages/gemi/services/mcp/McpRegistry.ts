@@ -23,6 +23,7 @@ import type {
   McpParamBinder,
   McpResultProjection,
   McpRouteDeclaration,
+  McpRouteMetaRuntime,
   McpRouter,
   McpToolDeclaration,
 } from "../../http/McpRouter";
@@ -845,6 +846,20 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       jsonKeys = Object.keys(base.properties);
     }
 
+    // Fields only the tool reads (#1501): in the input schema, never sent.
+    let toolBase: JSONSchema | undefined;
+    let toolKeys: string[] = [];
+    if (meta.toolInput !== undefined) {
+      if (typeof meta.toolInput?.toJSONSchema !== "function") {
+        throw new Error(`${where}: toolInput must be an s.object(...), the fields only the tool reads.`);
+      }
+      toolBase = meta.toolInput.toJSONSchema();
+      if (toolBase.type !== "object" || !toolBase.properties) {
+        throw new Error(`${where}: toolInput must be an s.object(...), the fields only the tool reads.`);
+      }
+      toolKeys = Object.keys(toolBase.properties);
+    }
+
     const fileFields: FileField[] = Object.entries(meta.files ?? {}).map(([field, binder]) => {
       const optional = isOptionalFile(binder);
       const declared = optional ? binder.binder : binder;
@@ -931,6 +946,18 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
         );
       }
     }
+    // A tool-only field is neither the route's nor a param's: one key, one owner.
+    for (const key of toolKeys) {
+      if (jsonKeys.includes(key)) {
+        throw new Error(`${where}: "${key}" is both a toolInput field and one of input's, and the model can only send one.`);
+      }
+      if (key in extras || fileFields.some((file) => file.name === key)) {
+        throw new Error(`${where}: "${key}" is both a toolInput field and a param or file, and the model can only send one.`);
+      }
+      if (bodyKeys.includes(key)) {
+        throw new Error(`${where}: "${key}" is both a toolInput field and a body field the server fills.`);
+      }
+    }
     // A field the server fills is not the model's: it may not also be asked
     // for, or share a name with a file the form carries.
     for (const key of bodyKeys) {
@@ -950,7 +977,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       description: meta.description,
       method,
       url,
-      inputSchema: combineSchemas(meta.input, base, s.object(extras)),
+      inputSchema: combineSchemas(inputsOf(meta, base, toolBase), s.object(extras)),
       ...(meta.output ? { outputSchema: meta.output } : {}),
       ...(meta.title ? { title: meta.title } : {}),
       annotations,
@@ -971,8 +998,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
         : Object.freeze({
             ...descriptor,
             inputSchema: combineSchemas(
-              meta.input,
-              base,
+              inputsOf(meta, base, toolBase),
               s.object(withoutKeys(extras, Object.keys(remoteFiles))),
               remoteFiles,
               new Set(fileFields.filter((file) => file.optional).map((file) => file.name)),
@@ -2137,9 +2163,20 @@ function annotationsFor(
  * that are not its own — which is also where a bound param the model sent
  * anyway disappears, since neither half declares it.
  */
-function combineSchemas(
-  input: AnySchema | undefined,
+/** The app's own input schemas, with their JSON Schemas: `input`, then `toolInput` (#1501). */
+function inputsOf(
+  meta: McpRouteMetaRuntime,
   base: JSONSchema | undefined,
+  toolBase: JSONSchema | undefined,
+): { schema: AnySchema; json: JSONSchema }[] {
+  return [
+    ...(meta.input && base ? [{ schema: meta.input, json: base }] : []),
+    ...(meta.toolInput && toolBase ? [{ schema: meta.toolInput, json: toolBase }] : []),
+  ];
+}
+
+function combineSchemas(
+  inputs: { schema: AnySchema; json: JSONSchema }[],
   extras: AnySchema,
   /**
    * Fields whose schemas are not `s`'s — a remote caller's files — each
@@ -2155,11 +2192,15 @@ function combineSchemas(
     Object.entries(handBuilt).map(([key, schema]) => [key, schema.toJSONSchema()]),
   );
   const json: JSONSchema = {
-    ...(base ?? {}),
+    ...inputs.reduce((all, { json }) => ({ ...all, ...json }), {} as JSONSchema),
     type: "object",
-    properties: { ...(base?.properties ?? {}), ...extra.properties, ...handBuiltJson },
+    properties: {
+      ...inputs.reduce((all, { json }) => ({ ...all, ...json.properties }), {}),
+      ...extra.properties,
+      ...handBuiltJson,
+    },
     required: [
-      ...(base?.required ?? []),
+      ...inputs.flatMap(({ json }) => json.required ?? []),
       ...(extra.required ?? []),
       ...Object.keys(handBuilt).filter((key) => !optional.has(key)),
     ],
@@ -2172,10 +2213,10 @@ function combineSchemas(
     }
     const errors: string[] = [];
     let out: Record<string, unknown> = {};
-    if (input) {
-      const own = input.safeParse(value);
+    for (const { schema } of inputs) {
+      const own = schema.safeParse(value);
       if (own.ok === false) errors.push(...own.errors);
-      else out = { ...own.value };
+      else out = { ...out, ...own.value };
     }
     const more = extras.safeParse(value);
     if (more.ok === false) errors.push(...more.errors);

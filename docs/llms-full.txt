@@ -4635,6 +4635,36 @@ update_item: this.fromApiRoute("PUT", "/items/:itemId", {
 
 `body` is for `fromApiRoute`. `fromApiRouteFor` does not take it yet.
 
+### Fields only the tool reads
+
+Some fields belong to the tool, not the route: a record's `name` that a delete tool takes beside its id, so a host's approval window shows more than an id, and that a binder compares with the stored one; or a status tool's `waitSeconds`, which `result` acts on while the route answers at once. `input` must be a subset of the route's body, so such a field has no place there without widening the route's request type for every caller.
+
+`toolInput` declares them:
+
+```ts
+delete_item: this.fromApiRoute("DELETE", "/items/:itemId", {
+  description: "Delete an item",
+  params: {
+    itemId: async (req, call) => {
+      const item = await Item.find(call.input.itemRef as string);
+      if (item.name !== call.input.name) throw new McpToolError("That is not this item's name.");
+      return item.id;
+    },
+  },
+  toolInput: s.object({
+    itemRef: s.string().describe("The item's id, as list_items gives it"),
+    name: s.string().describe("The item's name, as list_items shows it"),
+  }),
+}),
+```
+
+- **Listed with the rest.** The tool's input schema is `input`'s fields, `toolInput`'s and the params' and files' together, for a local agent and a remote client alike. `McpToolInput` types them.
+- **Never sent to the route.** They reach `call.input`, so param and file binders, `body` functions (through the call), `result` and `onCall` read them, and they are left out of the body or the query of a GET.
+- **One owner per key.** A `toolInput` key the route's body has, or `input` has, is a compile error. One that a param's `as`, an `"input"` param, a file or `body` uses is refused at boot.
+- **Must be an `s.object(...)`**, as `input` must.
+
+`toolInput` is for `fromApiRoute`. `fromApiRouteFor` does not take it yet.
+
 ## One route, several audiences
 
 An app often offers the same route to two kinds of caller that want it said differently: the app's own agent, which works inside one chat and has its resource bound, and a connected app, which names the resource itself and is reached through scopes. `fromApiRouteFor` declares the route once and expands to one tool per audience, to spread into `routes`:
