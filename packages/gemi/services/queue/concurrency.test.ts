@@ -200,6 +200,14 @@ describe.each(backends)("concurrency on $name", (backend) => {
     async () => {
       const store = await open();
       const order: string[] = [];
+      // The first slow job holds its key until the fast one has run, so the
+      // fast job must get a slot while the key is taken and three wait. With
+      // a fixed 150ms run instead, a fast job slower than ~100ms to arrive
+      // (a loaded CI runner) met a second slow job already running.
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
       class Slow extends Job {
         static name = "Slow";
         concurrency() {
@@ -207,6 +215,7 @@ describe.each(backends)("concurrency on $name", (backend) => {
         }
         async run(n: number) {
           order.push(`slow:${n}`);
+          await held;
           await sleep(150);
         }
       }
@@ -233,6 +242,7 @@ describe.each(backends)("concurrency on $name", (backend) => {
       // Dispatched together and claimed together, they asked in whatever
       // order their admissions reached the line; the FIFO test spaces them.
       expect(order.filter((entry) => entry.startsWith("slow"))).toHaveLength(1);
+      release();
       await until(() => order.length === 5, 20_000);
       expect(order.filter((entry) => entry.startsWith("slow")).sort()).toEqual([
         "slow:0",
