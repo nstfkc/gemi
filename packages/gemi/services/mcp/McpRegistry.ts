@@ -63,7 +63,20 @@ import type {
  */
 export type McpCaller =
   | { kind: "local"; req: HttpRequest<any, any> }
-  | { kind: "remote"; req: HttpRequest<any, any>; principal: McpRemotePrincipal };
+  | {
+      kind: "remote";
+      req: HttpRequest<any, any>;
+      principal: McpRemotePrincipal;
+      /**
+       * How the client sends a file a route tool names in its
+       * `_meta["openai/fileParams"]` (#1499). `"openai"`: as OpenAI's file
+       * object (`download_url`, `file_id`, `mime_type`, `file_name`), which
+       * ChatGPT sends and is listed for those fields. Set by the transport from
+       * what the client says it is; it only picks a schema, never grants
+       * anything. Unset, every file field is gemi's file object.
+       */
+      fileParams?: "openai";
+    };
 
 /**
  * A remote caller, as a resolver verified it.
@@ -430,6 +443,13 @@ type Plan = {
    * (`McpOptionalFile`) is left out of it, and never sent remotely.
    */
   remote: McpRouteToolDescriptor | null;
+  /**
+   * `remote` as a client whose files arrive as OpenAI's file object sees it
+   * (#1499): the `"input"` files the tool's `_meta["openai/fileParams"]`
+   * names take that object instead. The same descriptor as `remote` when the
+   * tool names none.
+   */
+  remoteOpenAi: McpRouteToolDescriptor | null;
   params: PathParam[];
   paramBinders: Map<string, McpParamBinder>;
   /** Params the model names in its own terms: the input key, and the resolver. */
@@ -546,8 +566,9 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     if (caller.kind === "local") return this.descriptors(filter);
     const out: McpToolDescriptor[] = [];
     for (const [name, plan] of this.plans) {
-      if (!plan.remote || !this.grants(caller.principal, name)) continue;
-      if (passes(plan.remote, filter)) out.push(plan.remote);
+      const remote = remoteFor(plan, caller);
+      if (!remote || !this.grants(caller.principal, name)) continue;
+      if (passes(remote, filter)) out.push(remote);
     }
     return out;
   }
@@ -681,7 +702,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       return await this.executeNative(found, caller, args, ctx, options);
     }
     const plan = found;
-    const descriptor = caller.kind === "remote" ? plan.remote! : plan.descriptor;
+    const descriptor = caller.kind === "remote" ? remoteFor(plan, caller)! : plan.descriptor;
 
     const parsed = descriptor.inputSchema.safeParse(args);
     if (parsed.ok === false) {
@@ -991,24 +1012,37 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     // got. An optional one is simply not sent; a required one keeps the tool
     // local.
     const remotelyCallable = fileFields.every((file) => file.binder === "input" || file.optional);
-    const remote = !remotelyCallable
-      ? null
-      : fileFields.length === 0
-        ? descriptor
-        : Object.freeze({
-            ...descriptor,
-            inputSchema: combineSchemas(
-              inputsOf(meta, base, toolBase),
-              s.object(withoutKeys(extras, Object.keys(remoteFiles))),
-              remoteFiles,
-              new Set(fileFields.filter((file) => file.optional).map((file) => file.name)),
+    const optionalFiles = new Set(fileFields.filter((file) => file.optional).map((file) => file.name));
+    const remoteWith = (files: Record<string, AnySchema>) =>
+      Object.freeze({
+        ...descriptor,
+        inputSchema: combineSchemas(
+          inputsOf(meta, base, toolBase),
+          s.object(withoutKeys(extras, Object.keys(files))),
+          files,
+          optionalFiles,
+        ),
+      });
+    const remote = !remotelyCallable ? null : fileFields.length === 0 ? descriptor : remoteWith(remoteFiles);
+    // The "input" files a ChatGPT client sends as its own file object (#1499).
+    const openAiFields = openAiFileParams(_meta).filter((field) => field in remoteFiles);
+    const remoteOpenAi =
+      remote === null || openAiFields.length === 0
+        ? remote
+        : remoteWith(
+            Object.fromEntries(
+              Object.entries(remoteFiles).map(([field, schema]) => [
+                field,
+                openAiFields.includes(field) ? openAiFileSchema(optionalFiles.has(field)) : schema,
+              ]),
             ),
-          });
+          );
 
     return {
       kind: "route",
       descriptor,
       remote,
+      remoteOpenAi,
       params,
       paramBinders,
       modelParams,
@@ -1540,6 +1574,9 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
   private async remoteFile(tool: string, field: string, value: unknown): Promise<File> {
     const refuse = (why: string) =>
       new McpToolError(`"${field}" of "${tool}" ${why}`, 400);
+    if (isObject(value) && typeof value.download_url === "string") {
+      return await this.openAiFile(value as OpenAiFile, refuse);
+    }
     const file = value as { name: string; mimeType: string; data?: string; url?: string };
     const { maxBytes, fetch: fetchOptions } = this.files;
     if (!isSafeFileName(file.name)) {
@@ -1599,6 +1636,67 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
         `could not be fetched from ${url.host}: ${error instanceof Error ? error.message : "failed"}.`,
       );
     }
+  }
+
+  /**
+   * A file ChatGPT sends for a field the tool names in `openai/fileParams`
+   * (#1499): its `download_url` fetched through `safeFetch`, as a `url` is,
+   * with `files.fetchUrls`' options when the app set them and `safeFetch`'s
+   * defaults otherwise — naming the field in `openai/fileParams` is the app's
+   * consent to fetch it, as `fetchUrls` is for `url`. The type is
+   * `mime_type`, else the response's, else `application/octet-stream`; the
+   * name is `file_name`, else the URL's last segment, else the `file_id`.
+   */
+  private async openAiFile(file: OpenAiFile, refuse: (why: string) => McpToolError): Promise<File> {
+    const { maxBytes, fetch: fetchOptions } = this.files;
+    if (file.mime_type !== undefined && !MEDIA_TYPE.test(file.mime_type)) {
+      throw refuse(`has a mime_type that is not a media type: "${file.mime_type.slice(0, 100)}".`);
+    }
+    if (file.file_name !== undefined && !isSafeFileName(file.file_name)) {
+      throw refuse("needs a file_name of 1 to 255 characters, without control characters or slashes.");
+    }
+    let url: URL;
+    try {
+      url = new URL(file.download_url);
+    } catch {
+      throw refuse("has a download_url that is not a URL.");
+    }
+    if (url.protocol !== "https:") {
+      throw refuse("can only be fetched from an https download_url.");
+    }
+    let response: Response;
+    let bytes: ArrayBuffer;
+    try {
+      response = await safeFetch(url.href, {
+        ...(fetchOptions ?? {}),
+        maxSize: Math.min(fetchOptions?.maxSize ?? maxBytes, maxBytes),
+        redirect: "follow",
+      });
+      if (!response.ok) {
+        throw refuse(`could not be fetched: ${url.host} answered ${response.status}.`);
+      }
+      bytes = await response.arrayBuffer();
+    } catch (error) {
+      if (error instanceof McpToolError) throw error;
+      throw refuse(
+        `could not be fetched from ${url.host}: ${error instanceof Error ? error.message : "failed"}.`,
+      );
+    }
+    const served = response.headers.get("content-type")?.trim() ?? "";
+    const type = file.mime_type ?? (MEDIA_TYPE.test(served) ? served : "application/octet-stream");
+    const segment = (() => {
+      try {
+        return decodeURIComponent(url.pathname.split("/").pop() ?? "");
+      } catch {
+        return "";
+      }
+    })();
+    // A name without an extension loses its type in a multipart body (Bun's
+    // FormData), so a name made from the file id carries one from the type.
+    const name =
+      file.file_name ??
+      (isSafeFileName(segment) ? segment : `${isSafeFileName(file.file_id) ? file.file_id : "file"}${extensionOf(type)}`);
+    return new File([bytes], name, { type });
   }
 
   /** Whether a remote principal carries a scope that reaches the tool `name`. */
@@ -2037,6 +2135,86 @@ function isSafeFileName(name: string): boolean {
 }
 
 /** `type/subtype`, with parameters, as RFC 6838 restricts the names. */
+/** The remote descriptor this caller is listed and called with (#1499). */
+function remoteFor(plan: Plan | NativePlan, caller: McpCaller): McpToolDescriptor | null {
+  if (plan.kind === "route" && caller.kind === "remote" && caller.fileParams === "openai") {
+    return plan.remoteOpenAi;
+  }
+  return plan.remote;
+}
+
+/** The fields a tool's `_meta["openai/fileParams"]` names, when it is a list of strings. */
+function openAiFileParams(meta: Record<string, unknown> | undefined): string[] {
+  const named = meta?.["openai/fileParams"];
+  return Array.isArray(named) ? named.filter((field): field is string => typeof field === "string") : [];
+}
+
+/** `.png` for `image/png`, `.txt` for `text/plain`; nothing for a type with no plain subtype. */
+function extensionOf(type: string): string {
+  const subtype = type.split(";")[0].split("/")[1]?.trim().toLowerCase() ?? "";
+  const known: Record<string, string> = { jpeg: "jpg", plain: "txt", "svg+xml": "svg" };
+  const ext = known[subtype] ?? subtype;
+  return /^[a-z0-9]{1,8}$/.test(ext) && subtype !== "octet-stream" ? `.${ext}` : "";
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+/** What ChatGPT sends for a file field it was told of by `openai/fileParams`. */
+type OpenAiFile = { download_url: string; file_id: string; mime_type?: string; file_name?: string };
+
+/**
+ * OpenAI's file object, as its Apps SDK reference requires a file param's
+ * schema to be (#1499): all four properties declared, exactly
+ * `download_url` and `file_id` required. Built by hand, as
+ * `remoteFileSchema` is. An optional field (#1491) also takes `null`.
+ */
+function openAiFileSchema(optional: boolean): AnySchema {
+  const json: JSONSchema = {
+    type: (optional ? ["object", "null"] : "object") as JSONSchema["type"],
+    description: optional
+      ? "A file the user attached in the chat. Optional: null or left out sends none."
+      : "A file the user attached in the chat.",
+    properties: {
+      download_url: { type: "string", description: "Where the file is downloaded from." },
+      file_id: { type: "string", description: "The file's id." },
+      mime_type: { type: "string", description: "The file's media type, like image/png." },
+      file_name: { type: "string", description: "The file's name, like input.png." },
+    },
+    required: ["download_url", "file_id"],
+  };
+  const keys = ["download_url", "file_id", "mime_type", "file_name"];
+  const safeParse = (value: unknown) => {
+    if (optional && (value === null || value === undefined)) return { ok: true as const, value: undefined };
+    if (!isObject(value) || Array.isArray(value)) {
+      return { ok: false as const, errors: ["a file must be an object"] };
+    }
+    const errors: string[] = [];
+    const out: Record<string, string> = {};
+    for (const key of keys) {
+      const field = value[key];
+      if (field === undefined || field === null) {
+        if (key === "download_url" || key === "file_id") errors.push(`a file needs "${key}"`);
+        continue;
+      }
+      if (typeof field !== "string") errors.push(`a file's "${key}" must be a string`);
+      else out[key] = field;
+    }
+    // Other keys are dropped: the reference lets the client add its own.
+    return errors.length > 0 ? { ok: false as const, errors } : { ok: true as const, value: out };
+  };
+  return {
+    toJSONSchema: () => json,
+    safeParse,
+    parse(value: unknown) {
+      const result = safeParse(value);
+      if (result.ok === false) throw new Error(result.errors.join(", "));
+      return result.value;
+    },
+  } as unknown as AnySchema;
+}
+
 const MEDIA_TYPE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}(\s*;.{0,200})?$/;
 
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
