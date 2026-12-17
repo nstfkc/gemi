@@ -1,5 +1,13 @@
 import { HttpRequest } from "./HttpRequest";
 
+/**
+ * What a middleware's `run()` returns: nothing, or an object (merged with what
+ * the middleware before it returned) to let the request go on; a `Response` to
+ * answer the request with it as is, whatever its status (#1481). Throwing a
+ * `RequestBreakerError` refuses it, as before.
+ */
+export type MiddlewareResult = Record<string, any> | Response | void;
+
 export class Middleware<T extends Record<string, any> = Record<string, any>> {
   /**
    * Run this middleware even when one before it in the chain refused the
@@ -15,7 +23,14 @@ export class Middleware<T extends Record<string, any> = Record<string, any>> {
 
   config: T = {} as T;
   constructor(protected req: HttpRequest) {}
-  run(..._args: any[]): Promise<any> | any {
+  /**
+   * Return nothing (or `{}`) to pass the request on. Return a `Response` to
+   * answer with it and skip the route and the rest of the chain (except
+   * `runsOnRefusal` middleware): a 404 page of your own, a redirect, any
+   * status. The headers and cookies set on the request context are merged
+   * into it, the Response's own winning.
+   */
+  run(..._args: any[]): MiddlewareResult | Promise<MiddlewareResult> {
     return {};
   }
 

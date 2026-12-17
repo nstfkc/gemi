@@ -2,7 +2,7 @@
 // browser loads it on demand instead; see `client/urlPattern.ts`.
 import "urlpattern-polyfill";
 import { HttpRequest } from "../../http";
-import { GEMI_REQUEST_BREAKER_ERROR, respondWithResponse } from "../../http/Error";
+import { GEMI_REQUEST_BREAKER_ERROR, RespondWith, respondWithResponse } from "../../http/Error";
 import { type CarriedContext, ensureSessionId, RequestContext } from "../../http/requestContext";
 import type { RouterMiddleware } from "../../http/Router";
 import {
@@ -2050,6 +2050,11 @@ export class ViewRouteDispatcher {
           const broken = isViewDataRequest
             ? viewDataBreakResponse(err.payload.viewData ?? err.payload.api, pageUrlOf(url))
             : viewBreakResponse(err.payload.view);
+          // A middleware's own Response (#1481) carries the context's headers
+          // too, as on an api route: a `cors` after it, a `Cache-Control`.
+          if (err instanceof RespondWith) {
+            return mergeContextIntoResponse(broken, ctx.headers, ctx.cookies);
+          }
           for (const cookie of ctx.cookies) broken.headers.append("Set-Cookie", cookie.toString());
           return broken;
         }
