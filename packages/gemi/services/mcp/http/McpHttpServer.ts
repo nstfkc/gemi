@@ -28,6 +28,7 @@ import {
   JsonRpcError,
   LEGACY_VERSIONS,
   META_CLIENT_CAPABILITIES,
+  META_CLIENT_INFO,
   META_PROTOCOL_VERSION,
   META_SERVER_INFO,
   serverInfo,
@@ -261,6 +262,8 @@ type SessionState = {
   e: boolean;
   /** The credential the session was opened under, hashed. */
   p: string;
+  /** The client is ChatGPT's (#1499): it sends `openai/fileParams` files as OpenAI's file object. */
+  o?: true;
   exp: number;
 };
 
@@ -555,7 +558,7 @@ export class McpHttpServer {
     body: unknown,
   ): Promise<Response> {
     const incoming = classify(body);
-    const caller: McpCaller = { kind: "remote", req: httpRequest, principal };
+    const caller: McpCaller & { kind: "remote" } = { kind: "remote", req: httpRequest, principal };
 
     // A client's answer to an approval this server asked a legacy client for.
     if (incoming.kind === "response") {
@@ -574,6 +577,8 @@ export class McpHttpServer {
 
     if (typeof meta[META_PROTOCOL_VERSION] === "string") {
       checkModernHeaders(req, message, meta[META_PROTOCOL_VERSION] as string);
+      const clientInfo = meta[META_CLIENT_INFO];
+      if (isOpenAiClient(isObject(clientInfo) ? clientInfo.name : undefined, req)) caller.fileParams = "openai";
       if (incoming.kind === "notification") return new Response(null, { status: 202 });
       return await this.respond(message as Call["message"], async (stream, signal) =>
         this.modern({
@@ -592,11 +597,12 @@ export class McpHttpServer {
       if (incoming.kind !== "request") {
         throw new JsonRpcError(ErrorCode.InvalidRequest, "initialize is a request.", undefined, 400);
       }
-      return this.initialize(incoming.message, params, principal);
+      return this.initialize(incoming.message, params, principal, req);
     }
 
     // A legacy request: it belongs to a session `initialize` opened.
     const session = this.session(req, principal);
+    if (session.state.o) caller.fileParams = "openai";
     const versionHeader = req.headers.get("mcp-protocol-version");
     if (versionHeader !== null && versionHeader !== session.state.v) {
       throw new JsonRpcError(
@@ -688,7 +694,12 @@ export class McpHttpServer {
     };
   }
 
-  private initialize(message: JsonRpcRequest & { id: JsonRpcId }, params: Record<string, unknown>, principal: McpRemotePrincipal) {
+  private initialize(
+    message: JsonRpcRequest & { id: JsonRpcId },
+    params: Record<string, unknown>,
+    principal: McpRemotePrincipal,
+    req: Request,
+  ) {
     const requested = params.protocolVersion;
     const version = (LEGACY_VERSIONS as readonly string[]).includes(requested as string)
       ? (requested as LegacyVersion)
@@ -698,6 +709,7 @@ export class McpHttpServer {
       v: version,
       e: supportsFormElicitation(capabilities.elicitation),
       p: principalKey(principal),
+      ...(isOpenAiClient(isObject(params.clientInfo) ? params.clientInfo.name : undefined, req) ? { o: true as const } : {}),
       exp: Date.now() + SESSION_TTL,
     };
     const sessionId = sign(SESSION, "gms1", state);
@@ -1208,6 +1220,17 @@ function argumentsDigest(args: unknown): string {
 }
 
 /** Form-mode elicitation: `{}` (form only, for compatibility) or `{ form: … }`. */
+/**
+ * Whether the client is ChatGPT's (#1499), by the name it gives in
+ * `clientInfo` or its `User-Agent` (`openai-mcp/1.0.0`). It only picks how a
+ * file named in a tool's `openai/fileParams` is listed and read; it grants
+ * nothing, so a client claiming it only gets a schema it may not fill.
+ */
+function isOpenAiClient(name: unknown, req: Request): boolean {
+  const OPENAI = /^openai-mcp(\/|$)/i;
+  return (typeof name === "string" && OPENAI.test(name)) || OPENAI.test(req.headers.get("user-agent") ?? "");
+}
+
 function supportsFormElicitation(elicitation: unknown): boolean {
   if (!isObject(elicitation)) return false;
   if (Object.keys(elicitation).length === 0) return true;

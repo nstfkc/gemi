@@ -36,6 +36,7 @@ const KEYS: Record<string, { user: any; id: string; scopes: string[] }> = {
   "tk_mcp_drawer": { user: ALICE, id: "key_d", scopes: ["site:draw"] },
   "tk_mcp_looker": { user: ALICE, id: "key_l", scopes: ["site:look"] },
   "tk_mcp_admin": { user: ALICE, id: "key_admin", scopes: ["admin", "site:write"] },
+  "tk_mcp_filer": { user: ALICE, id: "key_f", scopes: ["site:files"] },
 };
 
 const handled: { route: string; user: number | null; detail?: unknown }[] = [];
@@ -68,6 +69,7 @@ class Api extends ApiRouter {
       throw new McpToolError("never");
     }),
     "/hello": this.get(async () => ({ hello: "from the app" })),
+    "/logo": this.post(async (_: HttpRequest<{ logo: File }, {}>) => ({ ok: true })).middleware(["auth"]),
     "/admin": this.get(async () => {
       throw new InsufficientPermissionsError();
     }).middleware(["auth"]),
@@ -130,6 +132,7 @@ class Mcp extends McpRouter<CreateRPC<Api>> {
     "site:read": { description: "Read your site", tags: ["read"] },
     "site:write": { description: "Edit your site", tags: ["write"] },
     admin: { description: "Admin", tags: ["admin"] },
+    "site:files": { description: "Files", names: ["set-logo"] },
   };
   routes = {
     whoami: this.fromApiRoute("GET", "/me", { description: "Who the user is", tags: ["read"] }),
@@ -161,6 +164,12 @@ class Mcp extends McpRouter<CreateRPC<Api>> {
       remote: { context: ({ caller }) => ({ userId: caller.req.ctx().user.id }) as any },
     }),
     look: this.fromTool(look, { remote: { context: () => ({}) as any } }),
+    // ChatGPT sends the file the user attached as its own object (#1499).
+    "set-logo": this.fromApiRoute("POST", "/logo", {
+      description: "Set the logo",
+      files: { logo: "input" },
+      _meta: { "openai/fileParams": ["logo"] },
+    }),
   };
 }
 
@@ -1299,5 +1308,94 @@ describe("serverInfo: title, description, websiteUrl and icons (#1500)", () => {
       name: "shop",
       version: "1.2.3",
     });
+  });
+});
+
+describe("a file named in openai/fileParams (#1499)", () => {
+  const send = (body: Record<string, unknown>, headers: Record<string, string> = {}) =>
+    post(body, headers, "tk_mcp_filer").then(async (res) => ({ res, body: (await res.json()) as any }));
+  const logoOf = (tools: any[]) => tools.find((tool) => tool.name === "set-logo").inputSchema.properties.logo;
+  const legacyList = async (clientName: string, headers: Record<string, string> = {}) => {
+    const init = await send(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: clientName, version: "1" } },
+      },
+      headers,
+    );
+    const session = init.res.headers.get("Mcp-Session-Id")!;
+    return (await send({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { "Mcp-Session-Id": session })).body.result.tools;
+  };
+  const modernList = async (clientInfo: unknown, headers: Record<string, string> = {}) =>
+    (
+      await send(
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/list",
+          params: {
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": MODERN,
+              "io.modelcontextprotocol/clientCapabilities": {},
+              ...(clientInfo ? { "io.modelcontextprotocol/clientInfo": clientInfo } : {}),
+            },
+          },
+        },
+        { "MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/list", ...headers },
+      )
+    ).body.result.tools;
+  const OPENAI_FILE = {
+    type: "object",
+    required: ["download_url", "file_id"],
+    properties: {
+      download_url: expect.any(Object),
+      file_id: expect.any(Object),
+      mime_type: expect.any(Object),
+      file_name: expect.any(Object),
+    },
+  };
+
+  test("ChatGPT's client is listed OpenAI's file object, by clientInfo or User-Agent, in both eras", async () => {
+    expect(logoOf(await legacyList("openai-mcp"))).toMatchObject(OPENAI_FILE);
+    expect(logoOf(await modernList({ name: "openai-mcp", version: "1.0.0" }))).toMatchObject(OPENAI_FILE);
+    expect(logoOf(await modernList(undefined, { "User-Agent": "openai-mcp/1.0.0" }))).toMatchObject(OPENAI_FILE);
+    expect(Object.keys(logoOf(await modernList({ name: "openai-mcp" })).properties)).toEqual([
+      "download_url",
+      "file_id",
+      "mime_type",
+      "file_name",
+    ]);
+  });
+
+  test("every other client keeps gemi's file object", async () => {
+    for (const tools of [await legacyList("claude-ai"), await modernList({ name: "claude-ai" }), await modernList(undefined)]) {
+      expect(logoOf(tools)).toMatchObject({ required: ["name", "mimeType"] });
+      expect(logoOf(tools).properties).not.toHaveProperty("download_url");
+    }
+  });
+
+  test("a call reads the object, fetching download_url through safeFetch", async () => {
+    const { body } = await send(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "set-logo",
+          arguments: { logo: { download_url: "https://127.0.0.1/file", file_id: "file_1" } },
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": MODERN,
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": { name: "openai-mcp" },
+          },
+        },
+      },
+      { "MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/call", "Mcp-Name": "set-logo" },
+    );
+    // Read as OpenAI's object, and refused by safeFetch: a private address.
+    expect(body.result.isError).toBe(true);
+    expect(body.result.content[0].text).toMatch(/could not be fetched from 127.0.0.1/);
   });
 });

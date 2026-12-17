@@ -1,5 +1,17 @@
 # Unreleased
 
+## Remote MCP: files ChatGPT sends for `openai/fileParams` (#1499)
+
+A route tool's `"input"` file fields named in `_meta["openai/fileParams"]` are
+now listed to ChatGPT's client (`openai-mcp`, by `clientInfo` or `User-Agent`)
+as OpenAI's file object (`download_url` and `file_id` required, `mime_type`
+and `file_name` optional), and a call reads that object: `download_url` is
+fetched through `safeFetch` (with `files.fetchUrls`' options when set, its
+defaults otherwise), the type and a missing name filled in. Every other client,
+and every field not named, keeps `{ name, mimeType, data | url }`. Nothing
+changes for a tool without `openai/fileParams`. See
+[Files from ChatGPT](docs/mcp.md#files-from-chatgpt).
+
 ## McpRouter: `toolInput`, fields only the tool reads (#1501)
 
 New, no change to existing tools. `fromApiRoute` meta takes `toolInput`, an

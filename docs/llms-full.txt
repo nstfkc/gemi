@@ -4590,6 +4590,7 @@ upload_image: this.fromApiRoute("POST", "/media/:orgId/upload", {
 - It must be an object; anything else fails the boot. The descriptor keeps a frozen copy (`descriptor._meta`).
 - A tool without `_meta` is listed exactly as before.
 - It is advice to the client, like `annotations`: it changes no authorization, scope or validation, and an agent in this server (`toAgentTools`) never sees it.
+- `openai/fileParams` is the one key gemi also reads: see [Files from ChatGPT](#files-from-chatgpt).
 - gemi writes no `_meta` key of its own into a route or native tool's entry today. If a later version does, what you declare wins, key by key.
 
 ### Behind a feature flag
@@ -5174,6 +5175,15 @@ remote: { /* ... */ files: { maxBytes: 5 * 1024 * 1024, fetchUrls: { allow: ["cd
 ```
 
 Tools with a required bound (non-`input`) file are not offered remotely: a binder needs the agent run's tool context, and a remote call has none.
+
+#### Files from ChatGPT
+
+ChatGPT sends a file the user attached in the chat as its own object, `{ download_url, file_id, mime_type?, file_name? }`, for the `"input"` file fields a tool names in `_meta["openai/fileParams"]`, and it only accepts a tool whose schema for such a field declares those four properties and requires exactly `download_url` and `file_id`. Other clients send gemi's `{ name, mimeType, data | url }`. One endpoint serves both, so the schema is chosen per client:
+
+- **Which client.** ChatGPT's client names itself `openai-mcp` (`clientInfo.name` on `initialize` or in a 2026-07-28 request's `_meta`, or its `User-Agent`, `openai-mcp/1.0.0`). That client is listed OpenAI's file object for the named fields; every other client, and every field not named, keeps gemi's. The name only picks a schema: it grants nothing, so a client claiming it only gets a schema it cannot fill.
+- **Reading it.** `download_url` is fetched through [`safeFetch`](./outbound-http.md), as a `url` is: `https` only, public addresses only, at most `files.maxBytes`, with `files.fetchUrls`' options when set and `safeFetch`'s defaults otherwise. Naming the field in `openai/fileParams` is the app's consent to fetch it, as `fetchUrls` is for `url`. The type is `mime_type`, else the response's `Content-Type`, else `application/octet-stream`; the name is `file_name`, else the URL's last path segment, else the `file_id` with an extension from the type.
+- **Optional files** (`this.optionalFile("input")`) stay optional: not in `required`, and `null` sends none.
+- The transport sets `fileParams: "openai"` on the remote `McpCaller`; a transport of your own can set it the same way.
 
 #### Optional files
 
