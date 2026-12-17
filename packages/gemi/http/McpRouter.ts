@@ -574,6 +574,41 @@ type ResultMeta<H, O, RR> =
       output?: O & NoInfer<OutputCheck<O, DataOf<H>>>;
     };
 
+/**
+ * `toolInput` must not share a key with the route's body, or with `input`
+ * (#1501): a field is either the route's or the tool's, never silently both.
+ */
+type ToolInputCheck<B, I, TI> = TI extends AnySchema
+  ? [Extract<keyof Infer<TI>, IsLoose<B> extends true ? never : keyof B>] extends [never]
+    ? [Extract<keyof Infer<TI>, keyof McpInputValue<I>>] extends [never]
+      ? unknown
+      : { "toolInput has fields input has": Extract<keyof Infer<TI>, keyof McpInputValue<I>> }
+    : {
+        "toolInput has fields the route's body has": Extract<
+          keyof Infer<TI>,
+          IsLoose<B> extends true ? never : keyof B
+        >;
+      }
+  : unknown;
+
+type ToolInputMeta<B, I, TI> = {
+  /**
+   * Fields only the tool reads, never sent to the route (#1501): a
+   * confirmation a param binder checks (the record's `name` beside its id),
+   * or a tool-side option `result` acts on (`waitSeconds`). They are listed
+   * in the tool's input schema beside `input`'s, reach `call.input` (param
+   * and file binders, `body` functions, `result`, `onCall`), and are left out
+   * of the body or query the route is sent. Must be an `s.object(...)`; a key
+   * the route's body has, or `input` has, is a type error, and one a param's
+   * `as` or a file uses is refused at boot.
+   *
+   * ```ts
+   * toolInput: s.object({ name: s.string().optional().describe("The item's name, as the read tool showed it") }),
+   * ```
+   */
+  toolInput?: TI & NoInfer<ToolInputCheck<B, I, TI>>;
+};
+
 export type McpRouteMeta<
   H,
   K,
@@ -584,8 +619,10 @@ export type McpRouteMeta<
   T = readonly string[],
   RR = never,
   BK extends string = never,
+  TI = undefined,
 > = MetaBase<T> &
   BodyInputMeta<BodyOf<H>, I, BK> &
+  ToolInputMeta<BodyOf<H>, I, TI> &
   ParamsMeta<K, P> &
   FilesMeta<BodyOf<H>, F> &
   ResultMeta<H, O, RR>;
@@ -598,10 +635,11 @@ export type McpRouteMeta<
  * when the url makes it optional) and every `"input"` file field (optional when
  * declared `this.optionalFile("input")`), and the
  * model-facing field of every `this.param(...)`, under its `as` or the param's
- * own name. Bound params and files are not in it.
+ * own name, and `toolInput`'s fields (#1501). Bound params and files are not in it.
  */
-export type McpToolInput<I, K, P, F> = Prettify<
-  ([I] extends [undefined] ? {} : I extends AnySchema ? Infer<I> : {}) & {
+export type McpToolInput<I, K, P, F, TI = undefined> = Prettify<
+  ([I] extends [undefined] ? {} : I extends AnySchema ? Infer<I> : {}) &
+  ([TI] extends [undefined] ? {} : TI extends AnySchema ? Infer<TI> : {}) & {
     [X in keyof ParamsOf<K> as X extends keyof P
       ? P[X] extends "input"
         ? X
@@ -645,6 +683,7 @@ export type McpRouteMetaRuntime = {
   params?: Record<string, McpParamDeclaration>;
   files?: Record<string, McpFileDeclaration>;
   body?: Record<string, McpBodyField>;
+  toolInput?: AnySchema;
   result?: McpResultProjection;
   output?: AnySchema;
 };
@@ -1240,14 +1279,15 @@ export class McpRouter<R = McpRoutes> {
     const T extends readonly string[] = readonly [],
     RR = never,
     const BK extends string = never,
+    TI extends AnySchema | undefined = undefined,
   >(
     method: M,
     url: K,
-    meta: McpRouteMeta<RoutesOf<R>[M][K], K, I, O, P, F, T, RR, BK>,
+    meta: McpRouteMeta<RoutesOf<R>[M][K], K, I, O, P, F, T, RR, BK, TI>,
   ): McpRouteDeclaration<
     M,
     K,
-    McpToolInput<I, K, P, F>,
+    McpToolInput<I, K, P, F, TI>,
     McpToolOutput<RoutesOf<R>[M][K], O, RR>,
     T
   > {

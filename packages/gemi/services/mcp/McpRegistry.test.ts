@@ -1437,6 +1437,118 @@ describe("body fields the server fills (#1492)", () => {
   });
 });
 
+describe("fields only the tool reads (#1501)", () => {
+  const bound: unknown[] = [];
+  const projected: unknown[] = [];
+
+  class ItemMcp extends McpRouter<CreateRPC<Api>> {
+    routes = {
+      // A confirmation the binder checks before the route runs.
+      rename_item: this.fromApiRoute("PUT", "/items/:id", {
+        description: "Rename an item",
+        input: s.object({ name: s.string().optional() }),
+        toolInput: s.object({
+          currentName: s.string().describe("The item's name now, as the read tool showed it"),
+        }),
+        params: {
+          id: (_req, call) => {
+            bound.push(call.input);
+            if (call.input.currentName !== "Lamp") {
+              throw new McpToolError("That is not this item's name.", 400);
+            }
+            return "i1";
+          },
+        },
+        body: { source: "mcp" },
+      }),
+      // A tool-side option `result` acts on; a GET leaves it out of the query.
+      outline: this.fromApiRoute("GET", "/pages/:pageId/outline", {
+        description: "Outline a page",
+        input: s.object({ depth: s.number() }),
+        toolInput: s.object({ waitSeconds: s.number().optional() }),
+        params: { pageId: "input" },
+        result: (data, call) => {
+          projected.push(call.input);
+          return { ...data, waited: call.input.waitSeconds ?? 0 };
+        },
+      }),
+    };
+  }
+  const registry = () => new McpRegistry(new ItemMcp(), resolve(ApiRouteDispatcher));
+  const run = (name: string, args: unknown) => runTool(alice, name, args, { registry: registry() });
+
+  beforeEach(() => {
+    bound.length = 0;
+    projected.length = 0;
+  });
+
+  test("the tool's input schema lists input's and toolInput's fields together", () => {
+    const [rename, outline] = registry().descriptors({ names: ["rename_item", "outline"] });
+    const json = rename.inputSchema.toJSONSchema();
+    expect(Object.keys(json.properties!)).toEqual(["name", "currentName"]);
+    // s writes the strict form: an optional field is a required nullable one.
+    expect(json.required).toEqual(["name", "currentName"]);
+    expect(Object.keys(outline.inputSchema.toJSONSchema().properties!)).toEqual(["depth", "waitSeconds", "pageId"]);
+  });
+
+  test("binders read the field, and the route never receives it", async () => {
+    const { result } = await run("rename_item", { name: "Desk", currentName: "Lamp" });
+
+    expect(result).toMatchObject({ status: "ok", output: { id: "i1" } });
+    expect(bound).toEqual([{ name: "Desk", currentName: "Lamp" }]);
+    expect(handled).toEqual([{ route: "item", user: 1, params: { id: "i1" }, body: { name: "Desk", source: "mcp" } }]);
+  });
+
+  test("a binder refuses the call on it before the route runs", async () => {
+    const { result } = await run("rename_item", { name: "Desk", currentName: "Chair" });
+
+    expect(result).toMatchObject({ status: "error", error: { message: "That is not this item's name." } });
+    expect(handled).toEqual([]);
+  });
+
+  test("a required tool field is required of the model", async () => {
+    const { result } = await run("rename_item", { name: "Desk" });
+
+    expect(result.status).toBe("error");
+    expect(handled).toEqual([]);
+  });
+
+  test("result reads it, and a GET's query leaves it out", async () => {
+    const { result } = await run("outline", { pageId: "pg_1", depth: 2, waitSeconds: 5 });
+
+    expect(result.output).toMatchObject({ search: "?depth=2", waited: 5 });
+    expect(projected).toEqual([{ depth: 2, waitSeconds: 5, pageId: "pg_1" }]);
+  });
+
+  test("the boot refuses a key shared with input, a param, a file or body, and a toolInput that is no object", async () => {
+    await app.waitForBoot();
+    const boot = (toolInput: unknown, extra: Record<string, unknown> = {}) => {
+      class Bad extends McpRouter<CreateRPC<Api>> {
+        routes = {
+          bad: this.fromApiRoute("POST", "/:orgId/products", {
+            description: "x",
+            input: s.object({ name: s.string(), price: s.number() }),
+            params: { orgId: "input" },
+            files: { image: "input" },
+            ...extra,
+            toolInput,
+          } as any),
+        };
+      }
+      return () => new McpRegistry(new Bad(), resolve(ApiRouteDispatcher));
+    };
+    expect(boot(s.object({ name: s.string() }))).toThrow(/"name" is both a toolInput field and one of input's/);
+    expect(boot(s.object({ orgId: s.string() }))).toThrow(/"orgId" is both a toolInput field and a param or file/);
+    expect(boot(s.object({ image: s.string() }))).toThrow(/"image" is both a toolInput field and a param or file/);
+    expect(boot(s.object({ note: s.string() }), { body: { note: "x" } })).toThrow(
+      /"note" is both a toolInput field and a body field the server fills/,
+    );
+    expect(boot(s.string())).toThrow(/toolInput must be an s.object/);
+    expect(boot({ type: "object" })).toThrow(/toolInput must be an s.object/);
+    expect(boot(s.object({ confirm: s.boolean() }))).not.toThrow();
+  });
+});
+
 describe("projecting what the route answers (#757)", () => {
   const registry = () => new McpRegistry(new ProjectingMcp(), resolve(ApiRouteDispatcher));
   const run = (name: string, headers: Record<string, string> = {}) =>

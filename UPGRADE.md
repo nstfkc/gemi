@@ -1,5 +1,15 @@
 # Unreleased
 
+## McpRouter: `toolInput`, fields only the tool reads (#1501)
+
+New, no change to existing tools. `fromApiRoute` meta takes `toolInput`, an
+`s.object(...)` of fields the tool reads and the route never receives: a
+confirmation a param binder checks, a tool-side option `result` acts on. They
+are listed in the tool's input schema beside `input`'s, reach `call.input`,
+and are left out of the body or query. A key the route's body or `input` has is
+a type error; one a param, file or `body` uses is refused at boot. See
+[Fields only the tool reads](docs/mcp.md#fields-only-the-tool-reads).
+
 ## Remote MCP: `server` takes `title`, `description`, `websiteUrl` and `icons` (#1500)
 
 `route.mcp.remote.server` now takes the same `McpServerInfo` as
