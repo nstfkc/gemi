@@ -1,5 +1,23 @@
 # Unreleased
 
+## Middleware: return a `Response` to answer the request (#1481, #1496)
+
+A middleware's `run()` may now return a `Response` (type `MiddlewareResult`
+from `gemi/http`). The request is answered with it as is, whatever its status:
+a 404 page of the middleware's own, a redirect, a 200 served ahead of the route
+table. The route and the rest of the chain don't run, except `runsOnRefusal`
+middleware (`cors`), and the context's headers and cookies are merged in (the
+Response's own win). Unlike a thrown 403/404 `RequestBreakerError` on a view
+route, it is never replaced by the app's `404` view. A `.json` view navigation
+answers with a `Redirect` directive to the page's absolute URL, so the client
+router loads the page in full and gets the Response. `RespondWith(response)`
+(from `gemi/http`) does the same when thrown, from a loader or handler too. See
+[Answering with your own Response](docs/middleware.md#answering-with-your-own-response).
+
+**Behaviour change:** a middleware that returned a `Response` used to have it
+spread into the result (effectively ignored) and the route ran. It now ends the
+request with that Response. Return an object, or nothing, to let the request go on.
+
 ## McpRouter: optional file fields, `this.optionalFile(...)` (#1491)
 
 New, no change to existing tools. A route whose body has an optional upload
