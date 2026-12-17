@@ -1230,3 +1230,74 @@ describe("onCall: an audit hook for every remote tool call", () => {
     );
   });
 });
+
+describe("serverInfo: title, description, websiteUrl and icons (#1500)", () => {
+  const BRANDED = {
+    name: "shop",
+    version: "1.2.3",
+    title: "Acme Shop",
+    description: "Your shop's orders and pages.",
+    websiteUrl: "https://shop.test",
+    icons: [{ src: "https://shop.test/icon.png", mimeType: "image/png", sizes: ["96x96"], extra: "dropped" }],
+    instructions: "A shop.",
+  };
+  const branded = new App({ kernel: kernelWith({ ...REMOTE, server: BRANDED as never }) });
+  const send = (target: App, body: Record<string, unknown>, headers: Record<string, string> = {}) =>
+    target
+      .fetch(
+        new Request("https://shop.test/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            Authorization: "Bearer tk_mcp_alice",
+            ...headers,
+          },
+          body: JSON.stringify(body),
+        }),
+      )
+      .then((res) => (res as Response).json() as Promise<any>);
+  const initialize = (target: App) =>
+    send(target, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } },
+    });
+  const discover = (target: App) =>
+    send(
+      target,
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "server/discover",
+        params: { _meta: { "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {} } },
+      },
+      { "MCP-Protocol-Version": MODERN, "Mcp-Method": "server/discover" },
+    );
+  const SHOWN = {
+    name: "shop",
+    version: "1.2.3",
+    title: "Acme Shop",
+    description: "Your shop's orders and pages.",
+    websiteUrl: "https://shop.test",
+    icons: [{ src: "https://shop.test/icon.png", mimeType: "image/png", sizes: ["96x96"] }],
+  };
+
+  test("initialize and server/discover carry them when set, on both eras", async () => {
+    const legacy = await initialize(branded);
+    expect(legacy.result.serverInfo).toEqual(SHOWN);
+    expect(legacy.result.instructions).toBe("A shop.");
+    const modern = await discover(branded);
+    expect(modern.result._meta["io.modelcontextprotocol/serverInfo"]).toEqual(SHOWN);
+    expect(modern.result.instructions).toBe("A shop.");
+  });
+
+  test("unset, serverInfo is name and version only, as before", async () => {
+    expect((await initialize(app)).result.serverInfo).toEqual({ name: "shop", version: "1.2.3" });
+    expect((await discover(app)).result._meta["io.modelcontextprotocol/serverInfo"]).toEqual({
+      name: "shop",
+      version: "1.2.3",
+    });
+  });
+});

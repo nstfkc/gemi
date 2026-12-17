@@ -30,9 +30,11 @@ import {
   META_CLIENT_CAPABILITIES,
   META_PROTOCOL_VERSION,
   META_SERVER_INFO,
+  serverInfo,
   SUPPORTED_VERSIONS,
   toolJson,
   type JsonRpcId,
+  type McpServerInfo,
   type JsonRpcRequest,
   type JsonRpcResponse,
   type LegacyVersion,
@@ -111,7 +113,10 @@ export type McpRemoteHttpConfig = {
   /** The largest request body accepted, in bytes. Default: room for one file of `files.maxBytes` as base64, plus 1 MiB. */
   maxBodyBytes?: number;
   /**
-   * What `initialize` and `server/discover` say about the server.
+   * What `initialize` and `server/discover` say about the server: the same
+   * `McpServerInfo` an `McpEndpoint` takes (#1500). `title`, `description`,
+   * `websiteUrl` and `icons` reach `serverInfo` only when set, so a client's
+   * connector list can show the app's name and logo.
    *
    * `version` is sent as given. gemi does not fold feature state into it — not
    * the endpoint's `feature`, nor a tool's — because tools behind a `when` are
@@ -121,7 +126,7 @@ export type McpRemoteHttpConfig = {
    * that derives `version` from its tool names should hash every declared tool
    * (`registry.descriptors()`), not the ones a caller is shown.
    */
-  server?: { name?: string; version?: string; instructions?: string };
+  server?: McpServerInfo;
   /**
    * Where single-use approvals are spent. The default remembers them in
    * this process, which is right for one instance; with several, use a shared
@@ -305,7 +310,7 @@ export class McpHttpServer {
   private readonly hosts: Set<string>;
   private readonly rateLimit: { limit: number; window: number } | false;
   private readonly maxBodyBytes: number;
-  private readonly serverInfo: { name: string; version: string };
+  private readonly serverInfo: Record<string, unknown>;
   private readonly instructions?: string;
   private readonly nonces: NonceStore;
   private readonly approvalTimeoutMs: number;
@@ -384,10 +389,9 @@ export class McpHttpServer {
     this.rateLimit = config.rateLimit === false ? false : (config.rateLimit ?? DEFAULT_RATE_LIMIT);
     this.maxBodyBytes =
       config.maxBodyBytes ?? Math.ceil(registry.maxFileBytes * 1.4) + 1024 * 1024;
-    this.serverInfo = {
-      name: config.server?.name ?? "gemi",
-      version: config.server?.version ?? "1.0.0",
-    };
+    // title, description, websiteUrl and icons as McpEndpoint sends them
+    // (#1500); unset, serverInfo is { name, version } as before.
+    this.serverInfo = serverInfo(config.server ?? {});
     this.instructions = config.server?.instructions;
     this.nonces = config.nonces ?? new MemoryNonceStore();
     this.approvalTimeoutMs = config.approvalTimeoutMs ?? APPROVAL_TTL;

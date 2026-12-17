@@ -1,5 +1,14 @@
 # Unreleased
 
+## Remote MCP: `server` takes `title`, `description`, `websiteUrl` and `icons` (#1500)
+
+`route.mcp.remote.server` now takes the same `McpServerInfo` as
+`McpEndpoint.server`. `title`, `description`, `websiteUrl` and `icons` reach
+`serverInfo` on `initialize` and `server/discover` (both eras) when set, so a
+client's connector list shows the app's name and logo instead of its internal
+`name`. Unset, the answer is byte for byte what it was. `McpServerInfo` and
+`McpServerIcon` are still exported from `gemi/http`.
+
 ## McpEndpoint: `ttlMs` and `cacheScope` on modern `resources/read` and `server/discover` (#1498)
 
 On a 2026-07-28 request, `McpEndpoint` answered `resources/read` and
