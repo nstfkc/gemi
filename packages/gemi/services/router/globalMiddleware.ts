@@ -11,7 +11,7 @@ import { isViewDataPath } from "./matchViewRoute";
 import { notFoundResponse } from "./notFound";
 import { policyDeniedResponse, policyDeniedView } from "./policyDenied";
 import { privateWhenSettingCookies, sharedCacheable } from "./staticCache";
-import { viewBreakResponse, viewDataBreakResponse } from "./ViewRouteDispatcher";
+import { pageUrlOf, viewBreakResponse, viewDataBreakResponse } from "./ViewRouteDispatcher";
 
 export interface GlobalMiddlewareOutcome {
   /** The response that ends the request, when a global middleware refused it. */
@@ -106,7 +106,7 @@ export async function runGlobalMiddleware(req: Request): Promise<GlobalMiddlewar
         const refusal = isApi
           ? breakResponse(err.payload.api)
           : isViewData
-            ? viewDataBreakResponse(err.payload.viewData ?? err.payload.api)
+            ? viewDataBreakResponse(err.payload.viewData ?? err.payload.api, pageUrlOf(new URL(req.url)))
             : viewBreakResponse(err.payload.view);
         return { refusal: apply(refusal), apply, carried: null };
       }

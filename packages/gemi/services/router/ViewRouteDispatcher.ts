@@ -2,7 +2,7 @@
 // browser loads it on demand instead; see `client/urlPattern.ts`.
 import "urlpattern-polyfill";
 import { HttpRequest } from "../../http";
-import { GEMI_REQUEST_BREAKER_ERROR } from "../../http/Error";
+import { GEMI_REQUEST_BREAKER_ERROR, respondWithResponse } from "../../http/Error";
 import { type CarriedContext, ensureSessionId, RequestContext } from "../../http/requestContext";
 import type { RouterMiddleware } from "../../http/Router";
 import {
@@ -207,7 +207,6 @@ export function assertNoReservedRoutePaths(routePaths: string[]) {
   }
 }
 
-/** A request breaker's `payload.view` as the page response it stands for. */
 /** What a page learns of its host group — `useDomain()` reads it. */
 function clientDomain(req: HttpRequest) {
   const resolver = app(DomainRouter).resolver!;
@@ -218,7 +217,18 @@ function clientDomain(req: HttpRequest) {
   };
 }
 
+/** The page a `.json` view navigation's url stands for: without the suffix. */
+export function pageUrlOf(url: URL): string {
+  const page = new URL(url.href);
+  if (page.pathname.endsWith(".json")) page.pathname = page.pathname.slice(0, -".json".length);
+  return page.href;
+}
+
+/** A request breaker's `payload.view` as the page response it stands for. */
 export function viewBreakResponse(view: Record<string, any>) {
+  // A `RespondWith`: the middleware's own Response, as is (#1481).
+  const own = respondWithResponse(view);
+  if (own) return own;
   // `body` is a page of the breaker's own (the same-site bounce); otherwise
   // the error's message, as before.
   const { status = 400, error, body, ...init } = view;
@@ -238,7 +248,20 @@ export function viewBreakResponse(view: Record<string, any>) {
  * so a CDN that caches by path served one user's directive to everyone after.
  * The same header the full page load's 307 carries.
  */
-export function viewDataBreakResponse(api: Record<string, any>) {
+export function viewDataBreakResponse(api: Record<string, any>, pageUrl?: string) {
+  // A `RespondWith` (#1481) is a page of the middleware's own, not navigation
+  // data the client router can render: it is told to load the page in full,
+  // which then gets the Response itself. An absolute URL, so the router hands
+  // it to `location.replace` rather than looking it up as a route.
+  if (api?.response instanceof Response && pageUrl) {
+    return viewDataBreakResponse({
+      status: 200,
+      data: {},
+      directive: { kind: "Redirect", path: pageUrl },
+    });
+  }
+  const own_ = respondWithResponse(api);
+  if (own_) return own_;
   const { status = 400, data, directive, headers: own } = api;
   const headers = new Headers(own);
   if (!headers.has("Cache-Control")) {
@@ -2025,7 +2048,7 @@ export class ViewRouteDispatcher {
           // A cookie set before the break (an OAuth round trip's state cookie
           // ahead of `Redirect.external`) goes out with it, as on an api route.
           const broken = isViewDataRequest
-            ? viewDataBreakResponse(err.payload.viewData ?? err.payload.api)
+            ? viewDataBreakResponse(err.payload.viewData ?? err.payload.api, pageUrlOf(url))
             : viewBreakResponse(err.payload.view);
           for (const cookie of ctx.cookies) broken.headers.append("Set-Cookie", cookie.toString());
           return broken;

@@ -1,4 +1,5 @@
 import { HttpRequest, Middleware } from "../../http";
+import { RespondWith } from "../../http/Error";
 import { BodyLimitMiddleware } from "../../http/BodyLimitMiddleware";
 import {
   hasBodyLimit,
@@ -159,6 +160,9 @@ export class MiddlewareRegistry {
    * `cors` listed after the middleware that refused, which is where a router's
    * inherited middleware puts it, left the refusal without CORS headers, and
    * the browser reported a network error instead of the status.
+   *
+   * A middleware that returns a `Response` ends the chain the same way, and
+   * the request is answered with that Response as is (`RespondWith`).
    */
   public runMiddleware(
     middleware: (string | RouterMiddleware | (new (req: HttpRequest) => Middleware))[],
@@ -187,12 +191,21 @@ export class MiddlewareRegistry {
     return (async () => {
       let result = {};
       for (let i = 0; i < chain.length; i++) {
+        let output: unknown;
         try {
-          result = { ...result, ...(await chain[i].run()) };
+          output = await chain[i].run();
         } catch (err) {
           await runAfterRefusal(chain.slice(i + 1));
           throw err;
         }
+        // A middleware that returns a Response answers the request with it
+        // (#1481), as a `RespondWith` thrown there would: the route and the
+        // rest of the chain do not run, except `runsOnRefusal` middleware.
+        if (output instanceof Response) {
+          await runAfterRefusal(chain.slice(i + 1));
+          throw new RespondWith(output);
+        }
+        result = { ...result, ...(output as object) };
       }
       return result;
     })();

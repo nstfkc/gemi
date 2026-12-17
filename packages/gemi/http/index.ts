@@ -98,7 +98,7 @@ export {
 export { InvalidValidationRuleError } from "./validate";
 export { Middleware } from "./Middleware";
 export { getCookies } from "./getCookies";
-export { RequestBreakerError, type RequestBreakerOptions } from "./Error";
+export { RequestBreakerError, RespondWith, type RequestBreakerOptions } from "./Error";
 export type { Refusal, RefusalKind } from "./refusal";
 export {
   HttpResponse,

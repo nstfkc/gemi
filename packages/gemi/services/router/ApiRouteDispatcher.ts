@@ -3,7 +3,7 @@ import { ACCESS_TOKEN } from "../../auth/accessToken";
 import type { User } from "../../auth/types";
 import type { McpGrant, ProgressSink } from "../../http/modelOriginated";
 import { ApiRouter, HttpRequest } from "../../http";
-import { GEMI_REQUEST_BREAKER_ERROR, refusal } from "../../http/Error";
+import { GEMI_REQUEST_BREAKER_ERROR, refusal, respondWithResponse } from "../../http/Error";
 import { HttpResponse, isHttpResponse } from "../../http/HttpResponse";
 import { I18nRouter } from "../../i18n/I18nRouter";
 import { type CarriedContext, RequestContext } from "../../http/requestContext";
@@ -254,7 +254,10 @@ export function breakResponse(payload: {
   status?: number;
   data?: unknown;
   headers?: Record<string, string>;
+  response?: Response;
 }) {
+  const own_ = respondWithResponse(payload);
+  if (own_) return own_;
   const { status = 400, data, headers: own } = payload;
   const headers = new Headers({ "Content-Type": "application/json", ...own });
   if (!headers.has("Cache-Control")) {
