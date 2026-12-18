@@ -1399,3 +1399,224 @@ describe("a file named in openai/fileParams (#1499)", () => {
     expect(body.result.content[0].text).toMatch(/could not be fetched from 127.0.0.1/);
   });
 });
+
+describe("resources (MCP Apps UI, #1506)", () => {
+  const CARD = "ui://shop/card.html";
+  const BUILD = "ui://site/build.html";
+  let thrown = false;
+  const withResources = new App({
+    kernel: kernelWith({
+      ...REMOTE,
+      resources: {
+        [CARD]: {
+          name: "card",
+          title: "Card",
+          description: "A product card",
+          mimeType: "text/html;profile=mcp-app",
+          _meta: { ui: { prefersBorder: true } },
+          ttlMs: 3_600_000,
+          cacheScope: "public",
+          read: "<main>card</main>",
+        },
+        [BUILD]: {
+          name: "build",
+          mimeType: "text/html;profile=mcp-app",
+          // The grant and the request: a document per organization.
+          _meta: (principal: any, req: HttpRequest<any, any>) => ({
+            ui: { csp: { connectDomains: [new URL(req.rawRequest.url).origin] } },
+            org: principal.user.orgId,
+          }),
+          read: (principal: any) => {
+            if (thrown) throw new Error("kaput");
+            return `<main>${principal.user.orgId} via ${principal.via}</main>`;
+          },
+        },
+      },
+    }),
+  });
+
+  const send = (target: App, body: unknown, headers: Record<string, string>, key: string | null = "tk_mcp_alice") =>
+    target.fetch(
+      new Request("https://shop.test/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          ...(key ? { Authorization: `Bearer ${key}` } : {}),
+          ...headers,
+        },
+        body: JSON.stringify(body),
+      }),
+    ) as Promise<Response>;
+
+  const modernTo = (target: App, method: string, params: Record<string, unknown> = {}, key?: string | null) =>
+    send(
+      target,
+      {
+        jsonrpc: "2.0",
+        id: nextId++,
+        method,
+        params: {
+          ...params,
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": MODERN,
+            "io.modelcontextprotocol/clientCapabilities": {},
+          },
+        },
+      },
+      {
+        "MCP-Protocol-Version": MODERN,
+        "Mcp-Method": method,
+        ...(typeof params.uri === "string" ? { "Mcp-Name": params.uri } : {}),
+      },
+      key,
+    );
+
+  async function legacySession(target: App, key = "tk_mcp_alice") {
+    const res = await send(
+      target,
+      {
+        jsonrpc: "2.0",
+        id: 0,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } },
+      },
+      {},
+      key,
+    );
+    const body: any = await res.json();
+    const session = res.headers.get("Mcp-Session-Id")!;
+    const call = async (method: string, params?: Record<string, unknown>) =>
+      (await (
+        await send(target, { jsonrpc: "2.0", id: nextId++, method, ...(params ? { params } : {}) }, {
+          "Mcp-Session-Id": session,
+        }, key)
+      ).json()) as any;
+    return { capabilities: body.result.capabilities, call };
+  }
+
+  beforeEach(() => {
+    thrown = false;
+  });
+
+  test("declared, the resources capability is in initialize and server/discover", async () => {
+    expect((await legacySession(withResources)).capabilities).toEqual({ tools: { listChanged: false }, resources: {} });
+    const discover: any = await (await modernTo(withResources, "server/discover")).json();
+    expect(discover.result.capabilities).toEqual({ tools: {}, resources: {} });
+  });
+
+  test("not declared, neither the capability nor the methods (as before)", async () => {
+    const { capabilities, call } = await legacySession(app);
+    expect(capabilities).toEqual({ tools: { listChanged: false } });
+    expect((await call("resources/list")).error.code).toBe(-32601);
+    expect((await call("resources/read", { uri: CARD })).error.code).toBe(-32601);
+    const discover: any = await (await modernTo(app, "server/discover")).json();
+    expect(discover.result.capabilities).toEqual({ tools: {} });
+    const read = await modernTo(app, "resources/read", { uri: CARD });
+    expect(read.status).toBe(404);
+    expect(((await read.json()) as any).error.code).toBe(-32601);
+  });
+
+  test("a legacy client lists and reads them, _meta and read as functions of the grant", async () => {
+    const { call } = await legacySession(withResources);
+    const list = await call("resources/list");
+    expect(list.result).toEqual({
+      resources: [
+        {
+          uri: CARD,
+          name: "card",
+          title: "Card",
+          description: "A product card",
+          mimeType: "text/html;profile=mcp-app",
+          _meta: { ui: { prefersBorder: true } },
+        },
+        {
+          uri: BUILD,
+          name: "build",
+          mimeType: "text/html;profile=mcp-app",
+          _meta: { ui: { csp: { connectDomains: ["https://shop.test"] } }, org: "org_alice" },
+        },
+      ],
+    });
+    expect((await call("resources/templates/list")).result).toEqual({ resourceTemplates: [] });
+    expect((await call("resources/read", { uri: CARD })).result).toEqual({
+      contents: [
+        { uri: CARD, mimeType: "text/html;profile=mcp-app", text: "<main>card</main>", _meta: { ui: { prefersBorder: true } } },
+      ],
+    });
+    // Bob's grant reads Bob's organization's document.
+    const bob = await legacySession(withResources, "tk_mcp_reader");
+    expect((await bob.call("resources/read", { uri: BUILD })).result.contents[0]).toMatchObject({
+      text: "<main>org_bob via api-key</main>",
+      _meta: { org: "org_bob" },
+    });
+    const missing = await call("resources/read", { uri: "ui://shop/nope.html" });
+    expect(missing.error).toEqual({ code: -32002, message: "Resource not found", data: { uri: "ui://shop/nope.html" } });
+  });
+
+  test("a modern client gets ttlMs and cacheScope, the resource's own on a read", async () => {
+    const list: any = await (await modernTo(withResources, "resources/list")).json();
+    expect(list.result).toMatchObject({ resultType: "complete", ttlMs: 60_000, cacheScope: "private" });
+    expect(list.result.resources.map((r: any) => r.uri)).toEqual([CARD, BUILD]);
+    const templates: any = await (await modernTo(withResources, "resources/templates/list")).json();
+    expect(templates.result).toMatchObject({ resourceTemplates: [], ttlMs: 60_000, cacheScope: "private" });
+
+    const card: any = await (await modernTo(withResources, "resources/read", { uri: CARD })).json();
+    expect(card.result).toMatchObject({
+      resultType: "complete",
+      contents: [{ uri: CARD, text: "<main>card</main>" }],
+      ttlMs: 3_600_000,
+      cacheScope: "public",
+    });
+    const build: any = await (await modernTo(withResources, "resources/read", { uri: BUILD })).json();
+    expect(build.result).toMatchObject({ contents: [{ text: "<main>org_alice via api-key</main>" }], ttlMs: 60_000, cacheScope: "private" });
+  });
+
+  test("a modern read needs its Mcp-Name; an unauthenticated read is refused", async () => {
+    const mismatched = await send(
+      withResources,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "resources/read",
+        params: { uri: CARD, _meta: { "io.modelcontextprotocol/protocolVersion": MODERN } },
+      },
+      { "MCP-Protocol-Version": MODERN, "Mcp-Method": "resources/read", "Mcp-Name": BUILD },
+    );
+    expect(mismatched.status).toBe(400);
+    expect(((await mismatched.json()) as any).error.code).toBe(-32020);
+
+    const anonymous = await modernTo(withResources, "resources/read", { uri: CARD }, null);
+    expect(anonymous.status).toBe(401);
+    expect(anonymous.headers.get("WWW-Authenticate")).toContain("Bearer");
+  });
+
+  test("a read that fails is an internal error, and onCall hears of no read", async () => {
+    thrown = true;
+    const res = await modernTo(withResources, "resources/read", { uri: BUILD });
+    expect(res.status).toBe(500);
+    expect(((await res.json()) as any).error).toMatchObject({ code: -32603, message: "Internal error." });
+    expect(console.error).toHaveBeenCalledWith(
+      `[gemi/mcp] route.mcp.remote: resource "${BUILD}" failed:`,
+      expect.any(Error),
+    );
+    thrown = false;
+    await modernTo(withResources, "resources/read", { uri: CARD });
+    await modernTo(withResources, "resources/list");
+    expect(audited).toEqual([]);
+  });
+
+  test("the boot refuses a malformed resource", async () => {
+    const boot = (resources: unknown) =>
+      new App({ kernel: kernelWith({ ...REMOTE, resources }) }).waitForBoot();
+    const ok = { name: "card", mimeType: "text/html", read: "<main/>" };
+    await expect(boot([ok])).rejects.toThrow(/must be an object of resources/);
+    await expect(boot({ "card.html": ok })).rejects.toThrow(/the key must be a URI/);
+    await expect(boot({ [CARD]: { ...ok, read: undefined } })).rejects.toThrow(/needs a read/);
+    await expect(boot({ [CARD]: { ...ok, name: "" } })).rejects.toThrow(/needs a name/);
+    await expect(boot({ [CARD]: { ...ok, mimeType: undefined } })).rejects.toThrow(/needs a mimeType/);
+    await expect(boot({ [CARD]: { ...ok, ttlMs: -1 } })).rejects.toThrow(/ttlMs must be/);
+    await expect(boot({ [CARD]: { ...ok, cacheScope: "shared" } })).rejects.toThrow(/cacheScope must be/);
+    await expect(boot({ [CARD]: { ...ok, _meta: "x" } })).rejects.toThrow(/_meta must be/);
+  });
+});

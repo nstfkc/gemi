@@ -146,6 +146,7 @@ export {
   type McpCallEvent,
   type McpCallOutcome,
   type McpRemoteHttpConfig,
+  type McpRemoteResource,
 } from "./mcp/http/McpHttpServer";
 export {
   bearerToken,

@@ -1,5 +1,19 @@
 # Unreleased
 
+## Remote MCP: static resources, an MCP Apps UI for route tools (#1506)
+
+New, nothing changes without it. `route.mcp.remote.resources` maps a URI to a
+static resource, as `McpEndpoint.resources` does: `name`, `title`,
+`description`, `mimeType`, `_meta` (an object or a function of the principal
+and the request), `ttlMs`, `cacheScope`, and `read` (the text, or a function of
+the principal and the request). With any, `initialize` and `server/discover`
+declare the `resources` capability and the server answers `resources/list`,
+`resources/read` and `resources/templates/list` (empty) in both eras, under
+the same authentication, rate limit and `Mcp-Method`/`Mcp-Name` checks as
+`tools/call`. A resource has no scope of its own, and `onCall` is not told of
+resource requests. See
+[Resources: an MCP Apps UI for route tools](docs/mcp.md#resources-an-mcp-apps-ui-for-route-tools).
+
 ## Remote MCP: files ChatGPT sends for `openai/fileParams` (#1499)
 
 A route tool's `"input"` file fields named in `_meta["openai/fileParams"]` are
