@@ -425,6 +425,7 @@ export default {
 - **`maxBodyBytes`**, **`nonces`**, **`approvalTimeoutMs`**, **`onCall`** (an audit hook): see below.
 - **`files`**: how remote callers send files (below).
 - **`feature`**: serves the endpoint only while this [feature](./feature-flags.md) is on (below).
+- **`resources`**: static resources, an MCP Apps UI for route tools (below).
 
 The endpoint is answered ahead of routing, after the global middleware, so no route can shadow it.
 
@@ -616,6 +617,40 @@ new PrismaMcpOAuthStore({ clients: prisma.mcpOAuthClient, credentials: prisma.mc
 - **`nonces()`** is a `NonceStore` on the same `McpOAuthUse` table for `route.mcp.remote.nonces` (see [Approval](#approval)). Its keys carry a `nonce:` prefix.
 
 Your own store implements the `McpOAuthStore` interface. `use(key, expiresAt)` must be atomic across instances: insert `{ key, expiresAt }` and answer `true` if the insert went in, `false` on a unique-key conflict. `findCode` and `findToken` answer `null` for a revoked family. `revokeFamily(familyId)` revokes every code and token of the family. `McpOAuthCode` and `McpOAuthToken` have an optional `context` (JSON, see [An app context for the grant](#an-app-context-for-the-grant)). Store it as given and answer it back from `findCode` and `findToken`. A store that drops it still works for an app that never passes a context.
+
+### Resources: an MCP Apps UI for route tools
+
+The remote server serves static resources as an [`McpEndpoint`](#resources-and-an-mcp-apps-ui) does (#1506), so a route tool's result can be drawn by a host that supports [MCP Apps](https://modelcontextprotocol.io/extensions/apps) (ChatGPT, Claude desktop). The tool names the resource in its [`_meta`](#a-tools-_meta), and `resources` maps the URI to its document:
+
+```ts
+remote: {
+  enabled: true,
+  // url, resolvers, ...
+  resources: {
+    "ui://shop/media.html": {
+      name: "media",
+      mimeType: "text/html;profile=mcp-app",
+      _meta: { ui: { prefersBorder: true, csp: { resourceDomains: ["https://cdn.example.com"] } } },
+      ttlMs: 3_600_000,
+      cacheScope: "public",
+      read: mediaHtml,
+    },
+    "ui://shop/brand.html": {
+      name: "brand",
+      mimeType: "text/html;profile=mcp-app",
+      // A function of the caller (the grant) and the request.
+      read: async (principal, req) => brandHtml(await Org.ofGrant(principal.context)),
+    },
+  },
+},
+```
+
+- **Fields.** `name`, `title?`, `description?`, `mimeType`, `_meta?` (an object, or a function of the principal and the request answering one or `undefined`), `ttlMs?`, `cacheScope?`, and `read`: the text, or a function of the principal (its `user`, `scopes`, `clientId`, the grant's `context`) and the request. The key must be a URI. A malformed resource fails the boot.
+- **Capability.** `initialize` and `server/discover` declare `resources` only when the map is not empty. Without resources, `resources/list`, `resources/read` and `resources/templates/list` answer `-32601 Method not found`, as before.
+- **Methods.** `resources/list` lists every resource with its `_meta` (`read` does not run). `resources/templates/list` answers `{ resourceTemplates: [] }`. `resources/read` answers `{ contents: [{ uri, mimeType, text, _meta? }] }`, and on a 2026-07-28 request the resource's `ttlMs` (default `60_000`) and `cacheScope` (default `"private"`); both lists carry `ttlMs: 60_000, cacheScope: "private"`. A URI not in the map answers `-32002 Resource not found` with `data: { uri }`. A `read` or `_meta` function that throws, or answers the wrong type, is logged and answered `-32603 Internal error.` (500).
+- **Same gate as a tool call.** Every resource request is authenticated by the resolvers, spends the credential's [rate limit](#remote-access) and, on a 2026-07-28 request, has its `Mcp-Method` and `Mcp-Name` (the URI) checked. An unauthenticated read gets 401.
+- **No scope of its own.** Every authenticated caller lists and reads every resource: the document is static UI, and the data comes from the tool call, which its scopes gate.
+- **Not a tool call.** `onCall` is not told of resource requests, so its log stays a log of tool calls.
 
 ### Scopes: which tools a caller sees
 

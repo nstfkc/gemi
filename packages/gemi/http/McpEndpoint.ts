@@ -5,6 +5,16 @@ import type { MiddlewareRegistry } from "../services/middleware/MiddlewareRegist
 import type { McpToolAnnotations } from "../services/mcp/McpRegistry";
 import { overBudget } from "../services/mcp/http/limits";
 import {
+  checkedMeta,
+  checkedText,
+  checkResourceFields,
+  readResult,
+  resourceJson,
+  RESOURCE_NOT_FOUND,
+  type McpResourceFields,
+  type McpResourceMeta,
+} from "../services/mcp/http/resources";
+import {
   checkModernHeaders,
   classify,
   ErrorCode,
@@ -45,9 +55,6 @@ const DEFAULT_RATE_LIMIT = { limit: 600, window: 60 };
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 const TWIN = /^(GET|POST|PUT|PATCH|DELETE) (\/\S*)$/;
 const TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
-const RESOURCE_URI = /^[A-Za-z][A-Za-z0-9+.-]*:\S+$/;
-/** MCP's error for a URI the server has no resource at. */
-const RESOURCE_NOT_FOUND = -32002;
 
 /**
  * Who may call an `McpEndpoint`. Required, so that an endpoint open to
@@ -219,13 +226,9 @@ export type McpEndpointTool<C, A = any> = {
  * `resources/list` and `resources/read` (#1432): the HTML of an MCP Apps UI
  * (`ui://...`, MIME `text/html;profile=mcp-app`, `_meta.ui.csp`), say.
  */
-export type McpEndpointResourceMeta = Record<string, unknown>;
+export type McpEndpointResourceMeta = McpResourceMeta;
 
-export type McpEndpointResource<C> = {
-  name: string;
-  title?: string;
-  description?: string;
-  mimeType: string;
+export type McpEndpointResource<C> = McpResourceFields & {
   /**
    * Listed in `resources/list` and answered with the contents of
    * `resources/read`. A function of the context and the request answers the
@@ -258,18 +261,6 @@ export type McpEndpointResource<C> = {
    * answered as an internal error.
    */
   read: (context: C, req: HttpRequest<any, any>, caller: McpEndpointUser | null) => string | Promise<string>;
-  /**
-   * On a 2026-07-28 request: how long a client may keep the contents of
-   * `resources/read`, in milliseconds (#1498). Default 60_000. A static MCP
-   * Apps HTML document can say longer, say 3_600_000.
-   */
-  ttlMs?: number;
-  /**
-   * On a 2026-07-28 request: `"public"` when the contents are the same for
-   * every caller of this endpoint, `"private"` when they depend on the caller
-   * or the host (#1498). Default `"private"`.
-   */
-  cacheScope?: "public" | "private";
 };
 
 /**
@@ -512,31 +503,14 @@ export abstract class McpEndpoint<C = undefined> {
       }
       for (const [uri, resource] of Object.entries(this.resources)) {
         const at = `${where}: resource "${uri}"`;
-        if (!RESOURCE_URI.test(uri)) {
-          throw new Error(`${at}: the key must be a URI, like "ui://shop/card.html".`);
-        }
-        if (!isObject(resource) || typeof resource.read !== "function") {
+        checkResourceFields(at, uri, resource);
+        if (typeof resource.read !== "function") {
           throw new Error(`${at} needs a read().`);
-        }
-        if (typeof resource.name !== "string" || resource.name === "") {
-          throw new Error(`${at} needs a name.`);
-        }
-        if (typeof resource.mimeType !== "string" || resource.mimeType === "") {
-          throw new Error(`${at} needs a mimeType.`);
         }
         if (resource.offered !== undefined && typeof resource.offered !== "function") {
           throw new Error(`${at}: offered must be a function.`);
         }
         this.checkScopes(at, resource.scopes);
-        if (resource._meta !== undefined && typeof resource._meta !== "function" && !isObject(resource._meta)) {
-          throw new Error(`${at}: _meta must be an object or a function of the context and the request.`);
-        }
-        if (resource.ttlMs !== undefined && !(Number.isSafeInteger(resource.ttlMs) && resource.ttlMs >= 0)) {
-          throw new Error(`${at}: ttlMs must be a whole number of milliseconds, 0 or more.`);
-        }
-        if (resource.cacheScope !== undefined && resource.cacheScope !== "public" && resource.cacheScope !== "private") {
-          throw new Error(`${at}: cacheScope must be "public" or "private".`);
-        }
       }
     }
     if (this.server !== undefined && typeof this.server !== "function" && !isObject(this.server)) {
@@ -882,20 +856,11 @@ export abstract class McpEndpoint<C = undefined> {
         typeof uri === "string" ? { uri: uri.slice(0, 2048) } : undefined,
       );
     }
-    const text = await this.guard(req, uri as string, async () => {
-      const text: unknown = await resource.read(context, req, caller);
-      if (typeof text !== "string") {
-        throw new Error(`read() must answer a string, and answered ${text === null ? "null" : typeof text}.`);
-      }
-      return text;
-    });
+    const text = await this.guard(req, uri as string, async () =>
+      checkedText(await resource.read(context, req, caller)),
+    );
     const _meta = await this.guard(req, uri as string, () => resourceMeta(resource, context, req, caller));
-    const contents = [{ uri, mimeType: resource.mimeType, text, ...(_meta ? { _meta } : {}) }];
-    // A ReadResourceResult of the 2026-07-28 era requires both (#1498); the
-    // legacy era has neither.
-    return modern
-      ? { contents, ttlMs: resource.ttlMs ?? 60_000, cacheScope: resource.cacheScope ?? "private" }
-      : { contents };
+    return readResult(uri as string, resource, text, _meta, modern);
   }
 
   /**
@@ -1095,27 +1060,7 @@ async function resourceMeta<C>(
 ): Promise<McpEndpointResourceMeta | undefined> {
   const meta = resource._meta;
   if (typeof meta !== "function") return meta;
-  const value: unknown = await meta(context, req, caller);
-  if (value !== undefined && !isObject(value)) {
-    const got = value === null ? "null" : Array.isArray(value) ? "an array" : typeof value;
-    throw new Error(`_meta(context, req) must answer an object or undefined, and answered ${got}.`);
-  }
-  return value as McpEndpointResourceMeta | undefined;
-}
-
-function resourceJson(
-  uri: string,
-  resource: McpEndpointResource<any>,
-  _meta: McpEndpointResourceMeta | undefined,
-): Record<string, unknown> {
-  return {
-    uri,
-    name: resource.name,
-    ...(resource.title ? { title: resource.title } : {}),
-    ...(resource.description ? { description: resource.description } : {}),
-    mimeType: resource.mimeType,
-    ...(_meta ? { _meta } : {}),
-  };
+  return checkedMeta(await meta(context, req, caller));
 }
 
 function toolResult(value: unknown): Record<string, unknown> {

@@ -20,6 +20,16 @@ import {
 import { bearerToken, type McpCallerResolver, type McpResolveContext } from "./callers";
 import { overBudget } from "./limits";
 import {
+  checkedMeta,
+  checkedText,
+  checkResourceFields,
+  readResult,
+  resourceJson,
+  RESOURCE_NOT_FOUND,
+  type McpResourceFields,
+  type McpResourceMeta,
+} from "./resources";
+import {
   checkModernHeaders,
   classify,
   ErrorCode,
@@ -42,6 +52,38 @@ import {
 } from "./protocol";
 import { sign, verify } from "./signedState";
 import { featureOn } from "../../features/gate";
+
+/**
+ * One static resource of the remote server, served at its URI by
+ * `resources/list` and `resources/read` (#1506), as an `McpEndpoint`'s
+ * `resources` are: the HTML of an MCP Apps UI (`ui://...`, MIME
+ * `text/html;profile=mcp-app`, `_meta.ui.csp`) that a route tool names in its
+ * `_meta` (`ui.resourceUri`, `openai/outputTemplate`), say.
+ *
+ * Every caller the endpoint authenticates may list and read every resource:
+ * a resource has no scope of its own, since the document is static UI and
+ * the data comes from the tool call.
+ */
+export type McpRemoteResource = McpResourceFields & {
+  /**
+   * Listed in `resources/list` and answered with the contents of
+   * `resources/read`. A function of the caller (the grant: its user, scopes,
+   * client and `context`) and the request answers that request's `_meta`;
+   * `undefined` leaves it out.
+   */
+  _meta?:
+    | McpResourceMeta
+    | ((
+        principal: McpRemotePrincipal,
+        req: HttpRequest<any, any>,
+      ) => McpResourceMeta | undefined | Promise<McpResourceMeta | undefined>);
+  /**
+   * The resource's text, or a function of the caller and the request that
+   * answers it (a document that depends on the grant's organization, say).
+   * Anything it throws is logged and answered as an internal error.
+   */
+  read: string | ((principal: McpRemotePrincipal, req: HttpRequest<any, any>) => string | Promise<string>);
+};
 
 /**
  * `route.mcp.remote`: the MCP endpoint remote clients connect to (#762).
@@ -155,6 +197,16 @@ export type McpRemoteHttpConfig = {
    * you need (often the keys, or nothing for a tool whose input is private).
    */
   onCall?: (event: McpCallEvent) => void | Promise<void>;
+  /**
+   * Static resources, by URI (#1506), as an `McpEndpoint` declares them.
+   * When there are any, the server declares the `resources` capability in
+   * `initialize` and `server/discover`, and answers `resources/list`,
+   * `resources/read` and `resources/templates/list` (always empty) under the
+   * same authentication, rate limit and protocol headers as `tools/call`.
+   * A resource read is not a tool call: `onCall` is not told of it. See
+   * `McpRemoteResource`.
+   */
+  resources?: Record<string, McpRemoteResource>;
 };
 
 /**
@@ -252,6 +304,7 @@ const APPROVAL_KEY = "gemi_approval";
 /** How much of a call's arguments an approval prompt shows. */
 const APPROVAL_SHOWN = 2000;
 const DEFAULT_RATE_LIMIT = { limit: 600, window: 60 };
+const RESOURCE_METHODS = new Set(["resources/list", "resources/templates/list", "resources/read"]);
 const FAILED_AUTH_BUDGET = { limit: 30, window: 60 };
 
 /** What a legacy session carries: no authority, only what was negotiated. */
@@ -318,6 +371,8 @@ export class McpHttpServer {
   private readonly nonces: NonceStore;
   private readonly approvalTimeoutMs: number;
   private readonly onCall?: (event: McpCallEvent) => void | Promise<void>;
+  /** `resources`, by URI (#1506); empty when none are declared. */
+  private readonly resources: Record<string, McpRemoteResource>;
   /** `feature`: the flag the endpoint is served behind, if any (#885). */
   private readonly feature?: string;
   private readonly featureOn: (key: string) => boolean | Promise<boolean>;
@@ -402,6 +457,7 @@ export class McpHttpServer {
       throw new Error("route.mcp.remote.onCall must be a function.");
     }
     this.onCall = config.onCall;
+    this.resources = checkedResources(config.resources);
     if (config.feature !== undefined) {
       if (typeof config.feature !== "string" || config.feature === "") {
         throw new Error("route.mcp.remote.feature must be a feature key from app/features.");
@@ -649,11 +705,12 @@ export class McpHttpServer {
   // --- the two eras -----------------------------------------------------------
 
   private async modern(call: Call): Promise<unknown> {
+    if (this.servesResource(call)) return this.complete(await this.serveResource(call, true));
     switch (call.message.method) {
       case "server/discover":
         return this.complete({
           supportedVersions: SUPPORTED_VERSIONS,
-          capabilities: { tools: {} },
+          capabilities: { tools: {}, ...(this.hasResources() ? { resources: {} } : {}) },
           ...(this.instructions ? { instructions: this.instructions } : {}),
           ttlMs: 60_000,
           cacheScope: "private",
@@ -674,6 +731,7 @@ export class McpHttpServer {
   }
 
   private async legacy(call: Call): Promise<unknown> {
+    if (this.servesResource(call)) return await this.serveResource(call, false);
     switch (call.message.method) {
       case "ping":
         return {};
@@ -719,7 +777,7 @@ export class McpHttpServer {
         id: message.id,
         result: {
           protocolVersion: version,
-          capabilities: { tools: { listChanged: false } },
+          capabilities: { tools: { listChanged: false }, ...(this.hasResources() ? { resources: {} } : {}) },
           serverInfo: this.serverInfo,
           ...(this.instructions ? { instructions: this.instructions } : {}),
         },
@@ -752,6 +810,69 @@ export class McpHttpServer {
       throw new JsonRpcError(ErrorCode.InvalidRequest, "Session not found.", undefined, 404);
     }
     return { id, state };
+  }
+
+  // --- resources -------------------------------------------------------------
+
+  private hasResources() {
+    return Object.keys(this.resources).length > 0;
+  }
+
+  /** A resource method, on a server that declares resources; any other server has no such method. */
+  private servesResource(call: Call) {
+    return RESOURCE_METHODS.has(call.message.method) && this.hasResources();
+  }
+
+  /**
+   * `resources/list`, `resources/templates/list` and `resources/read` (#1506).
+   * Only static resources are served, so the template list is always empty.
+   */
+  private async serveResource(call: Call, modern: boolean): Promise<Record<string, unknown>> {
+    const { principal, caller } = call;
+    // Private: a `_meta` or `read` function can depend on the caller.
+    const cached = modern ? { ttlMs: 60_000, cacheScope: "private" } : {};
+    switch (call.message.method) {
+      case "resources/list": {
+        const resources: Record<string, unknown>[] = [];
+        for (const [uri, resource] of Object.entries(this.resources)) {
+          const _meta = await this.guard(uri, () => remoteMeta(resource, principal, caller.req));
+          resources.push(resourceJson(uri, resource, _meta));
+        }
+        return { resources, ...cached };
+      }
+      case "resources/templates/list":
+        return { resourceTemplates: [], ...cached };
+      default: {
+        const uri = call.params.uri;
+        const resource =
+          typeof uri === "string" && Object.hasOwn(this.resources, uri) ? this.resources[uri] : undefined;
+        if (!resource) {
+          throw new JsonRpcError(
+            RESOURCE_NOT_FOUND,
+            "Resource not found",
+            typeof uri === "string" ? { uri: uri.slice(0, 2048) } : undefined,
+          );
+        }
+        const text = await this.guard(uri as string, async () =>
+          checkedText(typeof resource.read === "string" ? resource.read : await resource.read(principal, caller.req)),
+        );
+        const _meta = await this.guard(uri as string, () => remoteMeta(resource, principal, caller.req));
+        return readResult(uri as string, resource, text, _meta, modern);
+      }
+    }
+  }
+
+  /**
+   * Runs a resource's own code (`read`, a `_meta` function): what it throws
+   * is logged and answered as an internal error.
+   */
+  private async guard<T>(uri: string, run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      console.error(`[gemi/mcp] route.mcp.remote: resource "${uri}" failed:`, error);
+      throw new JsonRpcError(ErrorCode.InternalError, "Internal error.", undefined, 500);
+    }
   }
 
   // --- tools/call ------------------------------------------------------------
@@ -1307,4 +1428,32 @@ function tooManyRequests(retryAfter: number): Response {
     429,
     { "Retry-After": String(retryAfter) },
   );
+}
+
+/** `route.mcp.remote.resources`, checked at boot (#1506). */
+function checkedResources(resources: unknown): Record<string, McpRemoteResource> {
+  if (resources === undefined) return {};
+  if (!isObject(resources)) {
+    throw new Error("route.mcp.remote.resources must be an object of resources, by URI.");
+  }
+  for (const [uri, resource] of Object.entries(resources)) {
+    const at = `route.mcp.remote.resources: resource "${uri}"`;
+    checkResourceFields(at, uri, resource);
+    const read = (resource as { read?: unknown }).read;
+    if (typeof read !== "string" && typeof read !== "function") {
+      throw new Error(`${at} needs a read: its text, or a function of the caller and the request.`);
+    }
+  }
+  return resources as Record<string, McpRemoteResource>;
+}
+
+/** A remote resource's `_meta` for this request: as written, or what its function answers. */
+async function remoteMeta(
+  resource: McpRemoteResource,
+  principal: McpRemotePrincipal,
+  req: HttpRequest<any, any>,
+): Promise<McpResourceMeta | undefined> {
+  const meta = resource._meta;
+  if (typeof meta !== "function") return meta;
+  return checkedMeta(await meta(principal, req));
 }
