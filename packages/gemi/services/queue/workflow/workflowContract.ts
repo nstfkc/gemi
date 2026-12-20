@@ -1054,7 +1054,10 @@ export function workflowContract(
         class Sleepy extends Workflow {
           static name = "Sleepy";
           async run(step: Step) {
-            await step.sleep("nap", 100);
+            // Long enough that the poll below sees "sleeping" before the nap
+            // ends, even on a loaded runner: a 100 ms nap could end between
+            // two polls, leaving it waiting on "go" and the wait timing out.
+            await step.sleep("nap", 1_000);
             const payload = await step.waitFor<string>("go");
             await step.run("after", () => ran.push(`after:${payload}`));
           }
@@ -1067,7 +1070,7 @@ export function workflowContract(
         await until(async () => (await status(queue, id)) === "sleeping");
         expect(await queue.workflows.pause(id)).toBe(true);
         await queue.workflows.signal(id, "go", "now");
-        await sleep(400);
+        await sleep(1_300);
         expect(await status(queue, id)).toBe("paused");
         expect(ran).toEqual([]);
         expect(await queue.workflows.resume(id)).toBe(true);
