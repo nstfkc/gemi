@@ -1,0 +1,412 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { createElement } from "react";
+
+process.env.SECRET ??= "mcp-http-client-test-secret";
+
+import { AgentTool } from "../../../ai/Agent";
+import { s } from "../../../ai/Schema";
+import { App } from "../../../app/App";
+import { createRoot } from "../../../client/createRoot";
+import { ApiRouter, type CreateRPC } from "../../../http/ApiRouter";
+import { AuthenticationMiddleware } from "../../../http/AuthenticationMiddlware";
+import { HttpRequest } from "../../../http/HttpRequest";
+import { McpRouter } from "../../../http/McpRouter";
+import { ViewRouter } from "../../../http/ViewRouter";
+import { Kernel } from "../../../kernel";
+import type { McpCallContext } from "../McpRegistry";
+import { McpApiKeyResolver } from "./callers";
+import type { McpCallEvent } from "./McpHttpServer";
+
+/**
+ * Three remote MCP additions, end to end through `App.fetch`:
+ *
+ * - an open `output` (#1508): structuredContent keeps what the schema does not name;
+ * - `approvalMessage` (#1509): the app writes the approval question from the call;
+ * - the client on the caller and on `onCall` (#1510).
+ */
+
+const ALICE = { id: 1, name: "alice" };
+const KEYS: Record<string, { user: any; id: string; scopes: string[] }> = {
+  tk_mcp_alice: { user: ALICE, id: "key_a", scopes: ["mcp"] },
+};
+
+const handled: string[] = [];
+const asked: McpCallContext[] = [];
+let messageOf: (input: { seconds: number }) => string = ({ seconds }) =>
+  `This makes a ${seconds} second video and uses ${seconds * 5} credits.`;
+
+class Api extends ApiRouter {
+  routes = {
+    "/jobs/:id": this.get(async () => {
+      handled.push("job");
+      return {
+        id: "j1",
+        status: "done",
+        url: "https://cdn.test/v.mp4",
+        width: 1080,
+        extra: { a: 1 },
+      };
+    }).middleware(["auth"]),
+    "/videos": this.post(async (_: HttpRequest<{ seconds: number }, {}>) => {
+      handled.push("video");
+      return { id: "v1" };
+    }).middleware(["auth"]),
+  };
+}
+
+const sketch = AgentTool.create({
+  name: "sketch",
+  description: "Draw a sketch",
+  inputSchema: s.object({ subject: s.string() }),
+  requiresApproval: true,
+  async execute(input) {
+    handled.push(`sketch:${input.subject}`);
+    return "drawn";
+  },
+});
+
+class Mcp extends McpRouter<CreateRPC<Api>> {
+  routes = {
+    read_job: this.fromApiRoute("GET", "/jobs/:id", {
+      description: "Reads a job",
+      params: { id: "input" },
+      output: s.object({ id: s.string(), status: s.string() }, { unknownKeys: "passthrough" }),
+    }),
+    make_video: this.fromApiRoute("POST", "/videos", {
+      description: "Makes a video",
+      input: s.object({ seconds: s.number() }),
+      requiresApproval: true,
+      approvalMessage: (input, call) => {
+        asked.push(call);
+        return messageOf(input);
+      },
+    }),
+    sketch: this.fromTool(sketch, {
+      remote: { context: () => ({}) as any },
+      approvalMessage: ({ subject }) => `Draw ${subject}?`,
+    }),
+  };
+}
+
+const events: McpCallEvent[] = [];
+const keys = new McpApiKeyResolver({ prefix: "tk_mcp_", verify: async (key) => KEYS[key] ?? null });
+
+function appWith(router: typeof McpRouter<any> = Mcp) {
+  class TestKernel extends Kernel {
+    config = {
+      middleware: { aliases: { auth: AuthenticationMiddleware } },
+      route: {
+        api: { rootRouter: Api },
+        view: {
+          root: createRoot(() => createElement("div")),
+          rootRouter: class extends ViewRouter {},
+        },
+        mcp: {
+          router,
+          remote: {
+            enabled: true,
+            url: "https://shop.test/mcp",
+            resolvers: [keys],
+            server: { name: "shop", version: "1.2.3" },
+            onCall: (event: McpCallEvent) => {
+              events.push(event);
+            },
+          },
+        },
+      },
+    };
+  }
+  return new App({ kernel: TestKernel });
+}
+
+const app = appWith();
+const MODERN = "2026-07-28";
+let nextId = 1;
+
+function post(body: unknown, headers: Record<string, string> = {}) {
+  return app.fetch(
+    new Request("https://shop.test/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: "Bearer tk_mcp_alice",
+        ...headers,
+      },
+      body: JSON.stringify(body),
+    }),
+  );
+}
+
+async function modern(
+  method: string,
+  params: Record<string, unknown> = {},
+  meta: Record<string, unknown> = {},
+) {
+  const res = await post(
+    {
+      jsonrpc: "2.0",
+      id: nextId++,
+      method,
+      params: {
+        ...params,
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": MODERN,
+          "io.modelcontextprotocol/clientCapabilities": { elicitation: {} },
+          ...meta,
+        },
+      },
+    },
+    {
+      "MCP-Protocol-Version": MODERN,
+      "Mcp-Method": method,
+      ...(typeof params.name === "string" ? { "Mcp-Name": params.name } : {}),
+    },
+  );
+  return (await res.json()) as any;
+}
+
+async function initialize(
+  capabilities: unknown = {},
+  clientInfo: unknown = { name: "Inspector", version: "0.9.1" },
+) {
+  const res = await post({
+    jsonrpc: "2.0",
+    id: 0,
+    method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities, clientInfo },
+  });
+  const session = res.headers.get("Mcp-Session-Id")!;
+  return (body: unknown) => post(body, { "Mcp-Session-Id": session });
+}
+
+beforeEach(() => {
+  handled.length = 0;
+  asked.length = 0;
+  events.length = 0;
+  messageOf = ({ seconds }) =>
+    `This makes a ${seconds} second video and uses ${seconds * 5} credits.`;
+  vi.spyOn(console, "error").mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("an open output (#1508)", () => {
+  test("is listed as an object schema in both eras", async () => {
+    const listed = (await modern("tools/list")).result.tools.find(
+      (tool: any) => tool.name === "read_job",
+    );
+    expect(listed.outputSchema).toEqual({
+      type: "object",
+      properties: { id: { type: "string" }, status: { type: "string" } },
+      required: ["id", "status"],
+      additionalProperties: true,
+    });
+    const legacy = await initialize();
+    const old = await (await legacy({ jsonrpc: "2.0", id: 1, method: "tools/list" })).json();
+    expect(old.result.tools.find((tool: any) => tool.name === "read_job").outputSchema).toEqual(
+      listed.outputSchema,
+    );
+  });
+
+  test("structuredContent keeps the fields the schema does not name", async () => {
+    const answer = {
+      id: "j1",
+      status: "done",
+      url: "https://cdn.test/v.mp4",
+      width: 1080,
+      extra: { a: 1 },
+    };
+    const { result } = await modern("tools/call", { name: "read_job", arguments: { id: "j1" } });
+    expect(result).toMatchObject({ isError: false, structuredContent: answer });
+    const legacy = await initialize();
+    const old = await (
+      await legacy({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "read_job", arguments: { id: "j1" } },
+      })
+    ).json();
+    expect(old.result).toMatchObject({ isError: false, structuredContent: answer });
+  });
+});
+
+describe("approvalMessage (#1509)", () => {
+  test("a modern client's user is asked the app's question for this call", async () => {
+    const first = (await modern("tools/call", { name: "make_video", arguments: { seconds: 6 } }))
+      .result;
+    expect(first.resultType).toBe("input_required");
+    expect(first.inputRequests.gemi_approval.params.message).toBe(
+      "This makes a 6 second video and uses 30 credits.",
+    );
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatchObject({
+      input: { seconds: 6 },
+      tool: { name: "make_video" },
+      caller: { kind: "remote" },
+    });
+    expect(handled).toEqual([]);
+
+    // The answer runs it, without writing the question again.
+    const second = (
+      await modern("tools/call", {
+        name: "make_video",
+        arguments: { seconds: 6 },
+        requestState: first.requestState,
+        inputResponses: { gemi_approval: { action: "accept", content: { approve: true } } },
+      })
+    ).result;
+    expect(second).toMatchObject({ resultType: "complete", isError: false });
+    expect(handled).toEqual(["video"]);
+    expect(asked).toHaveLength(1);
+  });
+
+  test("a native tool's too", async () => {
+    const first = (await modern("tools/call", { name: "sketch", arguments: { subject: "a cat" } }))
+      .result;
+    expect(first.inputRequests.gemi_approval.params.message).toBe("Draw a cat?");
+  });
+
+  test("a legacy client's user is asked it on the stream", async () => {
+    const legacy = await initialize({ elicitation: {} });
+    const res = await legacy({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "make_video", arguments: { seconds: 4 } },
+    });
+    const reader = res.body!.getReader();
+    const first = JSON.parse(
+      new TextDecoder().decode((await reader.read()).value).split("data: ")[1],
+    );
+    expect(first).toMatchObject({
+      method: "elicitation/create",
+      params: { message: "This makes a 4 second video and uses 20 credits." },
+    });
+    await legacy({ jsonrpc: "2.0", id: first.id, result: { action: "decline" } });
+    await reader.cancel();
+    expect(handled).toEqual([]);
+  });
+
+  test("one that throws or answers nothing refuses the call, which does not run", async () => {
+    for (const write of [
+      () => {
+        throw new Error("no price for this model");
+      },
+      () => "  ",
+    ]) {
+      events.length = 0;
+      messageOf = write;
+      const { result } = await modern("tools/call", {
+        name: "make_video",
+        arguments: { seconds: 6 },
+      });
+      expect(result).toMatchObject({ resultType: "complete", isError: true });
+      expect(result.content[0].text).toMatch(/question could not be prepared\. It did not run\./);
+      expect(result.content[0].text).not.toMatch(/no price/);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ tool: "make_video", outcome: "error", approved: false });
+    }
+    const legacy = await initialize({ elicitation: {} });
+    const res = await legacy({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "make_video", arguments: { seconds: 6 } },
+    });
+    const text = await res.text();
+    expect(text).toMatch(/question could not be prepared/);
+    expect(text).not.toMatch(/elicitation\/create/);
+    expect(handled).toEqual([]);
+  });
+
+  test("the boot refuses one on a tool that never asks", async () => {
+    class NeverAsks extends McpRouter<CreateRPC<Api>> {
+      routes = {
+        make_video: this.fromApiRoute("POST", "/videos", {
+          description: "Makes a video",
+          input: s.object({ seconds: s.number() }),
+          approvalMessage: () => "Sure?",
+        }),
+      };
+    }
+    await expect(appWith(NeverAsks).waitForBoot()).rejects.toThrow(
+      /approvalMessage is only asked for a tool that requires approval/,
+    );
+  });
+});
+
+describe("the client (#1510)", () => {
+  test("a modern client's, from each request's _meta, on the caller and the event", async () => {
+    const meta = {
+      "io.modelcontextprotocol/clientInfo": { name: "claude-ai", version: "1.4.0" },
+      "io.modelcontextprotocol/clientCapabilities": {
+        elicitation: { form: {} },
+        extensions: { ui: {} },
+      },
+    };
+    // Asking is not the end of the call, so it is the second call that onCall hears of.
+    await modern("tools/call", { name: "make_video", arguments: { seconds: 2 } }, meta);
+    await modern("tools/call", { name: "read_job", arguments: { id: "j1" } }, meta);
+    const client = {
+      name: "claude-ai",
+      version: "1.4.0",
+      capabilities: { elicitation: { form: {} }, extensions: { ui: {} } },
+    };
+    expect((asked[0].caller as any).client).toEqual(client);
+    expect(events[0].client).toEqual(client);
+  });
+
+  test("a legacy client's, from initialize, kept by the session", async () => {
+    const legacy = await initialize({ sampling: {} }, { name: "Inspector", version: "0.9.1" });
+    await legacy({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "read_job", arguments: { id: "j1" } },
+    });
+    expect(events[0].client).toEqual({
+      name: "Inspector",
+      version: "0.9.1",
+      capabilities: { sampling: {} },
+    });
+  });
+
+  test("absent when the client said nothing, and bounded when it said too much", async () => {
+    const res = await post({
+      jsonrpc: "2.0",
+      id: 0,
+      method: "initialize",
+      params: { protocolVersion: "2025-11-25" },
+    });
+    const session = res.headers.get("Mcp-Session-Id")!;
+    await post(
+      {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "read_job", arguments: { id: "j1" } },
+      },
+      { "Mcp-Session-Id": session },
+    );
+    expect(events[0]).not.toHaveProperty("client");
+
+    const big = await initialize(
+      { huge: { blob: "x".repeat(10_000) }, sampling: {} },
+      { name: "n".repeat(500) },
+    );
+    await big({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "read_job", arguments: { id: "j1" } },
+    });
+    expect(events[1].client).toEqual({
+      name: `${"n".repeat(200)}…`,
+      capabilities: { huge: {}, sampling: {} },
+    });
+  });
+});

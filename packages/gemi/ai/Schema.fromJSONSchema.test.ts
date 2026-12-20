@@ -232,7 +232,7 @@ describe("s.fromJSONSchema", () => {
           image: { type: "string", format: "image" },
           count: { type: "number", minLength: 1 },
           any: { type: ["string", "number"] },
-          bag: { type: "object", additionalProperties: true },
+          bag: { type: "object", additionalProperties: { type: "string" } },
           nothing: {},
         },
         required: ["missing"],
@@ -256,7 +256,7 @@ describe("s.fromJSONSchema", () => {
           image: { type: "string", format: "image" },
           count: { type: "number", minLength: 1 },
           any: { type: ["string", "number"] },
-          bag: { type: "object", additionalProperties: true },
+          bag: { type: "object", additionalProperties: { type: "string" } },
           nothing: {},
         },
       });
@@ -271,7 +271,7 @@ describe("s.fromJSONSchema", () => {
       'properties.image.format: unknown format "image"; pass a check for it in the formats option',
       'properties.count.minLength: "minLength" applies to type string, and this schema is type number',
       'properties.any.type: type ["string","number"] is not supported; only one type, optionally with "null". Use anyOf for alternatives',
-      "properties.bag.additionalProperties: only false is supported; a record with arbitrary keys has no strict-mode form (use s.json())",
+      "properties.bag.additionalProperties: only true or false is supported; a schema for the values of arbitrary keys has no form in s (use s.json())",
       "properties.nothing: a schema needs a type, an enum, a const or an anyOf",
     ]);
     expect((thrown as Error).message).toContain("s.fromJSONSchema cannot model this schema");

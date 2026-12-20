@@ -12,6 +12,7 @@ import {
   McpToolError,
   isMcpRefusal,
   type McpCaller,
+  type McpClientInfo,
   type McpImageContent,
   type McpRegistry,
   type McpRemotePrincipal,
@@ -260,6 +261,13 @@ export type McpCallEvent = {
   clientId: string | null;
   /** The scopes the credential carries. */
   scopes: readonly string[];
+  /**
+   * The MCP client as it described itself (#1510): its `clientInfo` name and
+   * version, and its declared capabilities. Absent when it sent none.
+   * Client-supplied and unauthenticated: for logging, never for
+   * authorization. See `McpClientInfo`.
+   */
+  client?: McpClientInfo;
   /** The tool's name, as the client called it. */
   tool: string;
   /** The arguments, as the client sent them. */
@@ -303,6 +311,12 @@ const APPROVAL_TTL = 10 * 60 * 1000;
 const APPROVAL_KEY = "gemi_approval";
 /** How much of a call's arguments an approval prompt shows. */
 const APPROVAL_SHOWN = 2000;
+/** How much of an app's own approval message is shown (#1509). */
+const APPROVAL_MESSAGE_SHOWN = 4000;
+/** How much of a client's name or version is kept (#1510). */
+const CLIENT_FIELD_SHOWN = 200;
+/** Capabilities over this many characters of JSON keep only their keys (#1510). */
+const CLIENT_CAPABILITIES_KEPT = 4096;
 const DEFAULT_RATE_LIMIT = { limit: 600, window: 60 };
 const RESOURCE_METHODS = new Set(["resources/list", "resources/templates/list", "resources/read"]);
 const FAILED_AUTH_BUDGET = { limit: 30, window: 60 };
@@ -317,6 +331,8 @@ type SessionState = {
   p: string;
   /** The client is ChatGPT's (#1499): it sends `openai/fileParams` files as OpenAI's file object. */
   o?: true;
+  /** The client as `initialize` described it (#1510), when it did. */
+  c?: McpClientInfo;
   exp: number;
 };
 
@@ -635,6 +651,8 @@ export class McpHttpServer {
       checkModernHeaders(req, message, meta[META_PROTOCOL_VERSION] as string);
       const clientInfo = meta[META_CLIENT_INFO];
       if (isOpenAiClient(isObject(clientInfo) ? clientInfo.name : undefined, req)) caller.fileParams = "openai";
+      const client = clientOf(clientInfo, meta[META_CLIENT_CAPABILITIES]);
+      if (client) caller.client = client;
       if (incoming.kind === "notification") return new Response(null, { status: 202 });
       return await this.respond(message as Call["message"], async (stream, signal) =>
         this.modern({
@@ -659,6 +677,7 @@ export class McpHttpServer {
     // A legacy request: it belongs to a session `initialize` opened.
     const session = this.session(req, principal);
     if (session.state.o) caller.fileParams = "openai";
+    if (session.state.c) caller.client = session.state.c;
     const versionHeader = req.headers.get("mcp-protocol-version");
     if (versionHeader !== null && versionHeader !== session.state.v) {
       throw new JsonRpcError(
@@ -763,11 +782,13 @@ export class McpHttpServer {
       ? (requested as LegacyVersion)
       : LEGACY_VERSIONS[0];
     const capabilities = isObject(params.capabilities) ? params.capabilities : {};
+    const client = clientOf(params.clientInfo, params.capabilities);
     const state: SessionState = {
       v: version,
       e: supportsFormElicitation(capabilities.elicitation),
       p: principalKey(principal),
       ...(isOpenAiClient(isObject(params.clientInfo) ? params.clientInfo.name : undefined, req) ? { o: true as const } : {}),
+      ...(client ? { c: client } : {}),
       exp: Date.now() + SESSION_TTL,
     };
     const sessionId = sign(SESSION, "gms1", state);
@@ -912,6 +933,9 @@ export class McpHttpServer {
         credentialId: principal.id,
         clientId: principal.clientId ?? null,
         scopes: principal.scopes,
+        ...(call.caller.kind === "remote" && call.caller.client
+          ? { client: call.caller.client }
+          : {}),
         tool,
         arguments: args,
         outcome: audit.outcome ?? "ok",
@@ -1043,7 +1067,31 @@ export class McpHttpServer {
     deny: (reason: McpCallDenial, message: string) => void,
     audit: CallAudit,
   ): Promise<{ kind: "approved" } | { kind: "answer"; result: unknown }> {
-    const request = approvalRequest(tool, args);
+    // The app's own question (#1509), written only when the user is about to
+    // be asked it. One it could not write refuses the call: asking a question
+    // the app did not write would not be the approval it asked for.
+    const ask = async (): Promise<
+      | { kind: "ask"; request: ReturnType<typeof approvalRequest> }
+      | { kind: "answer"; result: unknown }
+    > => {
+      try {
+        const message = await this.registry.approvalMessage(call.caller, tool.name, args);
+        return { kind: "ask", request: approvalRequest(tool, args, message) };
+      } catch (error) {
+        console.error(
+          `[gemi/mcp] The approval message of "${tool.name}" could not be written:`,
+          error,
+        );
+        const text = `"${tool.name}" needs the user's approval, and the question could not be prepared. It did not run.`;
+        audit.outcome = "error";
+        audit.message = text;
+        audit.error = error;
+        return {
+          kind: "answer",
+          result: this.toolResult(call, { content: [{ type: "text", text }], isError: true }),
+        };
+      }
+    };
     const declined = (why: string, reason: McpCallDenial = "approval-declined") => {
       deny(reason, why);
       return {
@@ -1091,6 +1139,9 @@ export class McpHttpServer {
           ),
         );
       }
+      const asked = await ask();
+      if (asked.kind === "answer") return asked;
+      const { request } = asked;
       const state: RequestState = {
         p: principalKey(call.principal),
         t: tool.name,
@@ -1117,6 +1168,9 @@ export class McpHttpServer {
         "approval-unavailable",
       );
     }
+    const asked = await ask();
+    if (asked.kind === "answer") return asked;
+    const { request } = asked;
     const id = `gemi-approval-${randomBytes(12).toString("base64url")}`;
     const sessionId = era.sessionId;
     const answer = await new Promise<JsonRpcResponse | null>((resolve) => {
@@ -1391,8 +1445,12 @@ function progressSink(call: Call): ((update: ProgressUpdate) => void) | undefine
   };
 }
 
-/** The form a user answers to let a tool run. */
-function approvalRequest(tool: McpToolDescriptor, args: unknown) {
+/**
+ * The form a user answers to let a tool run: the app's `message` for this
+ * call when its tool writes one (#1509), else the tool's description and the
+ * arguments.
+ */
+function approvalRequest(tool: McpToolDescriptor, args: unknown, message?: string) {
   // The user approves what they are shown, so a cut is said out loud: a
   // model that pads its arguments cannot push the part that matters out of
   // sight unnoticed.
@@ -1402,7 +1460,10 @@ function approvalRequest(tool: McpToolDescriptor, args: unknown) {
       ? `${shown.slice(0, APPROVAL_SHOWN)}… (${shown.length - APPROVAL_SHOWN} more characters not shown)`
       : shown;
   return {
-    message: `Allow "${tool.title ?? tool.name}" to run? ${tool.description}\n\nArguments: ${summary}`,
+    message:
+      message !== undefined
+        ? cut(message, APPROVAL_MESSAGE_SHOWN)
+        : `Allow "${tool.title ?? tool.name}" to run? ${tool.description}\n\nArguments: ${summary}`,
     requestedSchema: {
       type: "object",
       properties: {
@@ -1414,6 +1475,37 @@ function approvalRequest(tool: McpToolDescriptor, args: unknown) {
       },
       required: ["approve"],
     },
+  };
+}
+
+function cut(text: string, most: number): string {
+  return text.length > most ? `${text.slice(0, most)}…` : text;
+}
+
+/**
+ * The client as a request or `initialize` described it (#1510), or
+ * `undefined` when it said nothing. Bounded, since a legacy session carries it
+ * in its id: see `McpClientInfo`.
+ */
+function clientOf(info: unknown, capabilities: unknown): McpClientInfo | undefined {
+  const known = isObject(info) ? info : {};
+  const name = typeof known.name === "string" ? cut(known.name, CLIENT_FIELD_SHOWN) : undefined;
+  const version =
+    typeof known.version === "string" ? cut(known.version, CLIENT_FIELD_SHOWN) : undefined;
+  if (name === undefined && version === undefined && !isObject(capabilities)) return undefined;
+  let declared: Record<string, unknown> =
+    isObject(capabilities) && !Array.isArray(capabilities) ? capabilities : {};
+  if (JSON.stringify(declared).length > CLIENT_CAPABILITIES_KEPT) {
+    declared = Object.fromEntries(
+      Object.keys(declared)
+        .slice(0, 50)
+        .map((key) => [cut(key, CLIENT_FIELD_SHOWN), {}]),
+    );
+  }
+  return {
+    ...(name !== undefined ? { name } : {}),
+    ...(version !== undefined ? { version } : {}),
+    capabilities: declared,
   };
 }
 

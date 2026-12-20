@@ -4666,6 +4666,20 @@ delete_item: this.fromApiRoute("DELETE", "/items/:itemId", {
 
 `toolInput` is for `fromApiRoute`. `fromApiRouteFor` does not take it yet.
 
+### An open output
+
+`output` describes the tool's answer: it is parsed with it, listed as the tool's `outputSchema`, and a remote client gets it as `structuredContent`. A plain `s.object(...)` drops every field it does not declare. A tool that forwards a route's answer and is sure of only a few of its fields declares an open object instead (#1508): the listed fields are checked, every other key is kept as the route answered it, and the schema says `additionalProperties: true`.
+
+```ts
+"read-job": this.fromApiRoute("GET", "/jobs/:id", {
+  description: "Reads a media job",
+  params: { id: "input" },
+  output: s.object({ id: s.string(), status: s.string() }, { unknownKeys: "passthrough" }),
+}),
+```
+
+The parsed type is the listed fields plus `[key: string]: unknown`. Strict structured output has no spelling for an open object, so, like `s.json()`, a schema containing one is sent with `strict: false` (`supportsStrict`); keep a model's own input and output closed. `s.fromJSONSchema` reads `additionalProperties: true` back as an open object.
+
 ## One route, several audiences
 
 An app often offers the same route to two kinds of caller that want it said differently: the app's own agent, which works inside one chat and has its resource bound, and a connected app, which names the resource itself and is reached through scopes. `fromApiRouteFor` declares the route once and expands to one tool per audience, to spread into `routes`:
@@ -5187,7 +5201,21 @@ remote: {
 
 ### Approval
 
-A tool with `requiresApproval: true` asks the user before it runs, through the client's elicitation (a form with one `approve` checkbox). With a 2026-07-28 client the call answers `input_required` and the client retries with the answer; the retry is signed, bound to the credential, the tool and its exact arguments, expires in ten minutes, and is accepted once. With an older client the question goes over the call's response stream. A client that cannot elicit cannot call the tool, and a declined approval answers an error result; the route never runs. A native tool whose `requiresApproval` is a function is asked only when the function answers `true` for the call; answered `false`, it runs without a question, for any client ([AI Tool Approvals](./ai-tool-approvals.md)).
+A tool with `requiresApproval: true` asks the user before it runs, through the client's elicitation (a form with one `approve` checkbox). With a 2026-07-28 client the call answers `input_required` and the client retries with the answer; the retry is signed, bound to the credential, the tool and its exact arguments, expires in ten minutes, and is accepted once. With an older client the question goes over the call's response stream. A client that cannot elicit cannot call the tool, and a declined approval answers an error result; the route never runs.
+
+The question is `Allow "<title>" to run? <description>` and the arguments as JSON. A tool whose consequence depends on the call says it in its own words with `approvalMessage` (#1509), a function of the call's parsed input and the call (`caller`, `req`, `tool`), on a route meta or a `fromTool` meta:
+
+```ts
+"make-video": this.fromApiRoute("POST", "/videos", {
+  description: "Makes a video",
+  input: s.object({ model: s.string(), seconds: s.number() }),
+  requiresApproval: true,
+  approvalMessage: ({ model, seconds }) =>
+    `This makes a ${seconds} second video with ${model} and uses ${creditsFor(model, seconds)} credits.`,
+}),
+```
+
+It runs only when the user is about to be asked (not for the retry that carries the answer), and its text replaces the whole question (cut at 4,000 characters). It fails closed: a throw, or an answer that is not a non-empty string, refuses the call, which does not run; the client is told the question could not be prepared, the error is logged, and `onCall` reports `outcome: "error"` with it. Only a tool that can ask may have one (`requiresApproval: true`, or a native tool that requires approval); any other is refused at boot. An in-process agent does not read it: its approvals are the chat's. A native tool whose `requiresApproval` is a function is asked only when the function answers `true` for the call; answered `false`, it runs without a question, for any client ([AI Tool Approvals](./ai-tool-approvals.md)).
 
 The one-time approvals are remembered in `nonces`, in this process by default. With more than one instance, pass a shared store: `RedisNonceStore` from `gemi/ai`, or, without Redis, one on your database. `mcpOAuthStore.nonces()` keeps them in the OAuth store's `McpOAuthUse` table; `new PrismaNonceStore(model, { prefix })` from `gemi/ai` keeps them in any model with `key String @id` and `expiresAt DateTime`. Both spend a nonce by inserting it as the primary key, so two instances handed the same approval cannot both run it. Delete expired rows from time to time (`mcpOAuthStore.prune()`, or `nonces.prune()`).
 
@@ -5303,6 +5331,7 @@ remote: {
 | `message`, `status`, `error` | What the client was told, the route's error status, and, for an unexpected failure, what was thrown (logged; the client is only told the tool failed). |
 | `approved` | Whether the user approved this call. |
 | `durationMs` | How long the call took to answer. For a legacy client that includes the wait for the user's approval. |
+| `client` | The MCP client as it described itself (#1510): `{ name?, version?, capabilities }`, from a modern request's `io.modelcontextprotocol/clientInfo` and `/clientCapabilities`, or from a legacy `initialize` (kept by the session). Absent when it sent none. `name` and `version` are cut at 200 characters, and capabilities over 4 KB of JSON keep only their keys. Client-supplied and unauthenticated: log it, never authorize by it. The same value is on a remote `McpCaller` (`call.caller.client`), for a binder, `result` or `approvalMessage`. |
 | `req` | The endpoint's `HttpRequest`, for headers or `clientIp(req)`. |
 
 - It is awaited before the answer is sent, and it never changes the answer: a hook that throws is logged and the call is answered as it would have been.
