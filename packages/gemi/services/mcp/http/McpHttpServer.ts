@@ -289,6 +289,13 @@ export type McpCallEvent = {
   error?: unknown;
   /** Whether the user approved this call (a `requiresApproval` tool). */
   approved: boolean;
+  /**
+   * Whether the user was asked (#1515). `false` with `approved: false` and
+   * `outcome: "ok"` is a call that ran without a question: its
+   * `approvalMessage` answered `null`, or the client cannot ask and the tool
+   * says `approvalUnavailable: "run"`.
+   */
+  approvalAsked: boolean;
   /** How long the call took to answer, in ms: for a legacy client, including the wait for its user's approval. */
   durationMs: number;
   /** The MCP endpoint's request: its headers and `clientIp(req)`. */
@@ -300,6 +307,8 @@ type CallAudit = Partial<
   Pick<McpCallEvent, "outcome" | "reason" | "refusalReason" | "message" | "status" | "error">
 > & {
   approved: boolean;
+  /** The user was asked (#1515). */
+  asked?: boolean;
   /** An `input_required` answer: not the end of the call. */
   pending?: boolean;
 };
@@ -945,6 +954,7 @@ export class McpHttpServer {
         ...(audit.status !== undefined ? { status: audit.status } : {}),
         ...(audit.error !== undefined ? { error: audit.error } : {}),
         approved: audit.approved,
+        approvalAsked: audit.asked === true,
         durationMs: Math.round((performance.now() - started) * 1000) / 1000,
         req: call.caller.req,
       });
@@ -975,6 +985,7 @@ export class McpHttpServer {
       throw new JsonRpcError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
     }
 
+    let released = false;
     if (tool.requiresApproval) {
       // Checked before the user is asked: approving a call that cannot run
       // wastes their attention, and the model can fix its arguments first.
@@ -993,7 +1004,10 @@ export class McpHttpServer {
       if (answering || (await this.registry.approvalRequired(caller, name, args, { signal: call.signal }))) {
         const decision = await this.approval(call, tool, args, deny, audit);
         if (decision.kind === "answer") return decision.result;
-        audit.approved = true;
+        // Skipped (#1515): nothing to ask, or the client cannot and the tool
+        // runs anyway. It runs, but it was not approved, and `onCall` says so.
+        if (decision.kind === "skipped") released = true;
+        else audit.approved = true;
       }
     }
 
@@ -1002,7 +1016,7 @@ export class McpHttpServer {
     let value: unknown;
     try {
       value = await this.registry.execute(caller, name, args, undefined, {
-        approved: audit.approved,
+        approved: audit.approved || released,
         signal: call.signal,
         images: (image) => images.push(image),
         ...(progress ? { progress } : {}),
@@ -1066,16 +1080,19 @@ export class McpHttpServer {
     args: unknown,
     deny: (reason: McpCallDenial, message: string) => void,
     audit: CallAudit,
-  ): Promise<{ kind: "approved" } | { kind: "answer"; result: unknown }> {
+  ): Promise<{ kind: "approved" } | { kind: "skipped" } | { kind: "answer"; result: unknown }> {
     // The app's own question (#1509), written only when the user is about to
     // be asked it. One it could not write refuses the call: asking a question
     // the app did not write would not be the approval it asked for.
     const ask = async (): Promise<
       | { kind: "ask"; request: ReturnType<typeof approvalRequest> }
+      | { kind: "skip" }
       | { kind: "answer"; result: unknown }
     > => {
       try {
         const message = await this.registry.approvalMessage(call.caller, tool.name, args);
+        // `null`: this call needs no question (#1515).
+        if (message === null) return { kind: "skip" };
         return { kind: "ask", request: approvalRequest(tool, args, message) };
       } catch (error) {
         console.error(
@@ -1124,11 +1141,18 @@ export class McpHttpServer {
             new JsonRpcError(ErrorCode.InvalidParams, "requestState has already been used."),
           );
         }
+        audit.asked = true;
         return accepted(responses[APPROVAL_KEY])
           ? { kind: "approved" }
           : declined(`The user did not approve "${tool.name}", and it did not run.`);
       }
+      const asked = await ask();
+      if (asked.kind === "answer") return asked;
+      if (asked.kind === "skip") return { kind: "skipped" };
+      const { request } = asked;
       if (!supportsFormElicitation(capabilities.elicitation)) {
+        // A tool that opted in runs where the client cannot ask (#1515).
+        if (this.registry.approvalFallback(tool.name) === "run") return { kind: "skipped" };
         throw refuse(
           "approval-unavailable",
           new JsonRpcError(
@@ -1139,9 +1163,6 @@ export class McpHttpServer {
           ),
         );
       }
-      const asked = await ask();
-      if (asked.kind === "answer") return asked;
-      const { request } = asked;
       const state: RequestState = {
         p: principalKey(call.principal),
         t: tool.name,
@@ -1162,15 +1183,18 @@ export class McpHttpServer {
     }
 
     const era = call.era as Extract<Call["era"], { modern: false }>;
+    const asked = await ask();
+    if (asked.kind === "answer") return asked;
+    if (asked.kind === "skip") return { kind: "skipped" };
     if (!era.session.e || !call.stream) {
+      if (this.registry.approvalFallback(tool.name) === "run") return { kind: "skipped" };
       return declined(
         `"${tool.name}" needs the user's approval, and this client cannot ask for it (elicitation). It did not run.`,
         "approval-unavailable",
       );
     }
-    const asked = await ask();
-    if (asked.kind === "answer") return asked;
     const { request } = asked;
+    audit.asked = true;
     const id = `gemi-approval-${randomBytes(12).toString("base64url")}`;
     const sessionId = era.sessionId;
     const answer = await new Promise<JsonRpcResponse | null>((resolve) => {

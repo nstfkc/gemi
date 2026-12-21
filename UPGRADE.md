@@ -1,5 +1,15 @@
 # Unreleased
 
+## Remote MCP: ask only where the client can, and only when the call matters (#1515)
+
+New, nothing changes for existing tools. On a `fromApiRoute` or `fromTool` meta:
+
+- `approvalUnavailable: "run"` runs a `requiresApproval` tool without a question on a client that cannot ask (no `elicitation`), instead of refusing it. The default, `"refuse"`, is today's behaviour.
+- `approvalMessage` (#1509) may answer `null`: that call needs no question and runs.
+- `McpCallEvent.approvalAsked` (always present, `false` for calls that were not asked): tells a call that ran because it could not or need not be asked (`approved: false`, `approvalAsked: false`) from one the user answered.
+
+See [Approval](docs/mcp.md#approval).
+
 ## Remote MCP: an open `output`, an approval question per call, the client on each call (#1508, #1509, #1510)
 
 New, nothing changes for existing tools.
