@@ -3,6 +3,68 @@ import Foundation
 import GemiChat
 import GemiHTTP
 
+public struct GETNotesInput: Codable, Hashable, Sendable {
+  public var query: String?
+  public var page: Double?
+  public var archived: Bool?
+  public var state: GETNotesInputState?
+
+  public init(
+    query: String? = nil,
+    page: Double? = nil,
+    archived: Bool? = nil,
+    state: GETNotesInputState? = nil
+  ) {
+    self.query = query
+    self.page = page
+    self.archived = archived
+    self.state = state
+  }
+}
+
+public enum GETNotesInputState: String, Codable, Hashable, Sendable, CaseIterable {
+  case `open`
+  case closed
+}
+
+public struct GETNotesResponseItem: Codable, Hashable, Sendable {
+  public var id: String
+  public var title: String
+
+  public init(id: String, title: String) {
+    self.id = id
+    self.title = title
+  }
+}
+
+public struct GETNotesIdParams: Codable, Hashable, Sendable {
+  public var id: String
+
+  public init(id: String) {
+    self.id = id
+  }
+}
+
+public struct GETNotesIdResponse: Codable, Hashable, Sendable {
+  public var id: String
+  public var title: String
+
+  public init(id: String, title: String) {
+    self.id = id
+    self.title = title
+  }
+}
+
+public struct GETNotesIdError: Codable, Hashable, Sendable {
+  public var kind: GETNotesIdErrorKind
+  public var status: GETNotesIdErrorStatus
+
+  public init(kind: GETNotesIdErrorKind = .noNote, status: GETNotesIdErrorStatus = ._404) {
+    self.kind = kind
+    self.status = status
+  }
+}
+
 public struct PATCHNotesIdParams: Codable, Hashable, Sendable {
   public var id: String
 
@@ -212,14 +274,96 @@ public struct POSTNotesErrorGone: Codable, Hashable, Sendable {
   }
 }
 
-extension PATCHNotesIdError: GemiHTTPRouteError {
-  public static var declaredStatus: Int { 422 }
+extension GETNotesIdError: GemiHTTPRouteError {
+  public var httpStatus: Int { 404 }
 }
 
-extension GemiHTTPClient {
-  public func patchNotesById(id: String, body: PATCHNotesIdInput) async throws -> PATCHNotesIdResponse {
-    try await send(method: "PATCH", segments: ["notes", id], body: body, response: PATCHNotesIdResponse.self,
-                   rejection: PATCHNotesIdError.self)
+extension PATCHNotesIdError: GemiHTTPRouteError {
+  public var httpStatus: Int { 422 }
+}
+
+extension POSTNotesError: GemiHTTPRouteError {
+  public var httpStatus: Int {
+    switch self {
+    case .emptyTitle: 422
+    case .gone: 410
+    }
+  }
+}
+
+public struct Api: Sendable {
+  private let client: GemiHTTPClient
+
+  public init(client: GemiHTTPClient) {
+    self.client = client
+  }
+
+  public var notes: NotesRoutes { NotesRoutes(client: client) }
+
+  public struct NotesRoutes: Sendable {
+    private let client: GemiHTTPClient
+
+    fileprivate init(client: GemiHTTPClient) {
+      self.client = client
+    }
+
+    public func list(search: GETNotesInput = .init()) async throws -> [GETNotesResponseItem] {
+      try await client.send(
+        method: "GET", segments: ["notes"], search: search,
+        response: [GETNotesResponseItem].self)
+    }
+
+    public func get(id: String) async throws -> GETNotesIdResponse {
+      try await client.send(
+        method: "GET", segments: ["notes", id],
+        response: GETNotesIdResponse.self, rejection: GETNotesIdError.self)
+    }
+
+    public func patch(id: String, _ body: PATCHNotesIdInput) async throws -> PATCHNotesIdResponse {
+      try await client.send(
+        method: "PATCH", segments: ["notes", id], body: body,
+        response: PATCHNotesIdResponse.self, rejection: PATCHNotesIdError.self)
+    }
+
+    public func create(_ body: POSTNotesInput) async throws -> POSTNotesResponse {
+      try await client.send(
+        method: "POST", segments: ["notes"], body: body,
+        response: POSTNotesResponse.self, rejection: POSTNotesError.self)
+    }
+  }
+}
+
+public enum GETNotesIdErrorKind: Codable, Hashable, Sendable {
+  case noNote
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.singleValueContainer()
+    guard try container.decode(String.self) == "no_note" else {
+      throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unexpected GETNotesIdErrorKind")
+    }
+    self = .noNote
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.singleValueContainer()
+    try container.encode("no_note" as String)
+  }
+}
+
+public enum GETNotesIdErrorStatus: Codable, Hashable, Sendable {
+  case _404
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.singleValueContainer()
+    guard try container.decode(Double.self) == 404 else {
+      throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unexpected GETNotesIdErrorStatus")
+    }
+    self = ._404
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.singleValueContainer()
+    try container.encode(404 as Double)
   }
 }
 

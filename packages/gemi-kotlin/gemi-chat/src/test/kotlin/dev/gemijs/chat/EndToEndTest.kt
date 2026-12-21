@@ -1,13 +1,24 @@
 package dev.gemijs.chat
 
+import dev.gemijs.chat.generated.Api
 import dev.gemijs.chat.generated.E2eAgent
+import dev.gemijs.chat.generated.GETNotesIdErrorException
+import dev.gemijs.chat.generated.GETNotesIdResponse
+import dev.gemijs.chat.generated.GETNotesInput
+import dev.gemijs.chat.generated.GETNotesInputState
+import dev.gemijs.chat.generated.GETNotesResponseItem
 import dev.gemijs.chat.generated.PATCHNotesIdError
 import dev.gemijs.chat.generated.PATCHNotesIdErrorException
 import dev.gemijs.chat.generated.PATCHNotesIdErrorKind
 import dev.gemijs.chat.generated.PATCHNotesIdErrorStatus
 import dev.gemijs.chat.generated.PATCHNotesIdInput
 import dev.gemijs.chat.generated.PATCHNotesIdResponse
-import dev.gemijs.chat.generated.patchNotesById
+import dev.gemijs.chat.generated.POSTNotesErrorEmptyTitle
+import dev.gemijs.chat.generated.POSTNotesErrorException
+import dev.gemijs.chat.generated.POSTNotesErrorGone
+import dev.gemijs.chat.generated.POSTNotesInput
+import dev.gemijs.chat.generated.POSTNotesInputState
+import dev.gemijs.chat.generated.POSTNotesResponseTrue
 import dev.gemijs.http.GemiHttpClient
 import dev.gemijs.http.GemiHttpStatusException
 import java.util.concurrent.Executors
@@ -15,6 +26,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
@@ -78,19 +90,19 @@ class EndToEndTest {
   @Test
   fun httpClientCookiesAreOptIn() = e2e {
     val url = "$server/session-test"
-    val client = GemiHttpClient(url)
+    val client = Api(GemiHttpClient(url))
     val body = PATCHNotesIdInput("Milk")
-    client.patchNotesById("42", body)
-    assertEquals("none", client.patchNotesById("42", body).title)
+    client.notes.patch("42", body)
+    assertEquals("none", client.notes.patch("42", body).title)
 
     val jar = object : CookieJar {
       private var stored = emptyList<Cookie>()
       override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) { stored = cookies }
       override fun loadForRequest(url: HttpUrl): List<Cookie> = stored.filter { it.matches(url) }
     }
-    val optedIn = GemiHttpClient(url, OkHttpClient.Builder().cookieJar(jar).build())
-    assertEquals("none", optedIn.patchNotesById("42", body).title)
-    assertEquals("theme=blue", optedIn.patchNotesById("42", body).title)
+    val optedIn = Api(GemiHttpClient(url, OkHttpClient.Builder().cookieJar(jar).build()))
+    assertEquals("none", optedIn.notes.patch("42", body).title)
+    assertEquals("theme=blue", optedIn.notes.patch("42", body).title)
   }
 
   @Test
@@ -98,10 +110,9 @@ class EndToEndTest {
     val client = GemiHttpClient("$server/api")
     suspend fun send(method: String, body: String? = null) = client.send(
       method = method, segments = listOf("notes", "42"), body = body, output = PATCHNotesIdResponse.serializer(),
-      rejection = PATCHNotesIdError.serializer(), status = PATCHNotesIdErrorException.DECLARED_STATUS,
-      exception = ::PATCHNotesIdErrorException,
+      rejection = PATCHNotesIdError.serializer(), exception = ::PATCHNotesIdErrorException,
     )
-    for (method in listOf("GET", "POST")) {
+    for (method in listOf("DELETE", "POST")) {
       assertEquals(405, assertFailsWith<GemiHttpStatusException> { send(method) }.status)
     }
     for (method in listOf("GET", "HEAD")) {
@@ -111,14 +122,14 @@ class EndToEndTest {
 
   @Test
   fun editNoteCallsTheTypedRoute() = e2e {
-    val client = GemiHttpClient("$server/api/")
+    val client = Api(GemiHttpClient("$server/api/"))
     for (id in listOf("42", "a/b ?#%é")) {
-      val saved = client.patchNotesById(id, PATCHNotesIdInput("Groceries"))
+      val saved = client.notes.patch(id, PATCHNotesIdInput("Groceries"))
       assertEquals(id, saved.id)
       assertEquals("Groceries", saved.title)
     }
     val rejected = assertFailsWith<PATCHNotesIdErrorException> {
-      client.patchNotesById("42", PATCHNotesIdInput(""))
+      client.notes.patch("42", PATCHNotesIdInput(""))
     }
     assertEquals(PATCHNotesIdErrorKind, rejected.error.kind)
     assertEquals(PATCHNotesIdErrorStatus, rejected.error.status)
@@ -130,11 +141,43 @@ class EndToEndTest {
       Triple("unexpected", 422, """{"error":{"kind":"other"}}"""),
     )) {
       val unknown = assertFailsWith<GemiHttpStatusException> {
-        GemiHttpClient("$server/$prefix", okHttp).patchNotesById("42", PATCHNotesIdInput("Milk"))
+        Api(GemiHttpClient("$server/$prefix", okHttp)).notes.patch("42", PATCHNotesIdInput("Milk"))
       }
       assertEquals(status, unknown.status)
       assertEquals(body, unknown.body)
     }
+  }
+
+  @Test
+  fun listSendsItsSearch() = e2e {
+    val api = Api(GemiHttpClient("$server/api"))
+    assertEquals(emptyList(), api.notes.list())
+    val search = GETNotesInput(query = "a+b & c=é%20", page = 2.0, archived = false, state = GETNotesInputState.Open)
+    assertEquals(
+      listOf("archived" to "false", "page" to "2", "query" to "a+b & c=é%20", "state" to "open")
+        .map { (id, title) -> GETNotesResponseItem(id, title) },
+      api.notes.list(search),
+    )
+    assertEquals(listOf(GETNotesResponseItem("page", "2.5")), api.notes.list(GETNotesInput(page = 2.5)))
+  }
+
+  @Test
+  fun getAndCreateShareTheNotesNamespace() = e2e {
+    val api = Api(GemiHttpClient("$server/api"))
+    assertEquals(GETNotesIdResponse("a/b", "Milk"), api.notes.get("a/b"))
+    assertEquals(404, assertFailsWith<GETNotesIdErrorException> { api.notes.get("missing") }.status)
+
+    val saved = assertIs<POSTNotesResponseTrue>(api.notes.create(POSTNotesInput(note = null, title = "Milk")))
+    assertNotNull(saved.tag)
+    // Two errors on one route, each with its own status.
+    val empty = assertFailsWith<POSTNotesErrorException> { api.notes.create(POSTNotesInput(note = null, title = "")) }
+    assertEquals(POSTNotesErrorEmptyTitle(), empty.error)
+    assertEquals(422, empty.status)
+    val gone = assertFailsWith<POSTNotesErrorException> {
+      api.notes.create(POSTNotesInput(note = null, title = "Milk", state = POSTNotesInputState.Closed))
+    }
+    assertEquals(POSTNotesErrorGone(), gone.error)
+    assertEquals(410, gone.status)
   }
 
   @Test

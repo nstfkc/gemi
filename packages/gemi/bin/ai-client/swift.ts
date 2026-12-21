@@ -100,7 +100,7 @@ export function swiftString(value: string): string {
   );
 }
 
-function swiftType(type: TypeRef): string {
+export function swiftType(type: TypeRef): string {
   switch (type.kind) {
     case "string":
       return "String";
@@ -272,7 +272,7 @@ function caseNames(toolNames: string[]): string[] {
 
 /** Case names are always camel-cased, as Swift spells them; the raw value
  *  keeps the wire's spelling. */
-function caseIdentifiers(texts: string[], taken = new Set<string>()): string[] {
+export function caseIdentifiers(texts: string[], taken = new Set<string>()): string[] {
   return uniqueIdentifiers(texts.map(camelCase), taken);
 }
 
@@ -308,6 +308,6 @@ const KEYWORDS = new Set(
   ).split(" "),
 );
 
-function escape(identifier: string): string {
+export function escape(identifier: string): string {
   return KEYWORDS.has(identifier) ? `\`${identifier}\`` : identifier;
 }

@@ -61,37 +61,51 @@ singleton fields have constructor defaults and are always encoded. The native
 tests check the JSON on the wire, including explicit nulls and omitted optional
 fields.
 
-Pass a route key as the last argument to either internal renderer to emit one
-callable PATCH alongside the models. The first supported shape has static path
-segments, a trailing string `:id`, JSON object input and output, and one object
-error with a literal HTTP status. An unsupported selection fails generation.
-For the notes fixture the call is `client.patchNotesById(id: "42", body: .init(title: "Milk"))`
-in Swift (with `try await`) or `client.patchNotesById("42", PATCHNotesIdInput("Milk"))`
-in a Kotlin coroutine. Initialize the client with the API base URL including
-`/api`. The Swift test target imports the internal `GemiHTTP` target. Kotlin callers use `dev.gemijs.http.GemiHttpClient`
-and import the generated extension.
+Pass a client name as the last argument to either internal renderer to emit a
+client alongside the models. `httpCalls` in `calls.ts` decides what it holds, so
+both platforms get the same names:
 
-For this internal slice the method name includes the verb, static segments,
-and trailing parameter (`patchNotesById`). A collection-level PATCH can use
-`patchNotes` later. Models retain the extractor's route-key names, and the
-Kotlin rejection adds `Exception` to the generated error type. The Swift
-target stays internal while the public API for #1280 is being designed.
+| Route | Swift | Kotlin |
+| --- | --- | --- |
+| `GET /notes`, an array | `api.notes.list(search: .init(page: 2))` | `api.notes.list(GETNotesInput(page = 2.0))` |
+| `GET /notes/:id` | `api.notes.get(id: "42")` | `api.notes.get("42")` |
+| `POST /notes` | `api.notes.create(.init(title: "Milk"))` | `api.notes.create(POSTNotesInput(null, "Milk"))` |
+| `PUT /notes/:id` | `api.notes.update(id: "42", body)` | `api.notes.update("42", body)` |
+| `PATCH /notes/:id` | `api.notes.patch(id: "42", body)` | `api.notes.patch("42", body)` |
+| `DELETE /notes/:id` | `api.notes.delete(id: "42")` | `api.notes.delete("42")` |
 
-Both clients default to cookie-free sessions. To supply cookies or customize
-networking, inject a configured URLSession or OkHttpClient. Swift callers can
-catch `GemiHTTPError` and read `httpStatus`, and Kotlin callers can catch
-`GemiHttpException` and read `status`, for any server refusal. Kotlin transport failures use `IOException`.
-The generated method supplies the verb and path to each platform's `send`
-transport. `send` accepts a POST, PUT or PATCH without a body, and refuses a GET
-or HEAD with one before sending. Only the PATCH route shape above is selectable by the generator.
+A `GET` without a trailing parameter is `list` when it answers an array and `get`
+otherwise. A function is named from its own route, so adding a route never renames
+another function. Each static segment is a namespace. One that collides after
+casing, or with a function name, is numbered with a warning: `/notes/list` is
+`api.notes.list2`. Function names are reserved even where no such route exists.
 
-The request sends the ID as one path segment. A successful reply decodes to
-`PATCHNotesIdResponse`. On HTTP 422, the client decodes the envelope's `error`
-field, supplying the HTTP status when the field is absent. Swift throws
-`PATCHNotesIdError`; Kotlin throws `PATCHNotesIdErrorException` with the decoded
-value in `error`. An undeclared refusal retains its original HTTP status and
-body. Both native end-to-end suites call the fixture handler through the
-normal API dispatcher and check its JSON 404 for a missing route.
+A route needs static segments and at most one trailing required string `:param`.
+Its input is an object, its response a JSON value, and each typed error declares
+one HTTP status. Any other route is left out with a warning: other path shapes,
+uploads, and empty (`void` or `null`) or raw responses. Models keep the
+extractor's route-key names, and a Kotlin rejection adds `Exception` to the
+generated error type.
+
+Construct the client over a transport whose base URL includes `/api`:
+`Api(client: GemiHTTPClient(baseURL: url))` in Swift, `Api(GemiHttpClient(url))` in
+Kotlin. The Swift target stays internal while the public API for #1280 is being
+designed. Both transports default to cookie-free sessions. To supply cookies or
+customize networking, inject a configured URLSession or OkHttpClient.
+
+Search values are strings, numbers, booleans and enums. A null is left out, keys are
+sorted, and a whole number is written `2`, not `2.0`. A route reads them as strings,
+as it does from the web client. A path parameter is sent as one path segment.
+`send` accepts a POST, PUT or PATCH without a body, and refuses a GET or HEAD with
+one before sending.
+
+Swift callers can catch `GemiHTTPError` and read `httpStatus`, and Kotlin callers
+can catch `GemiHttpException` and read `status`, for any server refusal. Kotlin
+transport failures use `IOException`. A refusal that decodes as the route's typed
+error, with the response's own status, is thrown as that type: `PATCHNotesIdError`
+in Swift, and in Kotlin `PATCHNotesIdErrorException` with the decoded value in
+`error`. Any other refusal keeps its HTTP status and body. Both native end-to-end
+suites call the fixture handlers through the normal API dispatcher.
 
 From `packages/gemi`, run
 `bun --bun x vitest run bin/http-client/render.test.ts` to check both generated

@@ -1,20 +1,30 @@
 import {
+  escape as kotlinEscape,
   invalidPackage,
   kotlinString,
+  kotlinType,
   renderClass,
   renderEnum as kotlinEnum,
   renderUnion as kotlinUnion,
 } from "../ai-client/kotlin";
-import { pascalCase, type NamedType, type Property, type TypeRef } from "../ai-client/model";
 import {
+  pascalCase,
+  type NamedType,
+  type Property,
+  type TypeRef,
+} from "../ai-client/model";
+import {
+  caseIdentifiers,
+  escape as swiftEscape,
   renderStruct,
   renderEnum as swiftEnum,
   renderUnion as swiftUnion,
   swiftLiteralCase,
   swiftString,
+  swiftType,
 } from "../ai-client/swift";
 import type { HttpApiModel } from "./model";
-import { patchCall } from "./patch";
+import { httpCalls, type HttpNamespace } from "./calls";
 
 type Literal = string | number | boolean;
 type LiteralType = { name: string; value: Literal };
@@ -39,7 +49,9 @@ function nativeModels(api: HttpApiModel) {
         usesJson = true;
         return type;
       case "never":
-        throw new Error(`${name}: HTTP object rendering does not support ${type.kind} fields yet`);
+        throw new Error(
+          `${name}: HTTP object rendering does not support ${type.kind} fields yet`,
+        );
       default: {
         if (type.literal === undefined) return type;
         let unique = name;
@@ -62,15 +74,28 @@ function nativeModels(api: HttpApiModel) {
   // the union. Preserve the whole payload on both platforms in that case.
   const rawUnions = new Set(
     types
-      .filter((type) => type.kind === "union" && type.variants.some((v) => v.type.kind !== "named"))
+      .filter(
+        (type) =>
+          type.kind === "union" &&
+          type.variants.some((v) => v.type.kind !== "named"),
+      )
       .map((type) => type.name),
   );
-  return { types, literals, rawUnions, usesJson: usesJson || rawUnions.size > 0 };
+  return {
+    types,
+    literals,
+    rawUnions,
+    usesJson: usesJson || rawUnions.size > 0,
+  };
 }
 
 function swiftLiteral({ name, value }: LiteralType): string[] {
   const scalar =
-    typeof value === "string" ? "String" : typeof value === "boolean" ? "Bool" : "Double";
+    typeof value === "string"
+      ? "String"
+      : typeof value === "boolean"
+        ? "Bool"
+        : "Double";
   const wire = typeof value === "string" ? swiftString(value) : String(value);
   const literalCase = swiftLiteralCase(value);
   return [
@@ -93,9 +118,16 @@ function swiftLiteral({ name, value }: LiteralType): string[] {
   ];
 }
 
-function kotlinLiteral({ name, value }: LiteralType, packageName: string): string[] {
+function kotlinLiteral(
+  { name, value }: LiteralType,
+  packageName: string,
+): string[] {
   const scalar =
-    typeof value === "string" ? "String" : typeof value === "boolean" ? "Boolean" : "Double";
+    typeof value === "string"
+      ? "String"
+      : typeof value === "boolean"
+        ? "Boolean"
+        : "Double";
   let wire = typeof value === "string" ? kotlinString(value) : String(value);
   if (typeof value === "number" && !/[.e]/i.test(wire)) wire += ".0";
   return [
@@ -113,8 +145,125 @@ function kotlinLiteral({ name, value }: LiteralType, packageName: string): strin
   ];
 }
 
-/** Models for the whole API, optionally with a callable PATCH route. */
-export function renderHttpSwift(api: HttpApiModel, patchKey?: string): string {
+/** `api.notes.list(...)`: a client type holding one nested struct per path segment. */
+function swiftNamespace(node: HttpNamespace): string[] {
+  const lines = [
+    `public struct ${node.type}: Sendable {`,
+    "  private let client: GemiHTTPClient",
+    "",
+    `  ${node.name ? "fileprivate" : "public"} init(client: GemiHTTPClient) {`,
+    "    self.client = client",
+    "  }",
+  ];
+  for (const child of node.children)
+    lines.push(
+      "",
+      `  public var ${swiftEscape(child.name)}: ${child.type} { ${child.type}(client: client) }`,
+    );
+  for (const call of node.calls) {
+    const parameters: string[] = [];
+    const segments = call.segments.map(swiftString);
+    const args = [`method: ${swiftString(call.method)}`];
+    if (call.param) {
+      parameters.push(`${swiftEscape(call.param)}: String`);
+      segments.push(swiftEscape(call.param));
+    }
+    args.push(`segments: [${segments.join(", ")}]`);
+    if (call.search) {
+      parameters.push(
+        `search: ${call.search.type}${call.search.optional ? " = .init()" : ""}`,
+      );
+      args.push("search: search");
+    }
+    if (call.body) {
+      parameters.push(`_ body: ${call.body}`);
+      args.push("body: body");
+    }
+    const output = swiftType(call.output);
+    const types = [`response: ${output}.self`];
+    if (call.error) types.push(`rejection: ${call.error}.self`);
+    lines.push(
+      "",
+      `  public func ${call.name}(${parameters.join(", ")}) async throws -> ${output} {`,
+      "    try await client.send(",
+      `      ${args.join(", ")},`,
+      `      ${types.join(", ")})`,
+      "  }",
+    );
+  }
+  for (const child of node.children)
+    lines.push(
+      "",
+      ...swiftNamespace(child).map((line) => (line ? "  " + line : line)),
+    );
+  lines.push("}");
+  return lines;
+}
+
+function kotlinNamespace(
+  node: HttpNamespace,
+  exceptions: Map<string, string>,
+): string[] {
+  const lines = [
+    `public class ${node.type}${node.name ? " internal constructor" : ""}(private val client: GemiHttpClient) {`,
+  ];
+  for (const child of node.children)
+    lines.push(
+      `  public val ${kotlinEscape(child.name)}: ${child.type} = ${child.type}(client)`,
+    );
+  for (const call of node.calls) {
+    const parameters: string[] = [];
+    const segments = call.segments.map(kotlinString);
+    const args: string[] = [];
+    if (call.param) {
+      parameters.push(`${kotlinEscape(call.param)}: String`);
+      segments.push(kotlinEscape(call.param));
+    }
+    if (call.search) {
+      const { type, optional } = call.search;
+      parameters.push(`search: ${type}${optional ? ` = ${type}()` : ""}`);
+      args.push(
+        `search = client.json.encodeToJsonElement(serializer<${type}>(), search),`,
+      );
+    }
+    if (call.body) {
+      parameters.push(`body: ${call.body}`);
+      args.push(
+        `body = client.json.encodeToString(serializer<${call.body}>(), body),`,
+      );
+    }
+    const output = kotlinType(call.output);
+    args.push(`output = serializer<${output}>(),`);
+    if (call.error)
+      args.push(
+        `rejection = serializer<${call.error}>(),`,
+        `exception = ::${exceptions.get(call.error)},`,
+      );
+    if (lines.length > 1) lines.push("");
+    lines.push(
+      `  public suspend fun ${call.name}(${parameters.join(", ")}): ${output} =`,
+      "    client.send(",
+      `      method = ${kotlinString(call.method)}, segments = listOf(${segments.join(", ")}),`,
+      ...args.map((line) => "      " + line),
+      "    )",
+    );
+  }
+  for (const child of node.children)
+    lines.push(
+      "",
+      ...kotlinNamespace(child, exceptions).map((line) =>
+        line ? "  " + line : line,
+      ),
+    );
+  lines.push("}");
+  return lines;
+}
+
+/** Models for the whole API, and with a client name, a client calling its routes. */
+export function renderHttpSwift(
+  api: HttpApiModel,
+  clientName?: string,
+): string {
   const { types, literals, usesJson, rawUnions } = nativeModels(api);
   const defaults = new Map(
     literals.map(({ name, value }) => [name, "." + swiftLiteralCase(value)]),
@@ -131,21 +280,29 @@ export function renderHttpSwift(api: HttpApiModel, patchKey?: string): string {
           : swiftUnion(type.name, type.discriminant, type.variants);
     }
   });
-  if (patchKey) {
-    const call = patchCall(api, patchKey);
-    const segments = [...call.segments.map(swiftString), "id"].join(", ");
-    declarations.push([
-      `extension ${call.error}: GemiHTTPRouteError {`,
-      `  public static var declaredStatus: Int { ${call.status} }`,
-      "}",
-      "",
-      "extension GemiHTTPClient {",
-      `  public func ${call.name}(id: String, body: ${call.body}) async throws -> ${call.output} {`,
-      `    try await send(method: "PATCH", segments: [${segments}], body: body, response: ${call.output}.self,`,
-      `                   rejection: ${call.error}.self)`,
-      "  }",
-      "}",
-    ]);
+  if (clientName) {
+    const { root, errors } = httpCalls(api);
+    for (const error of errors) {
+      const names = caseIdentifiers(
+        error.statuses.map(({ value }) => String(value)),
+      );
+      declarations.push([
+        `extension ${error.name}: GemiHTTPRouteError {`,
+        ...(error.statuses[0]!.value === undefined
+          ? [`  public var httpStatus: Int { ${error.statuses[0]!.status} }`]
+          : [
+              "  public var httpStatus: Int {",
+              "    switch self {",
+              ...error.statuses.map(
+                ({ status }, i) => `    case .${names[i]}: ${status}`,
+              ),
+              "    }",
+              "  }",
+            ]),
+        "}",
+      ]);
+    }
+    declarations.push(swiftNamespace({ ...root, type: clientName }));
   }
   return (
     [
@@ -153,7 +310,7 @@ export function renderHttpSwift(api: HttpApiModel, patchKey?: string): string {
         `// Generated from ${api.source}. Do not edit.`,
         "import Foundation",
         ...(usesJson ? ["import GemiChat"] : []),
-        ...(patchKey ? ["import GemiHTTP"] : []),
+        ...(clientName ? ["import GemiHTTP"] : []),
       ],
       ...declarations,
       ...literals.map(swiftLiteral),
@@ -163,7 +320,11 @@ export function renderHttpSwift(api: HttpApiModel, patchKey?: string): string {
   );
 }
 
-export function renderHttpKotlin(api: HttpApiModel, packageName: string, patchKey?: string): string {
+export function renderHttpKotlin(
+  api: HttpApiModel,
+  packageName: string,
+  clientName?: string,
+): string {
   const invalid = invalidPackage(packageName);
   if (invalid) throw new Error(invalid);
   const { types, literals, usesJson, rawUnions } = nativeModels(api);
@@ -186,14 +347,22 @@ export function renderHttpKotlin(api: HttpApiModel, packageName: string, patchKe
   for (const type of types) {
     if (type.kind === "union" && !rawUnions.has(type.name))
       for (const variant of type.variants)
-        if (variant.type.kind === "named") parents.set(variant.type.name, type.name);
+        if (variant.type.kind === "named")
+          parents.set(variant.type.name, type.name);
   }
   const declarations = types.map((type) => {
-    if (rawUnions.has(type.name)) return [`public typealias ${type.name} = JsonElement`];
+    if (rawUnions.has(type.name))
+      return [`public typealias ${type.name} = JsonElement`];
     imports.add("kotlinx.serialization.Serializable");
     switch (type.kind) {
       case "object":
-        return renderClass(type.name, type.properties, parents.get(type.name), defaults, imports);
+        return renderClass(
+          type.name,
+          type.properties,
+          parents.get(type.name),
+          defaults,
+          imports,
+        );
       case "enum":
         imports.add("kotlinx.serialization.SerialName");
         return kotlinEnum(type.name, type.values);
@@ -210,30 +379,43 @@ export function renderHttpKotlin(api: HttpApiModel, packageName: string, patchKe
         return kotlinUnion(type.name, type.discriminant, type.variants, true);
     }
   });
-  if (patchKey) {
-    const call = patchCall(api, patchKey);
-    const segments = [...call.segments.map(kotlinString), "id"].join(", ");
+  if (clientName) {
+    const { root, errors } = httpCalls(api);
     imports.add("dev.gemijs.http.GemiHttpClient");
-    imports.add("dev.gemijs.http.GemiHttpException");
+    imports.add("kotlinx.serialization.serializer");
+    if (errors.length) imports.add("dev.gemijs.http.GemiHttpException");
     const taken = new Set([...types, ...literals].map((type) => type.name));
-    let exception = call.error + "Exception";
-    for (let i = 2; taken.has(exception); i++) exception = call.error + "Exception" + i;
-    declarations.push([
-      `public class ${exception}(public val error: ${call.error}) : GemiHttpException(DECLARED_STATUS) {`,
-      "  public companion object {",
-      `    public const val DECLARED_STATUS: Int = ${call.status}`,
-      "  }",
-      "}",
-      "",
-      `public suspend fun GemiHttpClient.${call.name}(id: String, body: ${call.body}): ${call.output} =`,
-      `  send("PATCH", listOf(${segments}), json.encodeToString(${call.body}.serializer(), body),`,
-      `       ${call.output}.serializer(), ${call.error}.serializer(),`,
-      `       ${exception}.DECLARED_STATUS, ::${exception})`,
-    ]);
+    const exceptions = new Map<string, string>();
+    for (const { name, statuses } of errors) {
+      let exception = name + "Exception";
+      for (let i = 2; taken.has(exception); i++)
+        exception = name + "Exception" + i;
+      exceptions.set(name, exception);
+      const head = `public class ${exception}(public val error: ${name}) : GemiHttpException(`;
+      declarations.push(
+        statuses[0]!.value === undefined
+          ? [`${head}${statuses[0]!.status})`]
+          : [
+              head,
+              "  when (error) {",
+              ...statuses.map(
+                ({ type, status }) => `    is ${type} -> ${status}`,
+              ),
+              "  },",
+              ")",
+            ],
+      );
+    }
+    declarations.push(
+      kotlinNamespace({ ...root, type: clientName }, exceptions),
+    );
   }
   return (
     [
-      [`// Generated from ${api.source}. Do not edit.`, `package ${packageName}`],
+      [
+        `// Generated from ${api.source}. Do not edit.`,
+        `package ${packageName}`,
+      ],
       [...imports].sort().map((name) => "import " + name),
       ...declarations,
       ...literals.map((literal) => kotlinLiteral(literal, packageName)),
