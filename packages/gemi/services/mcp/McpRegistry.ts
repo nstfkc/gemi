@@ -487,6 +487,8 @@ type Plan = {
   result?: McpResultProjection;
   /** The meta's `approvalMessage` (#1509). */
   approvalMessage?: McpApprovalMessage;
+  /** The meta's `approvalUnavailable` (#1515). */
+  approvalUnavailable?: "refuse" | "run";
 };
 
 /** A native tool (#759): the `AgentTool` itself, and how a remote caller runs it. */
@@ -848,6 +850,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       throw new Error(`${where}: feature must be a feature key from app/features.`);
     }
     checkApprovalMessage(where, meta.approvalMessage, meta.requiresApproval === true);
+    checkApprovalUnavailable(where, meta.approvalUnavailable, meta.requiresApproval === true);
     if (url.startsWith("/__gemi__")) {
       throw new Error(`${where} is a framework route, not an app route.`);
     }
@@ -1080,6 +1083,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       ...(bodyKeys.length > 0 ? { body: meta.body } : {}),
       ...(meta.result ? { result: meta.result } : {}),
       ...(meta.approvalMessage ? { approvalMessage: meta.approvalMessage } : {}),
+      ...(meta.approvalUnavailable ? { approvalUnavailable: meta.approvalUnavailable } : {}),
     };
   }
 
@@ -1218,6 +1222,11 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       meta.approvalMessage,
       tool.requiresApproval || meta.requiresApproval === true,
     );
+    checkApprovalUnavailable(
+      where,
+      meta.approvalUnavailable,
+      tool.requiresApproval || meta.requiresApproval === true,
+    );
     const remote = meta.remote;
     if (remote !== undefined) {
       if (typeof remote !== "object" || remote === null || typeof remote.context !== "function") {
@@ -1302,7 +1311,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     caller: McpCaller,
     name: string,
     args: unknown,
-  ): Promise<string | undefined> {
+  ): Promise<string | null | undefined> {
     const found = this.plans.get(name);
     const write = found?.kind === "route" ? found.approvalMessage : found?.meta.approvalMessage;
     if (!found || !write) return undefined;
@@ -1320,13 +1329,26 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     } catch (error) {
       throw new McpApprovalMessageError(name, error);
     }
+    // `null`: this call needs no question (#1515).
+    if (message === null) return null;
     if (typeof message !== "string" || message.trim() === "") {
       throw new McpApprovalMessageError(
         name,
-        `it answered ${JSON.stringify(message)}, not a non-empty string`,
+        `it answered ${JSON.stringify(message)}, not a non-empty string or null`,
       );
     }
     return message;
+  }
+
+  /**
+   * What a remote call does when its client cannot be asked to approve it
+   * (#1515): the meta's `approvalUnavailable`. `"refuse"` is the default and
+   * today's behaviour; `"run"` runs the call without a question.
+   */
+  approvalFallback(name: string): "refuse" | "run" {
+    const found = this.plans.get(name);
+    const value = found?.kind === "route" ? found.approvalUnavailable : found?.meta.approvalUnavailable;
+    return value === "run" ? "run" : "refuse";
   }
 
   /**
@@ -2125,7 +2147,10 @@ function remoteToolContext(
  * A meta's `approvalMessage` (#1509): the question a remote client's user is
  * asked before the call runs, written from the call's parsed input.
  */
-export type McpApprovalMessage = (input: any, call: McpCallContext) => string | Promise<string>;
+export type McpApprovalMessage = (
+  input: any,
+  call: McpCallContext,
+) => string | null | Promise<string | null>;
 
 /**
  * Thrown by `McpRegistry.approvalMessage` when a tool's `approvalMessage`
@@ -2147,6 +2172,18 @@ export class McpApprovalMessageError extends Error {
  * tool that never asks. (A native tool whose `requiresApproval` is a function
  * may ask, so it counts as asking.)
  */
+function checkApprovalUnavailable(where: string, value: unknown, asks: boolean) {
+  if (value === undefined) return;
+  if (value !== "refuse" && value !== "run") {
+    throw new Error(`${where}: approvalUnavailable must be "refuse" or "run".`);
+  }
+  if (!asks) {
+    throw new Error(
+      `${where}: approvalUnavailable is only read for a tool that requires approval. Set requiresApproval: true, or leave it out.`,
+    );
+  }
+}
+
 function checkApprovalMessage(where: string, approvalMessage: unknown, asks: boolean) {
   if (approvalMessage === undefined) return;
   if (typeof approvalMessage !== "function") {

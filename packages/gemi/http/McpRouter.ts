@@ -629,6 +629,10 @@ type ApprovalMessageMeta<In> = {
    *   `This makes a ${seconds} second video with ${model} and uses ${credits(model, seconds)} credits.`,
    * ```
    *
+   * Answer `null` for a call that needs no question: it runs without one
+   * (`onCall`: `approved: false`, `approvalAsked: false`), so a tool can ask
+   * only for the calls that matter (a cost over a limit, a delete of many).
+   *
    * Asked only when the user is about to be asked, once per question. It
    * fails closed: a throw, or an answer that is not a non-empty string,
    * refuses the call (logged, and reported to `onCall` as an error), which
@@ -636,7 +640,20 @@ type ApprovalMessageMeta<In> = {
    * is refused at boot. An in-process agent never reads it: its approval is
    * the chat's (`approvalPreview`).
    */
-  approvalMessage?: (input: In, call: McpCallContext) => string | Promise<string>;
+  approvalMessage?: (
+    input: In,
+    call: McpCallContext,
+  ) => string | null | Promise<string | null>;
+  /**
+   * What a remote call does when its client cannot be asked (#1515): a modern
+   * client that declares no `elicitation`, a legacy one that did not at
+   * `initialize`. `"refuse"` (the default) is today's behaviour: the call
+   * does not run. `"run"` runs it without a question, for a tool that asks
+   * where it can and must still work on a host that cannot, such as a
+   * confirmation of a cost. `onCall` reports it with `approved: false` and
+   * `approvalAsked: false`. Only for a tool that requires approval.
+   */
+  approvalUnavailable?: "refuse" | "run";
 };
 
 export type McpRouteMeta<
@@ -718,6 +735,7 @@ export type McpRouteMetaRuntime = {
   result?: McpResultProjection;
   output?: AnySchema;
   approvalMessage?: McpApprovalMessage;
+  approvalUnavailable?: "refuse" | "run";
 };
 
 /**
@@ -826,6 +844,7 @@ export type McpNativeToolMetaRuntime = {
   requiresApproval?: boolean;
   remote?: McpNativeToolRemote<any, any>;
   approvalMessage?: McpApprovalMessage;
+  approvalUnavailable?: "refuse" | "run";
 };
 
 /**
