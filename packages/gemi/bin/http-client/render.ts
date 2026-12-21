@@ -213,18 +213,22 @@ export function renderHttpKotlin(api: HttpApiModel, packageName: string, patchKe
   if (patchKey) {
     const call = patchCall(api, patchKey);
     const segments = [...call.segments.map(kotlinString), "id"].join(", ");
-    imports.add("kotlinx.serialization.json.Json");
     imports.add("dev.gemijs.http.GemiHttpClient");
     imports.add("dev.gemijs.http.GemiHttpException");
     const taken = new Set([...types, ...literals].map((type) => type.name));
     let exception = call.error + "Exception";
     for (let i = 2; taken.has(exception); i++) exception = call.error + "Exception" + i;
     declarations.push([
-      `public class ${exception}(public val error: ${call.error}) : GemiHttpException(${call.status})`,
+      `public class ${exception}(public val error: ${call.error}) : GemiHttpException(DECLARED_STATUS) {`,
+      "  public companion object {",
+      `    public const val DECLARED_STATUS: Int = ${call.status}`,
+      "  }",
+      "}",
       "",
       `public suspend fun GemiHttpClient.${call.name}(id: String, body: ${call.body}): ${call.output} =`,
-      `  send("PATCH", listOf(${segments}), Json.encodeToString(${call.body}.serializer(), body),`,
-      `       ${call.output}.serializer(), ${call.error}.serializer(), ${call.status}, ::${exception})`,
+      `  send("PATCH", listOf(${segments}), json.encodeToString(${call.body}.serializer(), body),`,
+      `       ${call.output}.serializer(), ${call.error}.serializer(),`,
+      `       ${exception}.DECLARED_STATUS, ::${exception})`,
     ]);
   }
   return (

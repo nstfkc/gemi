@@ -96,13 +96,17 @@ class EndToEndTest {
   @Test
   fun transportUsesTheRequestedMethod() = e2e {
     val client = GemiHttpClient("$server/api")
-    val refused = assertFailsWith<GemiHttpStatusException> {
-      client.send(
-        method = "GET", segments = listOf("notes", "42"), output = PATCHNotesIdResponse.serializer(),
-        rejection = PATCHNotesIdError.serializer(), status = 422, exception = ::PATCHNotesIdErrorException,
-      )
+    suspend fun send(method: String, body: String? = null) = client.send(
+      method = method, segments = listOf("notes", "42"), body = body, output = PATCHNotesIdResponse.serializer(),
+      rejection = PATCHNotesIdError.serializer(), status = PATCHNotesIdErrorException.DECLARED_STATUS,
+      exception = ::PATCHNotesIdErrorException,
+    )
+    for (method in listOf("GET", "POST")) {
+      assertEquals(405, assertFailsWith<GemiHttpStatusException> { send(method) }.status)
     }
-    assertEquals(405, refused.status)
+    for (method in listOf("GET", "HEAD")) {
+      assertFailsWith<IllegalArgumentException> { send(method, "{}") }
+    }
   }
 
   @Test
@@ -118,6 +122,7 @@ class EndToEndTest {
     }
     assertEquals(PATCHNotesIdErrorKind, rejected.error.kind)
     assertEquals(PATCHNotesIdErrorStatus, rejected.error.status)
+    assertEquals(422, rejected.status)
     val okHttp = OkHttpClient.Builder().followRedirects(true).build()
     for ((prefix, status, body) in listOf(
       Triple("api/missing", 404, """{"error":{"kind":"not_found","message":"Not found","status":404}}"""),

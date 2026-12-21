@@ -17,9 +17,14 @@ public struct GemiHTTPClient: Sendable {
     self.session = session ?? Self.defaultSession
   }
 
+  /// A request without a body is sent with none, whatever the method.
+  /// GET and HEAD cannot carry one, so passing a body throws before anything is sent.
   public func send<Output: Decodable, Failure: Decodable & GemiHTTPRouteError>(
     method: String, segments: [String], body: (any Encodable)? = nil, response: Output.Type, rejection: Failure.Type
   ) async throws -> Output {
+    guard body == nil || (method != "GET" && method != "HEAD") else {
+      throw URLError(.dataLengthExceedsMaximum, userInfo: [NSLocalizedDescriptionKey: "\(method) must not have a body"])
+    }
     var url = baseURL
     for segment in segments {
       guard !segment.isEmpty, segment != ".", segment != ".." else { throw URLError(.badURL) }
@@ -44,28 +49,28 @@ public struct GemiHTTPClient: Sendable {
       let payload = try JSONSerialization.data(withJSONObject: fields)
       if let typed = try? JSONDecoder().decode(rejection, from: payload) { throw typed }
     }
-    throw GemiHTTPStatusError(status: http.statusCode, body: data)
+    throw GemiHTTPStatusError(httpStatus: http.statusCode, body: data)
   }
 }
 
 /// A refusal received from the server, including the errors declared by a route.
 public protocol GemiHTTPError: Error {
-  var status: Int { get }
+  var httpStatus: Int { get }
 }
 
-/// Generated models keep their strongly typed status field. Through GemiHTTPError
-/// callers can read the same status as an integer for any server refusal.
+/// Generated models keep their strongly typed `status` field. `httpStatus` is the
+/// same status as an integer, named apart so neither overloads the other.
 public protocol GemiHTTPRouteError: GemiHTTPError {
   static var declaredStatus: Int { get }
 }
 
 extension GemiHTTPRouteError {
-  public var status: Int { Self.declaredStatus }
+  public var httpStatus: Int { Self.declaredStatus }
 }
 
 /// A non-success response outside the route's declared error contract.
 public struct GemiHTTPStatusError: GemiHTTPError {
-  public let status: Int
+  public let httpStatus: Int
   public let body: Data
 }
 
