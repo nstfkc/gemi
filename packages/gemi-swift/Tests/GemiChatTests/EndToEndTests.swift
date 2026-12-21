@@ -34,27 +34,27 @@ struct EndToEndTests {
 
   @Test func httpClientCookiesAreOptIn() async throws {
     let url = server!.appendingPathComponent("session-test")
-    let client = GemiHTTPClient(baseURL: url)
+    let client = Api(client: GemiHTTPClient(baseURL: url))
     let body = PATCHNotesIdInput(title: "Milk")
-    _ = try await client.patchNotesById(id: "42", body: body)
-    let second = try await client.patchNotesById(id: "42", body: body)
+    _ = try await client.notes.patch(id: "42", body)
+    let second = try await client.notes.patch(id: "42", body)
     #expect(second.title == "none")
 
     let session = URLSession(configuration: .ephemeral)
     defer { session.invalidateAndCancel() }
-    let optedIn = GemiHTTPClient(baseURL: url, session: session)
-    _ = try await optedIn.patchNotesById(id: "42", body: body)
-    let third = try await optedIn.patchNotesById(id: "42", body: body)
+    let optedIn = Api(client: GemiHTTPClient(baseURL: url, session: session))
+    _ = try await optedIn.notes.patch(id: "42", body)
+    let third = try await optedIn.notes.patch(id: "42", body)
     #expect(third.title == "theme=blue")
   }
 
   @Test func transportUsesTheRequestedMethod() async throws {
     let client = GemiHTTPClient(baseURL: server!.appendingPathComponent("api"))
-    for method in ["GET", "POST"] {
+    for method in ["DELETE", "POST"] {
       do {
         _ = try await client.send(method: method, segments: ["notes", "42"],
                                   response: PATCHNotesIdResponse.self, rejection: PATCHNotesIdError.self)
-        Issue.record("The notes item route only accepts PATCH")
+        Issue.record("The notes item route accepts GET and PATCH only")
       } catch let error as GemiHTTPStatusError {
         #expect(error.httpStatus == 405)
       }
@@ -69,14 +69,14 @@ struct EndToEndTests {
   }
 
   @Test func editNoteCallsTheTypedRoute() async throws {
-    let client = GemiHTTPClient(baseURL: server!.appendingPathComponent("api"))
+    let api = Api(client: GemiHTTPClient(baseURL: server!.appendingPathComponent("api")))
     for id in ["42", "a/b ?#%é"] {
-      let saved = try await client.patchNotesById(id: id, body: .init(title: "Groceries"))
+      let saved = try await api.notes.patch(id: id, .init(title: "Groceries"))
       #expect(saved.id == id)
       #expect(saved.title == "Groceries")
     }
     do {
-      _ = try await client.patchNotesById(id: "42", body: .init(title: ""))
+      _ = try await api.notes.patch(id: "42", .init(title: ""))
       Issue.record("Expected an empty title to be rejected")
     } catch let refusal as any GemiHTTPError {
       #expect(refusal.httpStatus == 422)
@@ -92,9 +92,9 @@ struct EndToEndTests {
       ("redirect", 307, "redirect"),
       ("unexpected", 422, #"{"error":{"kind":"other"}}"#),
     ] {
-      let other = GemiHTTPClient(baseURL: server!.appendingPathComponent(prefix))
+      let other = Api(client: GemiHTTPClient(baseURL: server!.appendingPathComponent(prefix)))
       do {
-        _ = try await other.patchNotesById(id: "42", body: .init(title: "Milk"))
+        _ = try await other.notes.patch(id: "42", .init(title: "Milk"))
         Issue.record("Expected HTTP \(status)")
       } catch let refusal as any GemiHTTPError {
         #expect(refusal.httpStatus == status)
@@ -102,6 +102,40 @@ struct EndToEndTests {
         #expect(unknown.body == Data(body.utf8))
       }
     }
+  }
+
+  @Test func listSendsItsSearch() async throws {
+    let api = Api(client: GemiHTTPClient(baseURL: server!.appendingPathComponent("api")))
+    #expect(try await api.notes.list() == [])
+    let sent = try await api.notes.list(
+      search: .init(query: "a+b & c=é%20", page: 2, archived: false, state: .open))
+    #expect(sent == [
+      .init(id: "archived", title: "false"), .init(id: "page", title: "2"),
+      .init(id: "query", title: "a+b & c=é%20"), .init(id: "state", title: "open"),
+    ])
+    #expect(try await api.notes.list(search: .init(page: 2.5)) == [.init(id: "page", title: "2.5")])
+  }
+
+  @Test func getAndCreateShareTheNotesNamespace() async throws {
+    let api = Api(client: GemiHTTPClient(baseURL: server!.appendingPathComponent("api")))
+    #expect(try await api.notes.get(id: "a/b") == .init(id: "a/b", title: "Milk"))
+    let missing = await #expect(throws: GETNotesIdError.self) { try await api.notes.get(id: "missing") }
+    #expect(missing?.httpStatus == 404)
+
+    guard case .true(let saved) = try await api.notes.create(.init(title: "Milk")) else {
+      Issue.record("Expected the success variant")
+      return
+    }
+    #expect(saved.tag != nil)
+    // Two errors on one route, each with its own status.
+    let empty = await #expect(throws: POSTNotesError.self) { try await api.notes.create(.init(title: "")) }
+    #expect(empty == .emptyTitle(.init()))
+    #expect(empty?.httpStatus == 422)
+    let gone = await #expect(throws: POSTNotesError.self) {
+      try await api.notes.create(.init(title: "Milk", state: .closed))
+    }
+    #expect(gone == .gone(.init()))
+    #expect(gone?.httpStatus == 410)
   }
 
   @Test func aStatelessConversationKeepsItsOwnHistory() async {

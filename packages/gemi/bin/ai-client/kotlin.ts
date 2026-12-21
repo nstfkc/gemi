@@ -163,7 +163,7 @@ export function renderKotlin(agent: AgentModel, packageName: string): string {
  */
 type Spell = (name: string, namespace?: string) => string;
 
-function kotlinType(type: TypeRef, spell: Spell = (name) => name): string {
+export function kotlinType(type: TypeRef, spell: Spell = (name) => name): string {
   switch (type.kind) {
     case "string":
       return spell("String", "kotlin");
@@ -323,6 +323,6 @@ export function invalidPackage(name: string): string | undefined {
   return undefined;
 }
 
-function escape(identifier: string): string {
+export function escape(identifier: string): string {
   return KEYWORDS.has(identifier) ? `\`${identifier}\`` : identifier;
 }

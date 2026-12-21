@@ -17,6 +17,44 @@ import kotlinx.serialization.json.JsonContentPolymorphicSerializer
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.serializer
+
+@Serializable
+public data class GETNotesInput(
+  public val query: String? = null,
+  public val page: Double? = null,
+  public val archived: Boolean? = null,
+  public val state: GETNotesInputState? = null,
+)
+
+@Serializable
+public enum class GETNotesInputState {
+  @SerialName("open") Open,
+  @SerialName("closed") Closed,
+}
+
+@Serializable
+public data class GETNotesResponseItem(
+  public val id: String,
+  public val title: String,
+)
+
+@Serializable
+public data class GETNotesIdParams(
+  public val id: String,
+)
+
+@Serializable
+public data class GETNotesIdResponse(
+  public val id: String,
+  public val title: String,
+)
+
+@Serializable
+public data class GETNotesIdError(
+  @Required public val kind: GETNotesIdErrorKind = GETNotesIdErrorKind,
+  @Required public val status: GETNotesIdErrorStatus = GETNotesIdErrorStatus,
+)
 
 @Serializable
 public data class PATCHNotesIdParams(
@@ -104,16 +142,79 @@ public data class POSTNotesErrorGone(
   @Required public val status: POSTNotesErrorGoneStatus = POSTNotesErrorGoneStatus,
 ) : POSTNotesError
 
-public class PATCHNotesIdErrorException(public val error: PATCHNotesIdError) : GemiHttpException(DECLARED_STATUS) {
-  public companion object {
-    public const val DECLARED_STATUS: Int = 422
+public class GETNotesIdErrorException(public val error: GETNotesIdError) : GemiHttpException(404)
+
+public class PATCHNotesIdErrorException(public val error: PATCHNotesIdError) : GemiHttpException(422)
+
+public class POSTNotesErrorException(public val error: POSTNotesError) : GemiHttpException(
+  when (error) {
+    is POSTNotesErrorEmptyTitle -> 422
+    is POSTNotesErrorGone -> 410
+  },
+)
+
+public class Api(private val client: GemiHttpClient) {
+  public val notes: NotesRoutes = NotesRoutes(client)
+
+  public class NotesRoutes internal constructor(private val client: GemiHttpClient) {
+    public suspend fun list(search: GETNotesInput = GETNotesInput()): List<GETNotesResponseItem> =
+      client.send(
+        method = "GET", segments = listOf("notes"),
+        search = client.json.encodeToJsonElement(serializer<GETNotesInput>(), search),
+        output = serializer<List<GETNotesResponseItem>>(),
+      )
+
+    public suspend fun get(id: String): GETNotesIdResponse =
+      client.send(
+        method = "GET", segments = listOf("notes", id),
+        output = serializer<GETNotesIdResponse>(),
+        rejection = serializer<GETNotesIdError>(),
+        exception = ::GETNotesIdErrorException,
+      )
+
+    public suspend fun patch(id: String, body: PATCHNotesIdInput): PATCHNotesIdResponse =
+      client.send(
+        method = "PATCH", segments = listOf("notes", id),
+        body = client.json.encodeToString(serializer<PATCHNotesIdInput>(), body),
+        output = serializer<PATCHNotesIdResponse>(),
+        rejection = serializer<PATCHNotesIdError>(),
+        exception = ::PATCHNotesIdErrorException,
+      )
+
+    public suspend fun create(body: POSTNotesInput): POSTNotesResponse =
+      client.send(
+        method = "POST", segments = listOf("notes"),
+        body = client.json.encodeToString(serializer<POSTNotesInput>(), body),
+        output = serializer<POSTNotesResponse>(),
+        rejection = serializer<POSTNotesError>(),
+        exception = ::POSTNotesErrorException,
+      )
   }
 }
 
-public suspend fun GemiHttpClient.patchNotesById(id: String, body: PATCHNotesIdInput): PATCHNotesIdResponse =
-  send("PATCH", listOf("notes", id), json.encodeToString(PATCHNotesIdInput.serializer(), body),
-       PATCHNotesIdResponse.serializer(), PATCHNotesIdError.serializer(),
-       PATCHNotesIdErrorException.DECLARED_STATUS, ::PATCHNotesIdErrorException)
+@Serializable(with = GETNotesIdErrorKind.Serializer::class)
+public data object GETNotesIdErrorKind {
+  public object Serializer : KSerializer<GETNotesIdErrorKind> {
+    override val descriptor = PrimitiveSerialDescriptor("dev.gemijs.chat.generated.GETNotesIdErrorKind", PrimitiveKind.STRING)
+    override fun deserialize(decoder: Decoder): GETNotesIdErrorKind {
+      if (decoder.decodeString() != "no_note") throw SerializationException("Unexpected GETNotesIdErrorKind")
+      return GETNotesIdErrorKind
+    }
+    override fun serialize(encoder: Encoder, value: GETNotesIdErrorKind) = encoder.encodeString("no_note")
+  }
+}
+
+@Serializable(with = GETNotesIdErrorStatus.Serializer::class)
+public data object GETNotesIdErrorStatus {
+  public object Serializer : KSerializer<GETNotesIdErrorStatus> {
+    override val descriptor = PrimitiveSerialDescriptor("dev.gemijs.chat.generated.GETNotesIdErrorStatus", PrimitiveKind.DOUBLE)
+    override fun deserialize(decoder: Decoder): GETNotesIdErrorStatus {
+      if (decoder.decodeDouble() != 404.0) throw SerializationException("Unexpected GETNotesIdErrorStatus")
+      return GETNotesIdErrorStatus
+    }
+    override fun serialize(encoder: Encoder, value: GETNotesIdErrorStatus) = encoder.encodeDouble(404.0)
+  }
+}
 
 @Serializable(with = PATCHNotesIdErrorKind.Serializer::class)
 public data object PATCHNotesIdErrorKind {
