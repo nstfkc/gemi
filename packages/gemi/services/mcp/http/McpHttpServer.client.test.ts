@@ -81,6 +81,14 @@ class Mcp extends McpRouter<CreateRPC<Api>> {
         return messageOf(input);
       },
     }),
+    // #1515: asks only for a cost over 10 credits, and runs where it cannot ask.
+    spend: this.fromApiRoute("POST", "/videos", {
+      description: "Spends credits",
+      input: s.object({ seconds: s.number() }),
+      requiresApproval: true,
+      approvalUnavailable: "run",
+      approvalMessage: ({ seconds }) => (seconds > 2 ? `This uses ${seconds * 5} credits.` : null),
+    }),
     sketch: this.fromTool(sketch, {
       remote: { context: () => ({}) as any },
       approvalMessage: ({ subject }) => `Draw ${subject}?`,
@@ -408,5 +416,124 @@ describe("the client (#1510)", () => {
       name: `${"n".repeat(200)}…`,
       capabilities: { huge: {}, sampling: {} },
     });
+  });
+});
+
+describe("asking only where it can (#1515)", () => {
+  const call = (seconds: number, capabilities: unknown) =>
+    modern(
+      "tools/call",
+      { name: "spend", arguments: { seconds } },
+      {
+        "io.modelcontextprotocol/clientCapabilities": capabilities,
+      },
+    );
+
+  test("a null message runs the call without a question, and onCall says so", async () => {
+    const { result } = await call(2, { elicitation: {} });
+    expect(result).toMatchObject({ resultType: "complete", isError: false });
+    expect(handled).toEqual(["video"]);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      tool: "spend",
+      outcome: "ok",
+      approved: false,
+      approvalAsked: false,
+    });
+  });
+
+  test("a client that can ask is asked, and the answer is reported as asked", async () => {
+    const first = (await call(4, { elicitation: {} })).result;
+    expect(first.inputRequests.gemi_approval.params.message).toBe("This uses 20 credits.");
+    expect(events).toHaveLength(0);
+    const second = (
+      await modern(
+        "tools/call",
+        {
+          name: "spend",
+          arguments: { seconds: 4 },
+          requestState: first.requestState,
+          inputResponses: { gemi_approval: { action: "accept", content: { approve: true } } },
+        },
+        { "io.modelcontextprotocol/clientCapabilities": { elicitation: {} } },
+      )
+    ).result;
+    expect(second).toMatchObject({ resultType: "complete", isError: false });
+    expect(events[0]).toMatchObject({ approved: true, approvalAsked: true });
+  });
+
+  test("a client that cannot ask runs it, as today's refusal does not apply", async () => {
+    const { result } = await call(4, {});
+    expect(result).toMatchObject({ resultType: "complete", isError: false });
+    expect(handled).toEqual(["video"]);
+    expect(events[0]).toMatchObject({ outcome: "ok", approved: false, approvalAsked: false });
+  });
+
+  test("a legacy client that cannot ask runs it too", async () => {
+    const legacy = await initialize({});
+    const res = await legacy({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "spend", arguments: { seconds: 4 } },
+    });
+    expect((await res.json()).result).toMatchObject({ isError: false });
+    expect(handled).toEqual(["video"]);
+    expect(events[0]).toMatchObject({ approved: false, approvalAsked: false });
+  });
+
+  test("without approvalUnavailable a client that cannot ask is still refused", async () => {
+    const res = await post(
+      {
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: {
+          name: "make_video",
+          arguments: { seconds: 6 },
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": MODERN,
+            "io.modelcontextprotocol/clientCapabilities": {},
+          },
+        },
+      },
+      { "MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/call", "Mcp-Name": "make_video" },
+    );
+    expect(res.status).toBe(400);
+    expect(handled).toEqual([]);
+  });
+
+  test("a message that throws still refuses the call, whatever the fallback", async () => {
+    // seconds: NaN is not valid input, so use a tool whose message throws instead.
+    messageOf = () => {
+      throw new Error("no price");
+    };
+    const { result } = await modern(
+      "tools/call",
+      { name: "make_video", arguments: { seconds: 6 } },
+      {
+        "io.modelcontextprotocol/clientCapabilities": {},
+      },
+    );
+    expect(result.isError).toBe(true);
+    expect(handled).toEqual([]);
+  });
+
+  test("the boot refuses an approvalUnavailable on a tool that never asks, or a bad one", async () => {
+    for (const [meta, error] of [
+      [{ approvalUnavailable: "run" }, /only read for a tool that requires approval/],
+      [{ requiresApproval: true, approvalUnavailable: "skip" }, /must be "refuse" or "run"/],
+    ] as const) {
+      class Bad extends McpRouter<CreateRPC<Api>> {
+        routes = {
+          make_video: this.fromApiRoute("POST", "/videos", {
+            description: "Makes a video",
+            input: s.object({ seconds: s.number() }),
+            ...(meta as object),
+          } as never),
+        };
+      }
+      await expect(appWith(Bad).waitForBoot()).rejects.toThrow(error);
+    }
   });
 });
