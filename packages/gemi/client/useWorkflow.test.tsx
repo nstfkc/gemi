@@ -41,6 +41,20 @@ afterEach(async () => {
 
 const tick = () => act(() => new Promise((resolve) => setTimeout(resolve, 20)));
 
+/**
+ * Ticks until `check` passes (2 s at most). The stream connects from an
+ * effect and a fetch, so one 20 ms tick was not always enough on a loaded
+ * runner.
+ */
+const settled = (check: () => void) =>
+  vi.waitFor(
+    async () => {
+      await tick();
+      check();
+    },
+    { timeout: 2_000, interval: 0 },
+  );
+
 function update(fields: Partial<WorkflowUpdate>): WorkflowUpdate {
   return {
     id: "wf-1",
@@ -75,44 +89,43 @@ describe("useWorkflow", () => {
     const seen: Seen = {};
     render(<Follow seen={seen} initial={update({ progress: 0.1, updatedAt: 10 })} />);
     expect(seen.workflow?.progress).toBe(0.1);
-    await tick();
-    expect(urls[0]).toBe("/api/imports/i1/progress");
-    expect(seen.status).toBe("open");
+    await settled(() => {
+      expect(urls[0]).toBe("/api/imports/i1/progress");
+      expect(seen.status).toBe("open");
+    });
 
     await act(async () => {
       await manager.publish(CHANNEL, update({ progress: 0.5, updatedAt: 20 }));
     });
-    await tick();
-    expect(seen.workflow?.progress).toBe(0.5);
+    await settled(() => expect(seen.workflow?.progress).toBe(0.5));
   });
 
   test("keeps the later of two updates that arrive out of order", async () => {
     serve();
     const seen: Seen = {};
     render(<Follow seen={seen} initial={null} />);
-    await tick();
+    await settled(() => expect(seen.status).toBe("open"));
     await act(async () => {
       await manager.publish(CHANNEL, update({ progress: 0.8, updatedAt: 30 }));
       await manager.publish(CHANNEL, update({ progress: 0.4, updatedAt: 25 }));
       await manager.publish(CHANNEL, "not an update");
     });
-    await tick();
-    expect(seen.workflow?.progress).toBe(0.8);
+    await settled(() => expect(seen.workflow?.progress).toBe(0.8));
   });
 
   test("disconnects once the workflow has ended", async () => {
     serve();
     const seen: Seen = {};
     render(<Follow seen={seen} initial={update({ updatedAt: 1 })} />);
-    await tick();
-    expect(manager.subscriptions).toBe(1);
+    await settled(() => expect(manager.subscriptions).toBe(1));
     await act(async () => {
       await manager.publish(CHANNEL, update({ status: "completed", progress: 1, updatedAt: 5 }));
     });
-    await tick();
-    expect(seen.workflow?.status).toBe("completed");
-    expect(seen.status).toBe("closed");
-    expect(manager.subscriptions).toBe(0);
+    await settled(() => {
+      expect(seen.workflow?.status).toBe("completed");
+      expect(seen.status).toBe("closed");
+      expect(manager.subscriptions).toBe(0);
+    });
   });
 
   test("an ended workflow never connects", async () => {
