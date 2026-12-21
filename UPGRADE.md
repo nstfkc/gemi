@@ -1,5 +1,13 @@
 # Unreleased
 
+## Remote MCP: an open `output`, an approval question per call, the client on each call (#1508, #1509, #1510)
+
+New, nothing changes for existing tools.
+
+- `s.object(shape, { unknownKeys: "passthrough" })` is an open object: listed fields are checked, other keys are kept, and the schema says `additionalProperties: true`. A route tool can declare its `output` that way and still send `structuredContent`. A schema containing one is not strict (`supportsStrict` answers `false`, as for `s.json()`). `s.fromJSONSchema` now reads `additionalProperties: true` as an open object instead of refusing it, and `supportsStrict` answers `false` for a hand-built schema that carries `additionalProperties: true`. See [An open output](docs/mcp.md#an-open-output).
+- `approvalMessage: (input, call) => string` on a `fromApiRoute` or `fromTool` meta writes the remote approval question for the call. A throw refuses the call. Refused at boot on a tool that never asks. See [Approval](docs/mcp.md#approval).
+- `McpCallEvent.client` and the remote `McpCaller.client`: `{ name?, version?, capabilities }` as the client described itself, client-supplied and unauthenticated. A legacy session id now also carries it, so it grows by the size of the client's info (capabilities over 4 KB keep only their keys). See [Auditing calls](docs/mcp.md#auditing-calls).
+
 ## Remote MCP: static resources, an MCP Apps UI for route tools (#1506)
 
 New, nothing changes without it. `route.mcp.remote.resources` maps a URI to a

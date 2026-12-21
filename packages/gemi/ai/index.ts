@@ -43,6 +43,7 @@ export type {
   JSONSchemaFormat,
   JsonValue,
   JSONSchema,
+  ObjectOptions,
   OptionalSchema,
   Schema,
   SchemaIssue,

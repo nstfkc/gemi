@@ -32,7 +32,12 @@ export type JSONSchema = {
   const?: string | number | boolean;
   properties?: Record<string, JSONSchema>;
   required?: readonly string[];
-  additionalProperties?: false;
+  /**
+   * `false` on every object `s` emits, except an open `s.object` (#1508),
+   * which says `true`: the same as leaving it out, spelled so that
+   * `supportsStrict` can read it back off an emitted schema.
+   */
+  additionalProperties?: boolean;
   items?: JSONSchema;
   anyOf?: readonly JSONSchema[];
   /**
@@ -242,11 +247,22 @@ type SchemaNode =
   | { kind: "enum"; values: readonly string[]; checks?: StringChecks }
   /**
    * `unknownKeys` is what parsing does with a key `shape` doesn't declare:
-   * absent is "strip", the default and the only thing the builders make. Only
-   * `s.fromJSONSchema` sets the others. Emission ignores it: every object is
-   * sent with `additionalProperties: false` either way.
+   * absent is "strip", the default. `s.fromJSONSchema` sets the others, and
+   * `s.object(shape, { unknownKeys: "passthrough" })` sets "passthrough".
+   *
+   * `open` is what emission says: absent, the object is sent with
+   * `additionalProperties: false`; `true` (only `s.object`'s passthrough sets
+   * it, #1508) sends `additionalProperties: true`, so the schema admits the
+   * keys parsing keeps,
+   * and the schema is no longer strict-mode safe. `s.fromJSONSchema`'s
+   * passthrough changes parsing only and keeps the object closed.
    */
-  | { kind: "object"; shape: Record<string, Definition>; unknownKeys?: "error" | "passthrough" }
+  | {
+      kind: "object";
+      shape: Record<string, Definition>;
+      unknownKeys?: "error" | "passthrough";
+      open?: true;
+    }
   | { kind: "array"; item: Definition; checks?: ArrayChecks }
   | { kind: "union"; members: readonly Definition[] }
   /** Constrains nothing. The node strict mode has no spelling for. */
@@ -428,7 +444,10 @@ function emitNode(node: SchemaNode, context: EmitContext): JSONSchema {
         // strict mode's bargain: the model is never allowed to omit a key, so
         // "may be absent" has to be spelled as "may be null" instead.
         required: Object.keys(node.shape),
-        additionalProperties: false,
+        // An open object (#1508) admits the keys its parse keeps. `true` is
+        // JSON Schema's default, written out so that `strictJSONSchema` can
+        // tell it from a hand-built object that merely left the keyword out.
+        additionalProperties: node.open === true,
       };
     case "union":
       return { anyOf: node.members.map((member) => emit(member, context)) };
@@ -1075,8 +1094,9 @@ export type FromJSONSchemaOptions = {
    * - `"passthrough"`: keep it in the parsed value as it came (it is only
    *   checked for being JSON).
    *
-   * Every object is closed in `s`, so this applies whether or not the object
-   * says `additionalProperties: false`, and the emitted schema still says
+   * An object read from data stays closed (only `s.object` makes an open one,
+   * #1508), so this applies whether or not the object says
+   * `additionalProperties: false`, and the emitted schema still says
    * `additionalProperties: false` (strict mode requires it). It applies to
    * this schema's objects only: an `s.object` it is nested into keeps
    * stripping.
@@ -1085,6 +1105,13 @@ export type FromJSONSchemaOptions = {
 };
 
 const UNKNOWN_KEYS = ["strip", "error", "passthrough"] as const;
+
+/**
+ * The second argument of `s.object`. `"passthrough"` is the one option: it
+ * makes the object open (#1508). There is no `"error"` here, because a closed
+ * object already tells the model not to send other keys.
+ */
+export type ObjectOptions = { unknownKeys: "passthrough" };
 
 /**
  * Thrown by `s.fromJSONSchema` for a schema outside the subset `s` models.
@@ -1337,9 +1364,16 @@ function fromJSON(
     case "object": {
       const properties = schema.properties ?? {};
       if (!isPlainObject(properties)) return problem("expected an object", child("properties"));
-      if (schema.additionalProperties !== undefined && schema.additionalProperties !== false) {
+      // `true` is what an open `s.object` emits (#1508), so a schema gemi
+      // wrote reads back as the open object it was. A schema for the values of
+      // arbitrary keys (a record) has no form in `s`.
+      const open = schema.additionalProperties === true;
+      if (
+        schema.additionalProperties !== undefined &&
+        typeof schema.additionalProperties !== "boolean"
+      ) {
         return problem(
-          "only false is supported; a record with arbitrary keys has no strict-mode form (use s.json())",
+          "only true or false is supported; a schema for the values of arbitrary keys has no form in s (use s.json())",
           child("additionalProperties"),
         );
       }
@@ -1368,6 +1402,7 @@ function fromJSON(
       }
       if (failed) return undefined;
       const unknownKeys = options.unknownKeys;
+      if (open) return finish({ kind: "object", shape, unknownKeys: "passthrough", open: true });
       return finish({
         kind: "object",
         shape,
@@ -1437,6 +1472,25 @@ export const s: {
   /** Modelled as a JSON Schema `enum`, which strict mode does support. */
   enum<const L extends readonly [string, ...string[]]>(values: L): SchemaBuilder<L[number]>;
   object<const S extends Record<string, AnySchema>>(shape: S): SchemaBuilder<ShapeOutput<S>>;
+  /**
+   * An open object (#1508): the fields `shape` lists are checked as usual, and
+   * any other key is kept in the parsed value as it came (checked only for
+   * being JSON) instead of dropped. The emitted schema says
+   * `additionalProperties: true`, so it admits those keys too.
+   *
+   * For a value whose shape is only partly known: a remote MCP route tool whose
+   * `output` names the fields it is sure of (an id, a status) and passes the
+   * rest of an API answer through, so the client still gets
+   * `structuredContent` and an object `outputSchema`.
+   *
+   * Strict mode has no spelling for an open object, so, as with `s.json()`, a
+   * schema containing one is sent with `strict: false` (`supportsStrict`).
+   * Prefer a closed object for a model's input or structured output.
+   */
+  object<const S extends Record<string, AnySchema>>(
+    shape: S,
+    options: ObjectOptions,
+  ): SchemaBuilder<ShapeOutput<S> & { [key: string]: unknown }>;
   array<const S extends AnySchema>(item: S): SchemaBuilder<Infer<S>[]>;
   /**
    * `anyOf` of object schemas, discriminated by a literal member. Left in
@@ -1566,15 +1620,22 @@ export const s: {
   boolean: () => make<boolean>(leaf({ kind: "boolean" })),
   literal: (value) => make<typeof value>(leaf({ kind: "literal", value })),
   enum: (values) => make<(typeof values)[number]>(leaf({ kind: "enum", values })),
-  object: (shape) =>
-    make<ShapeOutput<typeof shape>>(
+  object: (shape: Record<string, AnySchema>, options?: ObjectOptions) => {
+    if (options !== undefined && options.unknownKeys !== "passthrough") {
+      throw new Error(
+        `gemi/ai: s.object's unknownKeys option must be "passthrough", got ${JSON.stringify(options?.unknownKeys)}`,
+      );
+    }
+    return make<any>(
       leaf({
         kind: "object",
         shape: Object.fromEntries(
           Object.entries(shape).map(([key, child]) => [key, definitionOf(child)]),
         ),
+        ...(options ? { unknownKeys: "passthrough" as const, open: true as const } : {}),
       }),
-    ),
+    );
+  },
   array: (item) => make<Infer<typeof item>[]>(leaf({ kind: "array", item: definitionOf(item) })),
   // A union is legal wherever a property is, but not as the root of a tool's
   // input or an agent's structured output: the provider wants an object there.
@@ -1656,6 +1717,10 @@ function strictJSONSchema(schema: JSONSchema): boolean {
     schema.properties !== undefined ||
     schema.items !== undefined;
   if (!constrained) return false;
+  // An open `s.object` (#1508), spread into a hand-built schema by
+  // `McpRegistry`'s `combineSchemas`: it admits keys it does not describe,
+  // which strict mode refuses.
+  if (schema.additionalProperties === true) return false;
 
   for (const child of Object.values(schema.properties ?? {})) {
     if (!strictJSONSchema(child)) return false;
@@ -1690,6 +1755,7 @@ function strictNode(node: SchemaNode, seen = new Set<RecursiveCell>()): boolean 
     case "enum":
       return true;
     case "object":
+      if (node.open) return false;
       return Object.values(node.shape).every((child) => strictNode(child.node, seen));
     case "array":
       return strictNode(node.item.node, seen);

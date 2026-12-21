@@ -76,7 +76,33 @@ export type McpCaller =
        * anything. Unset, every file field is gemi's file object.
        */
       fileParams?: "openai";
+      /**
+       * The MCP client as it described itself (#1510). Absent when it said
+       * nothing. See `McpClientInfo`.
+       */
+      client?: McpClientInfo;
     };
+
+/**
+ * An MCP client as it describes itself (#1510): its `clientInfo` name and
+ * version, and the capabilities it declares (`elicitation`, `sampling`, an
+ * extension such as MCP Apps' UI). A modern client sends them with every
+ * request (`io.modelcontextprotocol/clientInfo` and `/clientCapabilities` in
+ * `_meta`); a legacy one once, in `initialize`, and the session keeps them.
+ *
+ * Client-supplied and unauthenticated: any client can claim any name, version
+ * or capability. Fine for logging, and for presenting an answer a client can
+ * show; never for authorization (who the caller is, is the principal's).
+ *
+ * `name` and `version` are cut at 200 characters. Capabilities larger than
+ * 4 KB as JSON keep only their keys, each with `{}`; a legacy session carries
+ * them in its id, which the client sends back on every request.
+ */
+export type McpClientInfo = {
+  name?: string;
+  version?: string;
+  capabilities: Record<string, unknown>;
+};
 
 /**
  * A remote caller, as a resolver verified it.
@@ -459,6 +485,8 @@ type Plan = {
   /** Body fields the server fills, beside the model's input fields (#1492). */
   body?: Record<string, McpBodyField>;
   result?: McpResultProjection;
+  /** The meta's `approvalMessage` (#1509). */
+  approvalMessage?: McpApprovalMessage;
 };
 
 /** A native tool (#759): the `AgentTool` itself, and how a remote caller runs it. */
@@ -819,6 +847,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     if (meta.feature !== undefined && (typeof meta.feature !== "string" || meta.feature === "")) {
       throw new Error(`${where}: feature must be a feature key from app/features.`);
     }
+    checkApprovalMessage(where, meta.approvalMessage, meta.requiresApproval === true);
     if (url.startsWith("/__gemi__")) {
       throw new Error(`${where} is a framework route, not an app route.`);
     }
@@ -1050,6 +1079,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       jsonKeys,
       ...(bodyKeys.length > 0 ? { body: meta.body } : {}),
       ...(meta.result ? { result: meta.result } : {}),
+      ...(meta.approvalMessage ? { approvalMessage: meta.approvalMessage } : {}),
     };
   }
 
@@ -1183,6 +1213,11 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
         `${where}: "${tool.name}" requires approval, and requiresApproval: false would run it without asking. Leave it out, or register a tool that does not ask.`,
       );
     }
+    checkApprovalMessage(
+      where,
+      meta.approvalMessage,
+      tool.requiresApproval || meta.requiresApproval === true,
+    );
     const remote = meta.remote;
     if (remote !== undefined) {
       if (typeof remote !== "object" || remote === null || typeof remote.context !== "function") {
@@ -1251,6 +1286,47 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     if (typeof context !== "object" || context === null) return true;
     const signal = options.signal ?? new AbortController().signal;
     return asksApproval(plan, parsed.value, approvalContext(remoteToolContext(plan, context, signal, [])));
+  }
+
+  /**
+   * The question a remote caller's user is asked before `name` runs with
+   * `args` (#1509): what the meta's `approvalMessage` answers for the call,
+   * or `undefined` when the tool has none (the transport then writes its own).
+   *
+   * Throws an `McpApprovalMessageError` when it cannot be answered: the
+   * arguments do not parse, the function throws, or it answers something
+   * other than a non-empty string. The transport then refuses the call rather
+   * than ask a question the app did not write.
+   */
+  async approvalMessage(
+    caller: McpCaller,
+    name: string,
+    args: unknown,
+  ): Promise<string | undefined> {
+    const found = this.plans.get(name);
+    const write = found?.kind === "route" ? found.approvalMessage : found?.meta.approvalMessage;
+    if (!found || !write) return undefined;
+    const parsed = found.descriptor.inputSchema.safeParse(args);
+    if (parsed.ok === false) throw new McpApprovalMessageError(name, parsed.errors.join(", "));
+    const call: McpCallContext = {
+      caller,
+      req: caller.req,
+      tool: found.descriptor,
+      input: parsed.value,
+    };
+    let message: unknown;
+    try {
+      message = await write(parsed.value, call);
+    } catch (error) {
+      throw new McpApprovalMessageError(name, error);
+    }
+    if (typeof message !== "string" || message.trim() === "") {
+      throw new McpApprovalMessageError(
+        name,
+        `it answered ${JSON.stringify(message)}, not a non-empty string`,
+      );
+    }
+    return message;
   }
 
   /**
@@ -2043,6 +2119,46 @@ function remoteToolContext(
     // the request, as its model calls do.
     meter: openMeter().meter,
   };
+}
+
+/**
+ * A meta's `approvalMessage` (#1509): the question a remote client's user is
+ * asked before the call runs, written from the call's parsed input.
+ */
+export type McpApprovalMessage = (input: any, call: McpCallContext) => string | Promise<string>;
+
+/**
+ * Thrown by `McpRegistry.approvalMessage` when a tool's `approvalMessage`
+ * could not write the question (#1509). `cause` is what went wrong; it is the
+ * server's, and never shown to the client.
+ */
+export class McpApprovalMessageError extends Error {
+  constructor(
+    readonly tool: string,
+    cause: unknown,
+  ) {
+    super(`The approval message of "${tool}" could not be written.`, { cause });
+    this.name = "McpApprovalMessageError";
+  }
+}
+
+/**
+ * An `approvalMessage` is refused at boot where it would never be read: on a
+ * tool that never asks. (A native tool whose `requiresApproval` is a function
+ * may ask, so it counts as asking.)
+ */
+function checkApprovalMessage(where: string, approvalMessage: unknown, asks: boolean) {
+  if (approvalMessage === undefined) return;
+  if (typeof approvalMessage !== "function") {
+    throw new Error(
+      `${where}: approvalMessage must be a function of the call's input and the call.`,
+    );
+  }
+  if (!asks) {
+    throw new Error(
+      `${where}: approvalMessage is only asked for a tool that requires approval. Set requiresApproval: true, or leave it out.`,
+    );
+  }
 }
 
 /**

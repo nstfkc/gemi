@@ -4,6 +4,7 @@ import type { FeatureKey } from "../client/rpc";
 import type { UrlParser } from "../client/types";
 import type { Prettify } from "../utils/type";
 import type {
+  McpApprovalMessage,
   McpCallContext,
   McpCredentials,
   McpScope,
@@ -609,6 +610,35 @@ type ToolInputMeta<B, I, TI> = {
   toolInput?: TI & NoInfer<ToolInputCheck<B, I, TI>>;
 };
 
+/**
+ * `approvalMessage` (#1509), typed by the tool's input: for a route, what the
+ * model sends (`McpToolInput`); for a native tool, the tool's own input.
+ */
+type ApprovalMessageMeta<In> = {
+  /**
+   * The question a remote MCP client's user is asked before this call runs,
+   * written from the call: its parsed input, and `call` (the caller, the
+   * request, the tool). Replaces the transport's own text ("Allow … to run?"
+   * with the description and the arguments) for a `requiresApproval` tool,
+   * so the user reads what this call does rather than what the tool does in
+   * general:
+   *
+   * ```ts
+   * requiresApproval: true,
+   * approvalMessage: ({ model, seconds }) =>
+   *   `This makes a ${seconds} second video with ${model} and uses ${credits(model, seconds)} credits.`,
+   * ```
+   *
+   * Asked only when the user is about to be asked, once per question. It
+   * fails closed: a throw, or an answer that is not a non-empty string,
+   * refuses the call (logged, and reported to `onCall` as an error), which
+   * does not run. Only a tool that requires approval may have one; any other
+   * is refused at boot. An in-process agent never reads it: its approval is
+   * the chat's (`approvalPreview`).
+   */
+  approvalMessage?: (input: In, call: McpCallContext) => string | Promise<string>;
+};
+
 export type McpRouteMeta<
   H,
   K,
@@ -621,6 +651,7 @@ export type McpRouteMeta<
   BK extends string = never,
   TI = undefined,
 > = MetaBase<T> &
+  ApprovalMessageMeta<NoInfer<McpToolInput<I, K, P, F, TI>>> &
   BodyInputMeta<BodyOf<H>, I, BK> &
   ToolInputMeta<BodyOf<H>, I, TI> &
   ParamsMeta<K, P> &
@@ -686,6 +717,7 @@ export type McpRouteMetaRuntime = {
   toolInput?: AnySchema;
   result?: McpResultProjection;
   output?: AnySchema;
+  approvalMessage?: McpApprovalMessage;
 };
 
 /**
@@ -750,7 +782,12 @@ export type McpNativeToolRemote<Progress = unknown, Ctx = AgentContext> = {
 };
 
 /** What `McpRouter.fromTool` takes beside the tool. Everything is optional. */
-export type McpNativeToolMeta<T = readonly string[], Progress = unknown, Ctx = AgentContext> = {
+export type McpNativeToolMeta<
+  T = readonly string[],
+  Progress = unknown,
+  Ctx = AgentContext,
+  Input = any,
+> = ApprovalMessageMeta<Input> & {
   /** Overrides the tool's own description, for the registry's audience. */
   description?: string;
   /** As for a route: the filter's, the namespaces' and the scopes' tags. */
@@ -788,6 +825,7 @@ export type McpNativeToolMetaRuntime = {
   _meta?: Record<string, unknown>;
   requiresApproval?: boolean;
   remote?: McpNativeToolRemote<any, any>;
+  approvalMessage?: McpApprovalMessage;
 };
 
 /**
@@ -1264,7 +1302,7 @@ export class McpRouter<R = McpRoutes> {
     C = AgentContext,
   >(
     tool: AgentTool<string, I, O, Pr, C>,
-    meta: McpNativeToolMeta<T, Pr, C> = {},
+    meta: McpNativeToolMeta<T, Pr, C, NoInfer<I>> = {},
   ): McpToolDeclaration<I, O, T, Pr> {
     return new McpToolDeclaration(tool as AnyAgentTool, meta as McpNativeToolMetaRuntime);
   }
