@@ -650,7 +650,8 @@ type ApprovalMessageMeta<In> = {
    * `initialize`. `"refuse"` (the default) is today's behaviour: the call
    * does not run. `"run"` runs it without a question, for a tool that asks
    * where it can and must still work on a host that cannot, such as a
-   * confirmation of a cost. `onCall` reports it with `approved: false` and
+   * confirmation of a cost; `approvalMessage` is not called for it, so it
+   * costs nothing and cannot fail the call (#1517). `onCall` reports it with `approved: false` and
    * `approvalAsked: false`. Only for a tool that requires approval.
    */
   approvalUnavailable?: "refuse" | "run";

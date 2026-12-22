@@ -1,5 +1,9 @@
 # Unreleased
 
+## Remote MCP: no approval question is written where nobody can be asked (#1517)
+
+A `requiresApproval` tool with `approvalUnavailable: "run"` no longer calls its `approvalMessage` for a client that cannot ask: the call runs at once, and a message that throws no longer refuses it. Nothing else changes. If the function did more than write the question, move that to the tool's handler or `onCall`.
+
 ## Remote MCP: ask only where the client can, and only when the call matters (#1515)
 
 New, nothing changes for existing tools. On a `fromApiRoute` or `fromTool` meta:
