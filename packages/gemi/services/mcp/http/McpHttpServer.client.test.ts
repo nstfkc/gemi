@@ -32,7 +32,7 @@ const KEYS: Record<string, { user: any; id: string; scopes: string[] }> = {
 
 const handled: string[] = [];
 const asked: McpCallContext[] = [];
-let messageOf: (input: { seconds: number }) => string = ({ seconds }) =>
+let messageOf: (input: { seconds: number }) => string | null = ({ seconds }) =>
   `This makes a ${seconds} second video and uses ${seconds * 5} credits.`;
 
 class Api extends ApiRouter {
@@ -65,6 +65,12 @@ const sketch = AgentTool.create({
   },
 });
 
+// `spend`'s calls to its `approvalMessage`, and what it answers.
+const priced: { seconds: number }[] = [];
+const spendQuestion = ({ seconds }: { seconds: number }): string | null =>
+  seconds > 2 ? `This uses ${seconds * 5} credits.` : null;
+let spendMessage = spendQuestion;
+
 class Mcp extends McpRouter<CreateRPC<Api>> {
   routes = {
     read_job: this.fromApiRoute("GET", "/jobs/:id", {
@@ -87,7 +93,10 @@ class Mcp extends McpRouter<CreateRPC<Api>> {
       input: s.object({ seconds: s.number() }),
       requiresApproval: true,
       approvalUnavailable: "run",
-      approvalMessage: ({ seconds }) => (seconds > 2 ? `This uses ${seconds * 5} credits.` : null),
+      approvalMessage: (input) => {
+        priced.push(input);
+        return spendMessage(input);
+      },
     }),
     sketch: this.fromTool(sketch, {
       remote: { context: () => ({}) as any },
@@ -420,6 +429,11 @@ describe("the client (#1510)", () => {
 });
 
 describe("asking only where it can (#1515)", () => {
+  beforeEach(() => {
+    priced.length = 0;
+    spendMessage = spendQuestion;
+  });
+
   const call = (seconds: number, capabilities: unknown) =>
     modern(
       "tools/call",
@@ -503,8 +517,50 @@ describe("asking only where it can (#1515)", () => {
     expect(handled).toEqual([]);
   });
 
-  test("a message that throws still refuses the call, whatever the fallback", async () => {
-    // seconds: NaN is not valid input, so use a tool whose message throws instead.
+  test("a client that cannot ask runs it without the message being written (#1517)", async () => {
+    spendMessage = () => {
+      throw new Error("no price");
+    };
+    const { result } = await call(4, {});
+    expect(result).toMatchObject({ resultType: "complete", isError: false });
+    const legacy = await initialize({});
+    const res = await legacy({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "spend", arguments: { seconds: 4 } },
+    });
+    expect((await res.json()).result).toMatchObject({ isError: false });
+    expect(handled).toEqual(["video", "video"]);
+    expect(priced).toEqual([]);
+    expect(events).toHaveLength(2);
+    for (const event of events) {
+      expect(event).toMatchObject({ outcome: "ok", approved: false, approvalAsked: false });
+    }
+  });
+
+  test("a client that can ask is still refused when the message throws", async () => {
+    spendMessage = () => {
+      throw new Error("no price");
+    };
+    const { result } = await call(4, { elicitation: {} });
+    expect(result.isError).toBe(true);
+    expect(priced).toHaveLength(1);
+    expect(handled).toEqual([]);
+  });
+
+  test("without approvalUnavailable a null message runs even where it cannot ask", async () => {
+    messageOf = () => null;
+    const { result } = await modern(
+      "tools/call",
+      { name: "make_video", arguments: { seconds: 6 } },
+      { "io.modelcontextprotocol/clientCapabilities": {} },
+    );
+    expect(result).toMatchObject({ resultType: "complete", isError: false });
+    expect(handled).toEqual(["video"]);
+  });
+
+  test("without approvalUnavailable a message that throws refuses the call there too", async () => {
     messageOf = () => {
       throw new Error("no price");
     };

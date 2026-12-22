@@ -1072,7 +1072,10 @@ export class McpHttpServer {
    * spent so the same approval cannot run the call twice. Legacy clients are
    * asked on the call's own stream and the call waits for the answer.
    *
-   * A client that cannot ask is refused: the call does not run unapproved.
+   * A client that cannot ask is refused: the call does not run unapproved,
+   * unless the tool says `approvalUnavailable: "run"` (#1515). That one runs
+   * without its question being written (#1517). A refusing tool's is written
+   * first, because a `null` message lets the call run on any client.
    */
   private async approval(
     call: Call,
@@ -1121,6 +1124,8 @@ export class McpHttpServer {
       return error;
     };
 
+    const runsUnasked = this.registry.approvalFallback(tool.name) === "run";
+
     if (call.era.modern) {
       const meta = isObject(call.params._meta) ? call.params._meta : {};
       const capabilities = isObject(meta[META_CLIENT_CAPABILITIES]) ? meta[META_CLIENT_CAPABILITIES] : {};
@@ -1146,13 +1151,13 @@ export class McpHttpServer {
           ? { kind: "approved" }
           : declined(`The user did not approve "${tool.name}", and it did not run.`);
       }
+      const canAsk = supportsFormElicitation(capabilities.elicitation);
+      if (!canAsk && runsUnasked) return { kind: "skipped" };
       const asked = await ask();
       if (asked.kind === "answer") return asked;
       if (asked.kind === "skip") return { kind: "skipped" };
       const { request } = asked;
-      if (!supportsFormElicitation(capabilities.elicitation)) {
-        // A tool that opted in runs where the client cannot ask (#1515).
-        if (this.registry.approvalFallback(tool.name) === "run") return { kind: "skipped" };
+      if (!canAsk) {
         throw refuse(
           "approval-unavailable",
           new JsonRpcError(
@@ -1183,11 +1188,12 @@ export class McpHttpServer {
     }
 
     const era = call.era as Extract<Call["era"], { modern: false }>;
+    const canAsk = Boolean(era.session.e && call.stream);
+    if (!canAsk && runsUnasked) return { kind: "skipped" };
     const asked = await ask();
     if (asked.kind === "answer") return asked;
     if (asked.kind === "skip") return { kind: "skipped" };
-    if (!era.session.e || !call.stream) {
-      if (this.registry.approvalFallback(tool.name) === "run") return { kind: "skipped" };
+    if (!canAsk) {
       return declined(
         `"${tool.name}" needs the user's approval, and this client cannot ask for it (elicitation). It did not run.`,
         "approval-unavailable",
