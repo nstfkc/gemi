@@ -22920,6 +22920,51 @@ What differs from Resend:
 - **Attachments** are sent base64-encoded with their `contentType`; without one it is inferred from the filename's extension (`application/octet-stream` if unknown). ACS caps a whole message, attachments included, at 10 MB.
 - **Headers** (`headers`, the config's `headers`) are passed as ACS custom headers, so `List-Unsubscribe`, `In-Reply-To` and `References` work.
 
+### SMTP: `SmtpDriver`
+
+`SmtpDriver` sends through any SMTP server (a mailbox provider, a company relay, Postmark's or SES's SMTP endpoint). Install `nodemailer`, an optional peer dependency loaded on the first send:
+
+```bash
+bun add nodemailer
+```
+
+```typescript
+// app/config/mail.ts
+import { defineMailConfig, SmtpDriver } from "gemi/services";
+
+export default defineMailConfig({
+  driver: new SmtpDriver({
+    host: "smtp.example.com",
+    port: 587,
+    auth: { user: process.env.SMTP_USER!, pass: process.env.SMTP_PASSWORD! },
+  }),
+});
+```
+
+Unset, `host`, `port`, the user and the password come from `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` and `SMTP_PASSWORD`.
+
+- **TLS.** Port 465 (or `secure: true`) is TLS from the first byte; any other port must upgrade with STARTTLS (`requireTLS`), or the send fails. `allowPlaintext: true` lets a relay with no TLS through. Certificates are always checked, at least TLS 1.2.
+- **`address`** connects to an IP you resolved yourself (to check it is a public address before connecting, say) while the certificate is still checked against `host`.
+- **One connection per send**, closed after it, so a driver can be made per tenant or per request.
+- **`verify()`** connects and signs in without sending: `{ ok: true }` or `{ ok: false, error }` with the server's reply. Use it to check credentials as someone saves them.
+- **`id`** is the Message-ID the message went out with. No idempotency keys (`idempotencyKey` is ignored) and no scheduled send (`scheduledAt` throws).
+- **`transport`** takes a pre-built nodemailer transport (or a fake in tests); the other options are then ignored.
+
+### A driver for one send
+
+`driver` on a send also takes a driver itself, made for that send. Use it when the provider or its key belongs to someone else: each tenant of a multi-tenant app sending from their own Resend account or their own SMTP server.
+
+```typescript
+await OrderEmail.send({
+  to: [customer.email],
+  from: `${shop.name} <${shop.fromAddress}>`,
+  data: { order },
+  driver: shop.provider === "smtp" ? new SmtpDriver(shop.smtp) : new ResendDriver(shop.resendKey),
+});
+```
+
+The config's `headers` and `filterRecipients` still apply; `provider` in the result is the driver's, and under `EMAIL_DEBUG` nothing is sent and the sidecar records the driver's `provider`.
+
 ### Named drivers
 
 `drivers` registers more drivers by name. An email class picks one with its `driver` field, a single send with `driver`, and everything else keeps going through `driver`. Use it to move email classes to a new provider one at a time:

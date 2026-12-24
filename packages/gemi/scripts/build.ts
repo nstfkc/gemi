@@ -95,6 +95,8 @@ const result = await Bun.build({
     "@azure/storage-blob",
     "@azure/communication-email",
     "@azure/identity",
+    // Optional peer: only present when an app uses SmtpDriver.
+    "nodemailer",
   ],
   target: "bun",
   format: "esm",

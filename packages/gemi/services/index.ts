@@ -86,6 +86,12 @@ export { MailManager } from "./email/MailManager";
 export { EmailDriver } from "./email/drivers/EmailDriver";
 export { ResendDriver } from "./email/drivers/ResendDriver";
 export {
+  SmtpDriver,
+  type SmtpDriverConfig,
+  type SmtpMessage,
+  type SmtpTransportLike,
+} from "./email/drivers/SmtpDriver";
+export {
   AcsDriver,
   type AcsDriverConfig,
   type AcsEmailClientLike,

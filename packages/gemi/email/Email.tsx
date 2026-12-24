@@ -3,6 +3,7 @@ import { render } from "jsx-email";
 import { app } from "../foundation/app";
 import { MailManager } from "../services/email/MailManager";
 import { deliverThrough } from "../services/email/deliver";
+import type { EmailDriver } from "../services/email/drivers/EmailDriver";
 import type {
   EmailSendResult,
   SendEmailParams,
@@ -13,8 +14,11 @@ import { writeDebugEmail } from "./debugEmail";
 interface SendEmailArgs<T> extends Partial<Omit<SendEmailParams, "html">> {
   data: Omit<T, "locale">;
   locale?: string;
-  /** A driver registered under `drivers` in the mail config, for this send. */
-  driver?: string;
+  /**
+   * A driver registered under `drivers` in the mail config, by name, or a
+   * driver itself (one made for this send: an app's own provider and key).
+   */
+  driver?: string | EmailDriver;
 }
 
 function namedDriver(mail: MailManager, name: string) {
@@ -68,9 +72,14 @@ export class Email {
 
     // Resolved before anything else so an unknown name fails in debug and
     // tests too, not only in production.
-    const driverName = args.driver ?? instance.driver;
+    const chosen = args.driver ?? instance.driver;
+    const driverName = typeof chosen === "string" ? chosen : undefined;
     const driver =
-      driverName === undefined ? undefined : namedDriver(mail, driverName);
+      chosen === undefined
+        ? undefined
+        : typeof chosen === "string"
+          ? namedDriver(mail, chosen)
+          : chosen;
 
     const _headers = {
       ...(mail.headers ?? {}),
@@ -120,7 +129,7 @@ export class Email {
       const fileName = await writeDebugEmail(
         `${process.env.ROOT_DIR}/.debug/emails`,
         params,
-        { locale: args.locale, driver: driverName },
+        { locale: args.locale, driver: driverName ?? driver?.provider },
       );
       // `EMAIL_DEBUG_OPEN=false` keeps the file without opening it, without
       // the rest of what `CI=true` changes (#1190).
