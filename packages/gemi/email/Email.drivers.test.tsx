@@ -121,4 +121,36 @@ describe("named mail drivers", () => {
       AlarmEmail.send({ to: ["ada@example.com"], data: { name: "Ada" } }),
     ).rejects.toThrow(/no `driverFor`/);
   });
+
+  test("a send can hand a driver of its own, used for that send only", async () => {
+    const own = new RecordingDriver("own");
+
+    const result = await AlarmEmail.send({
+      to: ["ada@example.com"],
+      from: "Shop <hi@shop.example>",
+      data: { name: "Ada" },
+      driver: own,
+    });
+
+    expect(result).toEqual({ id: "own_1", provider: "own", status: "sent" });
+    expect(own.sent[0]).toMatchObject({ from: "Shop <hi@shop.example>", to: ["ada@example.com"] });
+    expect(acs.sent).toHaveLength(0);
+    expect(primary.sent).toHaveLength(0);
+
+    await ReportEmail.send({ to: ["ada@example.com"], data: { name: "Ada" } });
+    expect(primary.sent).toHaveLength(1);
+  });
+
+  test("EMAIL_DEBUG records a handed driver by its provider and sends nothing", async () => {
+    process.env.EMAIL_DEBUG = "true";
+    const own = new RecordingDriver("smtp");
+
+    const result = await ReportEmail.send({ to: ["ada@example.com"], data: { name: "Ada" }, driver: own });
+
+    expect(result.status).toBe("debug");
+    const dir = join(root, ".debug/emails");
+    const json = (await readdir(dir)).find((f) => f.endsWith(".json"))!;
+    expect(JSON.parse(await readFile(join(dir, json), "utf8"))).toMatchObject({ driver: "smtp" });
+    expect(own.sent).toHaveLength(0);
+  });
 });
