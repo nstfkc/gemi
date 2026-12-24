@@ -1362,6 +1362,11 @@ export type AgentControllerHooks<Body extends object = object, Ctx = AgentContex
     req: HttpRequest<any, any>,
     ctx: UploadContext<Body>,
   ) => UploadRefusal | null | void | Promise<UploadRefusal | null | void>;
+  prepareUpload?: (
+    file: File,
+    req: HttpRequest<any, any>,
+    ctx: UploadContext<Body>,
+  ) => File | UploadRefusal | null | void | Promise<File | UploadRefusal | null | void>;
   attachmentDestination?: (
     file: File,
     req: HttpRequest<any, any>,
@@ -4165,6 +4170,35 @@ export abstract class AgentController<
   }
 
   /**
+   * THE FILE THAT IS KEPT, IN PLACE OF THE ONE SENT (#1525): a photo turned
+   * into a format the model and the browser read (an iPhone's HEIC into a
+   * JPEG), its location data taken out, a picture made smaller. Called once
+   * per upload, after `attachmentLimits` and `checkUpload` (so they judge
+   * the file as it was sent, and a file they refuse is never decoded) and
+   * before `attachmentDestination`, the store and the provider, which all see
+   * the file it returns. The answer's and the record's `name`, `mimeType`
+   * and `size` are the returned file's.
+   *
+   * Return nothing to keep the file as sent, a `File` to keep that one
+   * instead, or an `UploadRefusal` to refuse the upload: **422** with
+   * `{ error: { code, message } }`, as `checkUpload`'s refusals (a photo that
+   * claims to be HEIC and doesn't decode). Anything thrown is a 500.
+   *
+   *   protected async prepareUpload(file) {
+   *     if (file.type !== "image/heic") return;
+   *     const jpeg = await heicToJpeg(await file.arrayBuffer());
+   *     return new File([jpeg], file.name.replace(/\.heic$/i, ".jpg"), { type: "image/jpeg" });
+   *   }
+   */
+  protected prepareUpload(
+    file: File,
+    req: HttpRequest<any, any>,
+    ctx: UploadContext<Body>,
+  ): File | UploadRefusal | null | void | Promise<File | UploadRefusal | null | void> {
+    return this.hooks?.prepareUpload?.(file, req, ctx);
+  }
+
+  /**
    * WHERE ONE FILE'S BYTES SHOULD GO. Called once per upload, with the file in
    * hand, and since #836 with the same `{ body, threadId }` that `checkUpload`
    * gets as a third argument. An override written as
@@ -4513,12 +4547,15 @@ export abstract class AgentController<
    */
   async upload(req: HttpRequest<any, any> = new HttpRequest()): Promise<UploadResult> {
     const form = await req.rawRequest.formData();
-    const file = form.get("file");
-    if (!(file instanceof Blob)) {
+    const sent = form.get("file");
+    if (!(sent instanceof Blob)) {
       throw new Error("upload expects a multipart body with a `file` field.");
     }
-    const name = file instanceof File && file.name ? file.name : "upload";
-    const mimeType = file.type || "application/octet-stream";
+    // `let`: prepareUpload may keep another file in its place, and everything
+    // after it (recordOwner too) reads the one kept.
+    let file: Blob = sent;
+    let name = sent instanceof File && sent.name ? sent.name : "upload";
+    let mimeType = sent.type || "application/octet-stream";
 
     // The client's `body` option, as one JSON part beside the file (#603), so
     // `authorizeRequest` and `attachmentScope` see here what they see on
@@ -4587,6 +4624,19 @@ export abstract class AgentController<
     );
     if (appRefusal) {
       throw new LimitedUploadError(appRefusal.code || "upload_refused", appRefusal.message);
+    }
+
+    const prepared = await this.prepareUpload(
+      file instanceof File ? file : new File([file], name, { type: mimeType }),
+      req,
+      uploadContext,
+    );
+    if (prepared instanceof Blob) {
+      file = prepared;
+      name = prepared.name || name;
+      mimeType = prepared.type || "application/octet-stream";
+    } else if (prepared) {
+      throw new LimitedUploadError(prepared.code || "upload_refused", prepared.message);
     }
 
     const policy = await this.attachmentDestination(file as File, req, uploadContext);
