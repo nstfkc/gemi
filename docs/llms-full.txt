@@ -12361,7 +12361,7 @@ It is an `AgentProvider`, so it goes wherever a provider goes: `Agent.create`, `
 
 The n-th call of a replay is answered with the n-th recorded call, and it has to be the same request:
 
-- **Messages** are compared by `role` and `content` only: their ids and times are minted per run. A tool call's sub-run transcript is left out (sub-runs are recorded on their own, see below), and so is the full output of a tool whose model reads a projection (`toModel`). A call resends the messages of the one before it, so a recording keeps only the new ones, and grows with the run rather than with its square.
+- **Messages** are compared by `role` and `content` only: their ids and times are minted per run. A tool call's sub-run transcript is left out (sub-runs are recorded on their own, see below), and so is the full output of a tool whose model reads a projection (`toModel`), and the time a tool result's held call or approval was settled (`held.at`, `approval.at`), which a replay's pinned clock never repeats. A call resends the messages of the one before it, so a recording keeps only the new ones, and grows with the run rather than with its square.
 - **Ids minted per run** (a record's id, a job's) differ between the recording and the replay. Each recorded id matches the id at its place in the request, the same one wherever it shows, across every call. The recorded answer is given the replay's ids, so a tool call the model makes names the record the replay made. Ids are UUIDs by default; set `ids` to another pattern.
 - **Tools** are compared by a hash of the tool list.
 
