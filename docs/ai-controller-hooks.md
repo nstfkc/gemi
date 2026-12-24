@@ -73,7 +73,7 @@ A hook has the same name, the same arguments and the same return type as the con
 | `authorizeRequest`, `runOwner`, `runLimitKey` | Who may use the routes, who owns a run, who `maxConcurrentRuns` counts against. |
 | `busyPolicy`, `maxThreadRuns` | What a message on a busy thread does (supersede, queue, join, parallel or skip), and how many runs a thread takes at once. See [A thread that is busy](./ai-server-turns.md#a-thread-that-is-busy). |
 | `instructions`, `reasoning`, `skills`, `runTools`, `usageLimits`, `trailingContext`, `context`, `memoryScopes`, `prepareStep` | What each turn's run is given. `runTools`, `usageLimits` and `trailingContext` get `{ body, context }`; `trailingContext` answers text sent after the conversation (see [Text after the conversation](./ai-agent-context.md#text-after-the-conversation)); `runTools` answers `{ tools?, activeTools? }` (see [Tools per turn](./ai-agent-context.md#tools-per-turn)), `usageLimits` the run's budgets (see [Usage limits](./ai-usage.md#usage-limits)). |
-| `attachmentScope`, `attachmentLimits`, `checkUpload`, `attachmentDestination`, `attachmentRetention` | Uploads, and how long they and the files tools make are kept (see [Short-lived attachments](#short-lived-attachments)). |
+| `attachmentScope`, `attachmentLimits`, `checkUpload`, `prepareUpload`, `attachmentDestination`, `attachmentRetention` | Uploads, and how long they and the files tools make are kept (see [Short-lived attachments](#short-lived-attachments)). |
 | `onMessage`, `onToolCall`, `onToolResult`, `onAwaitingInput`, `onError`, `onProviderRetry`, `onStreamComplete` | The run's events. `onProviderRetry` fires for each model-call attempt the provider asks again; see [AI Providers](./ai-providers.md#watching-retries). `onToolResult` fires once for each tool result on the stream (`ok`, `error`, `denied`, `running`), with `result.approval` on a call a person approved or refused, and the call it answers as a third argument (`{ toolCallId, name, input }`, the input as the model sent it); see [AI Tool Approvals](./ai-tool-approvals.md#who-approved-a-call). |
 | `redactError`, `reportHookFailure` | Errors. |
 
@@ -181,6 +181,25 @@ protected async attachmentScope(req: HttpRequest, threadId?: string, extra?: { b
 ```
 
 With `attachmentRetention()` answering `"turn"`, the photo is kept in `Storage` while the turn runs, the tool reads it with `ctx.attachments.file(id)`, and the photo is deleted from both places when the turn completes. Don't build the key from an unchecked body field (see `attachmentScope` in the source for why).
+
+## Changing a file before it is kept
+
+`prepareUpload(file, req, { body, threadId })` returns the file to keep in place of the one sent: an iPhone's HEIC photo as a JPEG, a picture without its location data. It runs after `attachmentLimits` and `checkUpload`, which judge the file as it was sent (so a file they refuse is never decoded), and before `attachmentDestination`, the store and the provider, which all get the returned file. The upload's answer and its attachment record carry the returned file's `name`, `mimeType` and `size`.
+
+```typescript
+protected attachmentLimits() {
+  return { maxBytes: 10 * 1024 * 1024, accept: ["image/jpeg", "image/png", "image/heic"] };
+}
+
+protected async prepareUpload(file: File) {
+  if (file.type !== "image/heic") return;
+  const jpeg = await heicToJpeg(await file.arrayBuffer());
+  if (!jpeg) return { code: "unreadable_photo", message: "This photo couldn't be read." };
+  return new File([jpeg], file.name.replace(/\.heic$/i, ".jpg"), { type: "image/jpeg" });
+}
+```
+
+Return nothing to keep the file as sent. An `UploadRefusal` refuses the upload with a **422**, as `checkUpload`'s do.
 
 ## Related
 

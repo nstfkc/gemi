@@ -3874,6 +3874,101 @@ describe("AgentController.checkUpload", () => {
   });
 });
 
+/** The file kept in place of the one sent (#1525): an iPhone's HEIC as a JPEG. */
+describe("AgentController.prepareUpload", () => {
+  function convertingChat(prepare: (f: File) => unknown) {
+    const run = new StubAgentRun("run_1525");
+    const { agent, uploads } = stubAgent(run);
+    const seen: { limits: string[]; checked: string[]; destination: string[] } = {
+      limits: [],
+      checked: [],
+      destination: [],
+    };
+    class Chat extends ScopedChat(agent) {
+      attachmentLimits() {
+        return { maxBytes: 10, accept: ["image/heic", "image/jpeg"] };
+      }
+      checkUpload(f: { mimeType: string }) {
+        seen.checked.push(f.mimeType);
+      }
+      prepareUpload(f: File) {
+        return prepare(f) as File | undefined;
+      }
+      attachmentDestination(f: File) {
+        seen.destination.push(`${f.name} ${f.type}`);
+        return "both" as const;
+      }
+    }
+    return { controller: new Chat(), uploads, seen };
+  }
+
+  test("the file it returns is the one stored, uploaded and answered", async () => {
+    const { controller, uploads, seen } = convertingChat(
+      (f) => new File(["JPEG BYTES!"], f.name.replace(".heic", ".jpg"), { type: "image/jpeg" }),
+    );
+    const result = await controller.upload(uploadRequest(file("IMG_1.heic", "image/heic", "HEIC")));
+
+    expect(seen.checked).toEqual(["image/heic"]);
+    expect(seen.destination).toEqual(["IMG_1.jpg image/jpeg"]);
+    expect(result).toMatchObject({ name: "IMG_1.jpg", mimeType: "image/jpeg", size: 11 });
+    expect(await uploads[0]!.text()).toBe("JPEG BYTES!");
+    const record = await controller.attachments.find({ key: "org:acme" }, result.attachmentId!);
+    expect(record).toMatchObject({ name: "IMG_1.jpg", mimeType: "image/jpeg", size: 11 });
+    expect(await controller.attachmentStorage.objects.get(record!.objectName!)!.text()).toBe(
+      "JPEG BYTES!",
+    );
+  });
+
+  test("limits judge the file as sent, before it is prepared", async () => {
+    let prepared = 0;
+    const { controller } = convertingChat(() => {
+      prepared++;
+    });
+    const error = await controller
+      .upload(uploadRequest(file("big.heic", "image/heic", "x".repeat(11))))
+      .catch((err) => err);
+    expect(error.payload.api.data.error.code).toBe("file_too_large");
+    expect(prepared).toBe(0);
+  });
+
+  test("answering nothing keeps the file as sent", async () => {
+    const { controller, uploads } = convertingChat(() => undefined);
+    const result = await controller.upload(uploadRequest(file("a.jpg", "image/jpeg", "JPG")));
+    expect(result).toMatchObject({ name: "a.jpg", mimeType: "image/jpeg", size: 3 });
+    expect(await uploads[0]!.text()).toBe("JPG");
+  });
+
+  test("a refusal is a 422 and nothing is stored or uploaded", async () => {
+    const { controller, uploads, seen } = convertingChat(() => ({
+      code: "unreadable_photo",
+      message: "This photo couldn't be read.",
+    }));
+    const error = await controller
+      .upload(uploadRequest(file("a.heic", "image/heic", "HEIC")))
+      .catch((err) => err);
+    expect(error.payload.api).toEqual({
+      status: 422,
+      data: { error: { code: "unreadable_photo", message: "This photo couldn't be read." } },
+    });
+    expect(uploads).toHaveLength(0);
+    expect(seen.destination).toEqual([]);
+    expect(controller.attachmentStorage.objects.size).toBe(0);
+  });
+
+  test("a hook stands in for it", async () => {
+    const run = new StubAgentRun("run_1525b");
+    const { agent, uploads } = stubAgent(run);
+    class Chat extends ScopedChat(agent) {
+      hooks = defineAgentHooks({
+        prepareUpload: (f) => new File(["small"], f.name, { type: "image/jpeg" }),
+      });
+    }
+    const result = await new Chat().upload(uploadRequest(file("a.png", "image/png", "PNG!!!!")));
+    expect(result).toMatchObject({ mimeType: "image/jpeg", size: 5 });
+    expect(await uploads[0]!.text()).toBe("small");
+  });
+});
+
 /** A per-turn reasoning effort from the controller (#975). */
 describe("reasoning()", () => {
   test("answers the run's effort for the turn, from the request body", async () => {
