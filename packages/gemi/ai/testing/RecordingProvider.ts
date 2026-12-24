@@ -131,8 +131,12 @@ function mapStrings(value: unknown, change: (text: string) => string): unknown {
 
 /**
  * A message's content without what a run mints and the model is not sent: a
- * tool call's sub-run transcript (`nested`, recorded on its own), and the full
- * output of a tool whose model reads a projection (`modelOutput`).
+ * tool call's sub-run transcript (`nested`, recorded on its own), the full
+ * output of a tool whose model reads a projection (`modelOutput`), and the
+ * wall-clock time a tool result's held call or approval was settled
+ * (`held.at`, `approval.at`), which a replay's pinned clock never repeats
+ * (#1523). Recorded requests go through it too, so recordings that kept those
+ * times still replay.
  */
 function withoutTranscripts<T>(value: T): T {
   return JSON.parse(
@@ -140,6 +144,16 @@ function withoutTranscripts<T>(value: T): T {
       if (key === "nested") return undefined;
       if (key === "output" && this.type === "tool-result" && "modelOutput" in this) {
         return undefined;
+      }
+      if (
+        (key === "held" || key === "approval") &&
+        this.type === "tool-result" &&
+        inner &&
+        typeof inner === "object" &&
+        "at" in inner
+      ) {
+        const { at: _at, ...rest } = inner as Record<string, unknown>;
+        return rest;
       }
       return inner;
     }),
@@ -555,7 +569,9 @@ export class RecordingProvider extends AgentProvider {
     }
     // A recording made with 0.204.0 kept the request's `promptCacheKey`: it is
     // not compared (see `requestOf`).
-    const { promptCacheKey: _cacheKey, ...recorded } = call.request;
+    // Recordings made before #1523 kept `held.at`/`approval.at`: they are
+    // dropped as the request's are (`withoutTranscripts`).
+    const { promptCacheKey: _cacheKey, ...recorded } = withoutTranscripts(call.request);
     if (!root.matches(JSON.stringify(recorded), request)) {
       root.tolerate(
         where,

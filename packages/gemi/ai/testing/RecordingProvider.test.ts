@@ -100,6 +100,52 @@ describe("record and replay", () => {
   });
 });
 
+describe("settled times (#1523)", () => {
+  const settled = (at: string): AgentMessage => ({
+    id: "m-tool",
+    role: "tool",
+    content: [
+      {
+        type: "tool-result",
+        toolCallId: "call-1",
+        toolName: "ask",
+        output: { answer: "yes" },
+        held: { kind: "client", state: "answered", turn: "t1", at },
+        approval: { approved: true, at, by: null },
+      } as never,
+    ],
+    createdAt: at,
+  });
+  const messages = (at: string) => [user("hi", "m-user"), settled(at)];
+  const recordedAt = "2026-12-24T10:00:00.000Z";
+  const replayedAt = "2026-12-25T09:30:12.345Z";
+
+  test("a held call's and an approval's time are neither recorded nor matched", async () => {
+    const { recording } = await recordCalls([say("ok")], [{ messages: messages(recordedAt) }]);
+    expect(JSON.stringify(recording.calls[0]!.request)).not.toContain(recordedAt);
+
+    const replay = RecordingProvider.replay(recording);
+    await drain(replay, { messages: messages(replayedAt) });
+    expect(replay.replayedInFull()).toBe(true);
+    expect(replay.stale.size).toBe(0);
+  });
+
+  test("a recording that kept those times still replays", async () => {
+    const { recording } = await recordCalls([say("ok")], [{ messages: messages(recordedAt) }]);
+    const [result] = recording.calls[0]!.request.messages[1]!.content as {
+      held: Record<string, unknown>;
+      approval: Record<string, unknown>;
+    }[];
+    result!.held.at = recordedAt;
+    result!.approval.at = recordedAt;
+
+    const replay = RecordingProvider.replay(recording);
+    await drain(replay, { messages: messages(replayedAt) });
+    expect(replay.replayedInFull()).toBe(true);
+    expect(replay.stale.size).toBe(0);
+  });
+});
+
 describe("tolerant matching", () => {
   test("shape: a changed prompt or message text replays stale; exact refuses", async () => {
     const { recording } = await recordCalls(
