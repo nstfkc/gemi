@@ -199,6 +199,39 @@ export type McpRemoteHttpConfig = {
    */
   onCall?: (event: McpCallEvent) => void | Promise<void>;
   /**
+   * Called once for every `tools/list` that is answered, in both protocol
+   * eras, with the tools the answer lists (#1528). Some clients keep the list
+   * they fetched when the user connected until the user refreshes it, so an
+   * app that records what a credential last fetched can tell which
+   * connections are out of date.
+   *
+   * Awaited before the answer is sent, like `onCall`, so a call that follows
+   * the list at once sees the write. It never changes the answer: a hook that
+   * throws is logged and the list is sent.
+   */
+  onList?: (event: McpListEvent) => void | Promise<void>;
+  /**
+   * Text to add to a call's answer (#1528), such as a hint that the
+   * connection's tool list is out of date. Asked once for each `tools/call`
+   * answered with a tool result: one that ran, one that failed (gemi's own
+   * "Invalid arguments" included) and one that was refused with a result. A
+   * non-empty string becomes one more text item at the end of `content`; the
+   * rest of the answer stays as it is. `null`, `undefined` or `""` changes
+   * nothing.
+   *
+   * Not asked for an `input_required` answer (the call is not over) or for a
+   * JSON-RPC error, such as an unknown tool, which has no `content`.
+   *
+   * Runs before `onCall`, and the answer waits for it. One that throws, or
+   * answers anything else, is logged and the answer is sent without a note.
+   *
+   * The model reads the note. The event's `client` and `arguments` are the
+   * client's own, so do not copy them into it unchecked.
+   */
+  answerNote?: (
+    event: Omit<McpCallEvent, "durationMs">,
+  ) => string | null | undefined | Promise<string | null | undefined>;
+  /**
    * Static resources, by URI (#1506), as an `McpEndpoint` declares them.
    * When there are any, the server declares the `resources` capability in
    * `initialize` and `server/discover`, and answers `resources/list`,
@@ -307,7 +340,19 @@ export type McpCallEvent = {
   req: HttpRequest<any, any>;
 };
 
-/** What `callTool` found out, for the `onCall` event. */
+/** What `route.mcp.remote.onList` is told about one answered `tools/list` (#1528). */
+export type McpListEvent = Pick<
+  McpCallEvent,
+  "user" | "via" | "credentialId" | "clientId" | "scopes" | "client" | "req"
+> & {
+  /**
+   * The tools the answer lists, in order: those the credential's scopes and
+   * the features they sit behind let it see.
+   */
+  tools: readonly McpToolDescriptor[];
+};
+
+/** What `callTool` found out, for the `onCall` and `answerNote` events. */
 type CallAudit = Partial<
   Pick<McpCallEvent, "outcome" | "reason" | "refusalReason" | "message" | "status" | "error">
 > & {
@@ -400,7 +445,9 @@ export class McpHttpServer {
   private readonly instructions?: string;
   private readonly nonces: NonceStore;
   private readonly approvalTimeoutMs: number;
-  private readonly onCall?: (event: McpCallEvent) => void | Promise<void>;
+  private readonly onCall?: McpRemoteHttpConfig["onCall"];
+  private readonly onList?: McpRemoteHttpConfig["onList"];
+  private readonly answerNote?: McpRemoteHttpConfig["answerNote"];
   /** `resources`, by URI (#1506); empty when none are declared. */
   private readonly resources: Record<string, McpRemoteResource>;
   /** `feature`: the flag the endpoint is served behind, if any (#885). */
@@ -483,10 +530,14 @@ export class McpHttpServer {
     this.instructions = config.server?.instructions;
     this.nonces = config.nonces ?? new MemoryNonceStore();
     this.approvalTimeoutMs = config.approvalTimeoutMs ?? APPROVAL_TTL;
-    if (config.onCall !== undefined && typeof config.onCall !== "function") {
-      throw new Error("route.mcp.remote.onCall must be a function.");
+    for (const hook of ["onCall", "onList", "answerNote"] as const) {
+      if (config[hook] !== undefined && typeof config[hook] !== "function") {
+        throw new Error(`route.mcp.remote.${hook} must be a function.`);
+      }
     }
     this.onCall = config.onCall;
+    this.onList = config.onList;
+    this.answerNote = config.answerNote;
     this.resources = checkedResources(config.resources);
     if (config.feature !== undefined) {
       if (typeof config.feature !== "string" || config.feature === "") {
@@ -750,7 +801,7 @@ export class McpHttpServer {
         });
       case "tools/list":
         return this.complete({
-          tools: (await this.registry.available(call.caller)).map((tool) => toolJson(tool, true)),
+          tools: await this.listTools(call, true),
           // The list is the credential's: its scopes decide it, and the
           // features its tools sit behind, evaluated as its user (#885).
           ttlMs: 60_000,
@@ -769,7 +820,7 @@ export class McpHttpServer {
       case "ping":
         return {};
       case "tools/list":
-        return { tools: (await this.registry.available(call.caller)).map((tool) => toolJson(tool, false)) };
+        return { tools: await this.listTools(call, false) };
       case "tools/call":
         return await this.callTool(call);
       default:
@@ -910,6 +961,23 @@ export class McpHttpServer {
     }
   }
 
+  // --- tools/list ------------------------------------------------------------
+
+  /** The caller's tools as the client is sent them, once `onList` has been told of them (#1528). */
+  private async listTools(call: Call, modern: boolean) {
+    const tools = await this.registry.available(call.caller);
+    // Written before the hook runs, so what it does to its array stays out of the answer.
+    const listed = tools.map((tool) => toolJson(tool, modern));
+    if (this.onList) {
+      try {
+        await this.onList({ ...this.eventCaller(call), tools, req: call.caller.req });
+      } catch (error) {
+        console.error("[gemi/mcp] route.mcp.remote.onList failed:", error);
+      }
+    }
+    return listed;
+  }
+
   // --- tools/call ------------------------------------------------------------
 
   private async callTool(call: Call): Promise<unknown> {
@@ -918,14 +986,16 @@ export class McpHttpServer {
       throw new JsonRpcError(ErrorCode.InvalidParams, "tools/call needs a tool name.");
     }
     const args = call.params.arguments ?? {};
-    if (!this.onCall) return await this.runTool(call, name, args, { approved: false });
+    if (!this.onCall && !this.answerNote) return await this.runTool(call, name, args, { approved: false });
 
     const started = performance.now();
     const audit: CallAudit = { approved: false };
     try {
       const result = await this.runTool(call, name, args, audit);
-      if (!audit.pending) await this.report(call, name, args, audit, started);
-      return result;
+      if (audit.pending) return result;
+      const answer = await this.noted(call, name, args, audit, result);
+      await this.report(call, name, args, audit, started);
+      return answer;
     } catch (error) {
       if (!audit.outcome) {
         audit.outcome = "error";
@@ -937,38 +1007,74 @@ export class McpHttpServer {
     }
   }
 
+  /** The result with `answerNote`'s text after its own, when there is one (#1528). Its failure is logged, never answered. */
+  private async noted(
+    call: Call,
+    tool: string,
+    args: unknown,
+    audit: CallAudit,
+    result: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (!this.answerNote) return result;
+    try {
+      const note: unknown = await this.answerNote(this.callEvent(call, tool, args, audit));
+      if (note === null || note === undefined || note === "") return result;
+      if (typeof note !== "string") throw new Error("It must answer a string, null or undefined.");
+      return { ...result, content: [...(result.content as unknown[]), { type: "text", text: note }] };
+    } catch (error) {
+      console.error(`[gemi/mcp] route.mcp.remote.answerNote failed for "${tool}":`, error);
+      return result;
+    }
+  }
+
   /** Tells `onCall` how a call ended. Its failure is logged, never answered. */
   private async report(call: Call, tool: string, args: unknown, audit: CallAudit, started: number) {
-    const { principal } = call;
+    if (!this.onCall) return;
     try {
-      await this.onCall!({
-        user: principal.user,
-        via: principal.via,
-        credentialId: principal.id,
-        clientId: principal.clientId ?? null,
-        scopes: principal.scopes,
-        ...(call.caller.kind === "remote" && call.caller.client
-          ? { client: call.caller.client }
-          : {}),
-        tool,
-        arguments: args,
-        outcome: audit.outcome ?? "ok",
-        ...(audit.reason !== undefined ? { reason: audit.reason } : {}),
-        ...(audit.refusalReason !== undefined ? { refusalReason: audit.refusalReason } : {}),
-        ...(audit.message !== undefined ? { message: audit.message } : {}),
-        ...(audit.status !== undefined ? { status: audit.status } : {}),
-        ...(audit.error !== undefined ? { error: audit.error } : {}),
-        approved: audit.approved,
-        approvalAsked: audit.asked === true,
+      await this.onCall({
+        ...this.callEvent(call, tool, args, audit),
         durationMs: Math.round((performance.now() - started) * 1000) / 1000,
-        req: call.caller.req,
       });
     } catch (error) {
       console.error(`[gemi/mcp] route.mcp.remote.onCall failed for "${tool}":`, error);
     }
   }
 
-  private async runTool(call: Call, name: string, args: unknown, audit: CallAudit): Promise<unknown> {
+  /** Who called, as every hook is told. */
+  private eventCaller({ principal, caller }: Call) {
+    return {
+      user: principal.user,
+      via: principal.via,
+      credentialId: principal.id,
+      clientId: principal.clientId ?? null,
+      scopes: principal.scopes,
+      ...(caller.kind === "remote" && caller.client ? { client: caller.client } : {}),
+    };
+  }
+
+  private callEvent(
+    call: Call,
+    tool: string,
+    args: unknown,
+    audit: CallAudit,
+  ): Omit<McpCallEvent, "durationMs"> {
+    return {
+      ...this.eventCaller(call),
+      tool,
+      arguments: args,
+      outcome: audit.outcome ?? "ok",
+      ...(audit.reason !== undefined ? { reason: audit.reason } : {}),
+      ...(audit.refusalReason !== undefined ? { refusalReason: audit.refusalReason } : {}),
+      ...(audit.message !== undefined ? { message: audit.message } : {}),
+      ...(audit.status !== undefined ? { status: audit.status } : {}),
+      ...(audit.error !== undefined ? { error: audit.error } : {}),
+      approved: audit.approved,
+      approvalAsked: audit.asked === true,
+      req: call.caller.req,
+    };
+  }
+
+  private async runTool(call: Call, name: string, args: unknown, audit: CallAudit): Promise<Record<string, unknown>> {
     const { caller, principal } = call;
     const deny = (reason: McpCallDenial, message: string) => {
       audit.outcome = "denied";
@@ -1100,7 +1206,7 @@ export class McpHttpServer {
     args: unknown,
     deny: (reason: McpCallDenial, message: string) => void,
     audit: CallAudit,
-  ): Promise<{ kind: "approved" } | { kind: "skipped" } | { kind: "answer"; result: unknown }> {
+  ): Promise<{ kind: "approved" } | { kind: "skipped" } | { kind: "answer"; result: Record<string, unknown> }> {
     // The app's own code that decides or words the approval threw: the call
     // is refused, and only the log says why.
     const unprepared = (text: string, error: unknown) => {
@@ -1118,7 +1224,7 @@ export class McpHttpServer {
     const ask = async (): Promise<
       | { kind: "ask"; request: ReturnType<typeof approvalRequest> }
       | { kind: "skip" }
-      | { kind: "answer"; result: unknown }
+      | { kind: "answer"; result: Record<string, unknown> }
     > => {
       try {
         const message = await this.registry.approvalMessage(call.caller, tool.name, args);
@@ -1151,7 +1257,7 @@ export class McpHttpServer {
     // The client cannot be asked: what the tool says happens then, or `null`
     // to refuse the call (once its message had a chance to say `null`).
     const unasked = async (): Promise<
-      { kind: "skipped" } | { kind: "answer"; result: unknown } | null
+      { kind: "skipped" } | { kind: "answer"; result: Record<string, unknown> } | null
     > => {
       const fallback = this.registry.approvalFallback(tool.name);
       if (fallback === "refuse") return null;
