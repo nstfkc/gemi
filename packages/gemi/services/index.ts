@@ -158,6 +158,7 @@ export {
   type McpCallDenial,
   type McpCallEvent,
   type McpCallOutcome,
+  type McpListEvent,
   type McpRemoteHttpConfig,
   type McpRemoteResource,
 } from "./mcp/http/McpHttpServer";

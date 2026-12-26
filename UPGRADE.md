@@ -1,5 +1,9 @@
 # Unreleased
 
+## Remote MCP: `onList` and `answerNote` (#1528)
+
+New, both optional; without them every answer is what it was. `route.mcp.remote.onList` is called once per answered `tools/list` with the caller and the tools listed, so an app can record which list a connection last fetched. `route.mcp.remote.answerNote` gets `onCall`'s event (without `durationMs`) before a tool result is sent, and a string it returns is added as the last text item of `content`, on failed and refused calls too. A throw in either is logged and changes nothing. See [Clients with an outdated tool list](docs/mcp.md#clients-with-an-outdated-tool-list).
+
 ## Remote MCP: `approvalUnavailable` can answer the call itself (#1526)
 
 New, nothing changes for existing tools. `approvalUnavailable` on a `fromApiRoute` or `fromTool` meta also takes a function of the parsed input and the call (with `client`, what the client declared), called when the client cannot be asked. It answers `"run"`, or `{ result, _meta? }` to answer the call without running the route: a client with MCP Apps can then ask its user with a card. A throw refuses the call; an `McpToolError` reaches the model. `onCall` reports an answered call as `denied`, `approval-required`. See [Answering a call nobody can be asked about](docs/mcp.md#answering-a-call-nobody-can-be-asked-about).

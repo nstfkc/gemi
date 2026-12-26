@@ -18,7 +18,7 @@ import { MemoryNonceStore } from "../../../ai/store/Nonces";
 import { ToolError, ToolRefusal } from "../../../ai/redact";
 import { McpToolError } from "../McpRegistry";
 import { McpApiKeyResolver } from "./callers";
-import type { McpCallEvent } from "./McpHttpServer";
+import type { McpCallEvent, McpListEvent, McpRemoteHttpConfig } from "./McpHttpServer";
 import { sign } from "./signedState";
 
 /**
@@ -1236,6 +1236,262 @@ describe("onCall: an audit hook for every remote tool call", () => {
   test("the boot refuses an onCall that is not a function", async () => {
     await expect(new App({ kernel: kernelWith({ ...REMOTE, onCall: "log" }) }).waitForBoot()).rejects.toThrow(
       /onCall must be a function/,
+    );
+  });
+});
+
+describe("onList and answerNote (#1528)", () => {
+  const NOTE = "Your tool list is out of date.";
+  const listed: McpListEvent[] = [];
+  let onList: NonNullable<McpRemoteHttpConfig["onList"]>;
+  let answerNote: ReturnType<typeof vi.fn<NonNullable<McpRemoteHttpConfig["answerNote"]>>>;
+  const hooked = new App({
+    kernel: kernelWith({
+      ...REMOTE,
+      onList: (event: McpListEvent) => onList(event),
+      answerNote: (event: McpCallEvent) => answerNote(event),
+    }),
+  });
+  const elicitation = { elicitation: { form: {} } };
+
+  beforeEach(() => {
+    listed.length = 0;
+    onList = (event) => {
+      listed.push(event);
+    };
+    answerNote = vi.fn(() => NOTE);
+  });
+
+  type Sent = { key?: string; capabilities?: unknown; params?: Record<string, unknown> };
+
+  function send(to: App, body: unknown, headers: Record<string, string>, key = "tk_mcp_alice") {
+    return to.fetch(
+      new Request("https://shop.test/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${key}`,
+          ...headers,
+        },
+        body: JSON.stringify(body),
+      }),
+    ) as Promise<Response>;
+  }
+
+  /** One request in the modern era; the id is fixed, so two apps' bodies can be compared. */
+  function ask(to: App, method: string, { key, capabilities = {}, params = {} }: Sent = {}) {
+    return send(
+      to,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method,
+        params: {
+          ...params,
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": MODERN,
+            "io.modelcontextprotocol/clientCapabilities": capabilities,
+            "io.modelcontextprotocol/clientInfo": { name: "Inspector", version: "1" },
+          },
+        },
+      },
+      {
+        "MCP-Protocol-Version": MODERN,
+        "Mcp-Method": method,
+        ...(typeof params.name === "string" ? { "Mcp-Name": params.name } : {}),
+      },
+      key,
+    );
+  }
+
+  /** One request in a legacy session of its own. */
+  async function askLegacy(to: App, method: string, { key, capabilities = {}, params = {} }: Sent = {}) {
+    const init = await send(
+      to,
+      {
+        jsonrpc: "2.0",
+        id: 0,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities,
+          clientInfo: { name: "Inspector", version: "1" },
+        },
+      },
+      {},
+      key,
+    );
+    return send(
+      to,
+      { jsonrpc: "2.0", id: 1, method, params },
+      { "Mcp-Session-Id": init.headers.get("Mcp-Session-Id")! },
+      key,
+    );
+  }
+
+  const eras = [
+    ["modern", ask],
+    ["legacy", askLegacy],
+  ] as const;
+
+  describe.each(eras)("%s", (_era, request) => {
+    const call = (to: App, name: string, args: unknown = {}, options: Sent = {}) =>
+      request(to, "tools/call", { ...options, params: { name, arguments: args } });
+
+    test("onList hears of a list once, with the tools it carries and who asked", async () => {
+      const { result } = await (await request(hooked, "tools/list", { key: "tk_mcp_reader" })).json();
+      expect(result.tools.length).toBeGreaterThan(0);
+      expect(listed).toHaveLength(1);
+      const [event] = listed;
+      expect(event.tools.map((tool) => tool.name)).toEqual(result.tools.map((tool: any) => tool.name));
+      expect(event.tools.map((tool) => tool.name)).not.toContain("delete-page");
+      expect(event).toMatchObject({
+        user: BOB,
+        via: "api-key",
+        credentialId: "key_b",
+        clientId: null,
+        scopes: ["site:read"],
+        client: { name: "Inspector", version: "1" },
+      });
+      expect(event.req).toBeInstanceOf(HttpRequest);
+      expect(answerNote).not.toHaveBeenCalled();
+      expect(audited).toEqual([]);
+    });
+
+    test("onList is awaited, and neither a throw nor what it does to its array changes the list", async () => {
+      const plain = await (await request(app, "tools/list")).text();
+      let written = false;
+      onList = async ({ tools }) => {
+        (tools as unknown[]).length = 0;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        written = true;
+        throw new Error("list table is gone");
+      };
+      const res = await request(hooked, "tools/list");
+      expect(written).toBe(true);
+      expect(await res.text()).toBe(plain);
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining("onList failed"),
+        expect.objectContaining({ message: "list table is gone" }),
+      );
+    });
+
+    test.each([
+      ["ok, with structuredContent", "list-pages", {}, {}, { outcome: "ok" }],
+      ["invalid arguments", "whoami", "nope", {}, { outcome: "error" }],
+      ["a failing route", "boom", {}, { key: "tk_mcp_admin" }, { outcome: "error", status: 500 }],
+      ["a refusal", "admin", {}, { key: "tk_mcp_admin" }, { outcome: "denied", reason: "forbidden" }],
+    ] as const)("a note is the last content item: %s", async (_case, name, args, options, event) => {
+      const without = (await (await call(app, name, args, options)).json()).result;
+      audited.length = 0;
+      const { result } = await (await call(hooked, name, args, options)).json();
+      expect(result).toEqual({ ...without, content: [...without.content, { type: "text", text: NOTE }] });
+      expect(answerNote).toHaveBeenCalledTimes(1);
+      const [told] = answerNote.mock.calls[0];
+      expect(told).toMatchObject({ tool: name, ...event });
+      expect(told).not.toHaveProperty("durationMs");
+      // `onCall` is told the same, and nothing of the note.
+      const { durationMs, req, ...reported } = audited[0];
+      const { req: _req, ...asked } = told;
+      expect(audited).toHaveLength(1);
+      expect(reported).toEqual(asked);
+    });
+
+    test.each([
+      ["null", () => null],
+      ["undefined", () => undefined],
+      ["an empty string", () => ""],
+    ])("%s leaves the answer byte for byte as it was", async (_case, answer) => {
+      const plain = await (await call(app, "list-pages")).text();
+      answerNote.mockImplementation(answer);
+      expect(await (await call(hooked, "list-pages")).text()).toBe(plain);
+      expect(answerNote).toHaveBeenCalledTimes(1);
+      expect(console.error).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      [
+        "a throw",
+        async () => {
+          throw new Error("note table is gone");
+        },
+      ],
+      ["an answer that is no string", () => ({ text: NOTE }) as any],
+    ])("%s is logged, the answer is sent without a note, and onCall still hears of it", async (_case, answer) => {
+      const plain = await (await call(app, "list-pages")).text();
+      audited.length = 0;
+      answerNote.mockImplementation(answer);
+      expect(await (await call(hooked, "list-pages")).text()).toBe(plain);
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining('answerNote failed for "list-pages"'),
+        expect.any(Error),
+      );
+      expect(audited).toMatchObject([{ tool: "list-pages", outcome: "ok" }]);
+    });
+
+    test("it is not asked for a JSON-RPC error", async () => {
+      const { error } = await (await call(hooked, "nope")).json();
+      expect(error).toMatchObject({ code: -32602, message: "Unknown tool: nope" });
+      expect(answerNote).not.toHaveBeenCalled();
+      expect(audited).toMatchObject([{ reason: "unknown-tool" }]);
+    });
+
+    test("it runs before onCall", async () => {
+      const order: string[] = [];
+      answerNote.mockImplementation(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        order.push("answerNote");
+        return NOTE;
+      });
+      onCall = () => {
+        order.push("onCall");
+      };
+      await call(hooked, "whoami");
+      expect(order).toEqual(["answerNote", "onCall"]);
+    });
+  });
+
+  test("it is not asked while the call waits for its approval, only once it is answered", async () => {
+    const params = { name: "delete-page", arguments: { id: "pg_1" } };
+    const first = (await (await ask(hooked, "tools/call", { capabilities: elicitation, params })).json()).result;
+    expect(first.resultType).toBe("input_required");
+    expect(first).not.toHaveProperty("content");
+    expect(answerNote).not.toHaveBeenCalled();
+
+    const declined = (
+      await (
+        await ask(hooked, "tools/call", {
+          capabilities: elicitation,
+          params: {
+            ...params,
+            requestState: first.requestState,
+            inputResponses: { gemi_approval: { action: "decline" } },
+          },
+        })
+      ).json()
+    ).result;
+    expect(declined).toMatchObject({ isError: true });
+    expect(declined.content.at(-1)).toEqual({ type: "text", text: NOTE });
+    expect(answerNote).toHaveBeenCalledTimes(1);
+    expect(answerNote.mock.calls[0][0]).toMatchObject({
+      outcome: "denied",
+      reason: "approval-declined",
+      approvalAsked: true,
+    });
+  });
+
+  test("answerNote works without onCall", async () => {
+    const alone = new App({ kernel: kernelWith({ ...REMOTE, onCall: undefined, answerNote: () => NOTE }) });
+    const { result } = await (
+      await ask(alone, "tools/call", { params: { name: "whoami", arguments: {} } })
+    ).json();
+    expect(result.content.at(-1)).toEqual({ type: "text", text: NOTE });
+  });
+
+  test.each(["onList", "answerNote"])("the boot refuses an %s that is not a function", async (hook) => {
+    await expect(new App({ kernel: kernelWith({ ...REMOTE, [hook]: "log" }) }).waitForBoot()).rejects.toThrow(
+      new RegExp(`${hook} must be a function`),
     );
   });
 });

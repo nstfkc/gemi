@@ -436,7 +436,7 @@ export default {
 - **`allowedOrigins`**: browser origins allowed besides the endpoint's own (a web-based inspector, say). Requests with any other `Origin` get 403. Non-browser clients send none and are not affected.
 - **`rateLimit`**: each credential's budget at the endpoint, default `{ limit: 600, window: 60 }` requests; `false` turns it off.
 - **`server`**: what `initialize` and `server/discover` say about the server, the same `McpServerInfo` an `McpEndpoint` takes: `name` and `version` (default `"gemi"` and `"1.0.0"`), and, only when set, `title`, `description`, `websiteUrl` and `icons` (`[{ src, mimeType?, sizes?, theme? }]`), plus `instructions` for the model. Clients show the title and icon in their connector lists and approval windows, so give it the same ones as the app's `McpEndpoint`. It is one static object (the endpoint is one server per app).
-- **`maxBodyBytes`**, **`nonces`**, **`approvalTimeoutMs`**, **`onCall`** (an audit hook): see below.
+- **`maxBodyBytes`**, **`nonces`**, **`approvalTimeoutMs`**, **`onCall`** (an audit hook), **`onList`** and **`answerNote`** (telling an app about outdated tool lists): see below.
 - **`files`**: how remote callers send files (below).
 - **`feature`**: serves the endpoint only while this [feature](./feature-flags.md) is on (below).
 - **`resources`**: static resources, an MCP Apps UI for route tools (below).
@@ -840,7 +840,41 @@ remote: {
 
 - It is awaited before the answer is sent, and it never changes the answer: a hook that throws is logged and the call is answered as it would have been.
 - A modern client's first call to a `requiresApproval` tool is answered `input_required` and is not reported. The retry carrying the user's answer is the call, and it is reported once. A user who never answers leaves no event.
-- Only `tools/call` is reported. `tools/list`, and a request refused before it reaches a tool (no credential, an unknown method, a rate limit), are not.
+- Only `tools/call` is reported. `tools/list` has [its own hook](#clients-with-an-outdated-tool-list), and a request refused before it reaches a tool (no credential, an unknown method, a rate limit) is not reported.
+
+### Clients with an outdated tool list
+
+Some clients keep the tool list they fetched when the user connected. ChatGPT, for one, keeps names, descriptions, schemas and `_meta` until the user presses "Refresh tools", so after a deploy that changes the tools it goes on calling with the old ones. Two hooks (#1528) let an app notice and say so: `onList` is told which tools a credential was listed, and `answerNote` adds a line to a call's answer.
+
+```ts
+remote: {
+  // ...
+  onList: async ({ credentialId, tools }) => {
+    await McpToolList.upsert({
+      where: { credentialId },
+      create: { credentialId, hash: hashOf(tools) },
+      update: { hash: hashOf(tools) },
+    });
+  },
+  answerNote: async ({ credentialId, scopes }) => {
+    const listed = await McpToolList.findUnique({ where: { credentialId } });
+    if (!listed || listed.hash === currentHash(scopes)) return null;
+    return "This connection's tool list is out of date. Ask the user to press Refresh tools in the connector's settings.";
+  },
+},
+```
+
+`hashOf` and `currentHash` are the app's: hash the fields you care about. gemi keeps no fingerprint of its own. The tools a credential is listed depend on its scopes and on the features they sit behind, so compare with what that credential would be listed now (`registry.descriptors()` and `registry.scopesFor(name)`), not with every declared tool.
+
+**`onList`** is called once per answered `tools/list`, in both protocol eras. Its event has `user`, `via`, `credentialId`, `clientId`, `scopes`, `client` and `req`, as `onCall`'s does, and `tools`: the descriptors the answer lists, in order. It is awaited before the list is sent, so a call that follows at once sees the write. It never changes the answer: a throw is logged and the list is sent.
+
+**`answerNote`** is asked once for each `tools/call` that is answered with a tool result: one that ran, one that failed (gemi's own "Invalid arguments" included, which is what a call made with an old schema often gets) and one that was refused with a result.
+
+- It gets `onCall`'s event without `durationMs`, and runs before `onCall`. The answer waits for it, so keep it quick.
+- A non-empty string is added as one more text item at the end of `content`. The answer's own content, `structuredContent`, `isError` and `_meta` stay as they are. `null`, `undefined` or `""` changes nothing.
+- It is not asked for an `input_required` answer (the call is not over) or for a JSON-RPC error, which has no `content`: a tool the credential cannot see or that no longer exists, say.
+- A throw, or an answer that is not a string, is logged and the answer is sent without a note.
+- The model reads the note. `client` and `arguments` come from the client, so do not copy them into it unchecked.
 
 ### Protocol versions
 
