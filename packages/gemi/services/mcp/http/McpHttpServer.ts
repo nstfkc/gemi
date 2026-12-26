@@ -232,7 +232,9 @@ export type McpCallOutcome = "ok" | "error" | "denied";
  *   (forged, expired, another call's or another credential's).
  * - `approval-replayed`: the approval was already used, or its single use
  *   could not be recorded.
- * - `approval-required`: the registry refused to run it unapproved.
+ * - `approval-required`: it needs an approval it does not have. The registry
+ *   refused to run it, or the tool's `approvalUnavailable` function answered
+ *   it in the route's place (#1526).
  * - `forbidden`: the route answered 401 or 403.
  * - `refused`: the app refused the call (#1486): a param binder threw an
  *   `McpToolError`, or a native tool a `ToolRefusal`. `message` is what the
@@ -281,7 +283,10 @@ export type McpCallEvent = {
    * client.
    */
   refusalReason?: string;
-  /** For `error` and `denied`: what the client was told. */
+  /**
+   * For `error` and `denied`: what the client was told. For a call an
+   * `approvalUnavailable` function answered (#1526), that it did, not the answer.
+   */
   message?: string;
   /** The HTTP status the tool's route answered, when it answered an error. */
   status?: number;
@@ -776,7 +781,7 @@ export class McpHttpServer {
     return {
       resultType: "complete",
       ...result,
-      _meta: { [META_SERVER_INFO]: this.serverInfo },
+      _meta: { ...(isObject(result._meta) ? result._meta : {}), [META_SERVER_INFO]: this.serverInfo },
     };
   }
 
@@ -1047,14 +1052,24 @@ export class McpHttpServer {
       return this.toolResult(call, { content: [{ type: "text", text }], isError: true });
     }
 
+    audit.outcome = "ok";
+    return this.answered(call, tool, value, { images });
+  }
+
+  /** A tool's answer as the client is sent it: its text, and `structuredContent` when the tool has an output schema. */
+  private answered(
+    call: Call,
+    tool: McpToolDescriptor,
+    value: unknown,
+    { images = [], _meta }: { images?: McpImageContent[]; _meta?: Record<string, unknown> } = {},
+  ) {
     const text = typeof value === "string" ? value : JSON.stringify(value ?? null);
     const structured =
       tool.outputSchema && (call.era.modern || isObject(value)) ? { structuredContent: value } : {};
     // The images a native tool showed follow its text (#1293). A tool that
     // answers nothing but images is answered with them alone.
     const content = [...(images.length > 0 && value === null ? [] : [{ type: "text", text }]), ...images];
-    audit.outcome = "ok";
-    return this.toolResult(call, { content, ...structured, isError: false });
+    return this.toolResult(call, { content, ...structured, isError: false, ...(_meta && Object.keys(_meta).length > 0 ? { _meta } : {}) });
   }
 
   private toolResult(call: Call, result: Record<string, unknown>) {
@@ -1074,8 +1089,10 @@ export class McpHttpServer {
    *
    * A client that cannot ask is refused: the call does not run unapproved,
    * unless the tool says `approvalUnavailable: "run"` (#1515). That one runs
-   * without its question being written (#1517). A refusing tool's is written
-   * first, because a `null` message lets the call run on any client.
+   * without its question being written (#1517), and a tool whose
+   * `approvalUnavailable` is a function is decided by it, also before any
+   * question is written (#1526). A refusing tool's is written first, because a
+   * `null` message lets the call run on any client.
    */
   private async approval(
     call: Call,
@@ -1084,6 +1101,17 @@ export class McpHttpServer {
     deny: (reason: McpCallDenial, message: string) => void,
     audit: CallAudit,
   ): Promise<{ kind: "approved" } | { kind: "skipped" } | { kind: "answer"; result: unknown }> {
+    // The app's own code that decides or words the approval threw: the call
+    // is refused, and only the log says why.
+    const unprepared = (text: string, error: unknown) => {
+      audit.outcome = "error";
+      audit.message = text;
+      audit.error = error;
+      return {
+        kind: "answer" as const,
+        result: this.toolResult(call, { content: [{ type: "text", text }], isError: true }),
+      };
+    };
     // The app's own question (#1509), written only when the user is about to
     // be asked it. One it could not write refuses the call: asking a question
     // the app did not write would not be the approval it asked for.
@@ -1102,14 +1130,10 @@ export class McpHttpServer {
           `[gemi/mcp] The approval message of "${tool.name}" could not be written:`,
           error,
         );
-        const text = `"${tool.name}" needs the user's approval, and the question could not be prepared. It did not run.`;
-        audit.outcome = "error";
-        audit.message = text;
-        audit.error = error;
-        return {
-          kind: "answer",
-          result: this.toolResult(call, { content: [{ type: "text", text }], isError: true }),
-        };
+        return unprepared(
+          `"${tool.name}" needs the user's approval, and the question could not be prepared. It did not run.`,
+          error,
+        );
       }
     };
     const declined = (why: string, reason: McpCallDenial = "approval-declined") => {
@@ -1124,7 +1148,39 @@ export class McpHttpServer {
       return error;
     };
 
-    const runsUnasked = this.registry.approvalFallback(tool.name) === "run";
+    // The client cannot be asked: what the tool says happens then, or `null`
+    // to refuse the call (once its message had a chance to say `null`).
+    const unasked = async (): Promise<
+      { kind: "skipped" } | { kind: "answer"; result: unknown } | null
+    > => {
+      const fallback = this.registry.approvalFallback(tool.name);
+      if (fallback === "refuse") return null;
+      if (fallback === "run") return { kind: "skipped" };
+      try {
+        const answer = await this.registry.answerUnasked(call.caller, tool.name, args);
+        if (answer === "run") return { kind: "skipped" };
+        // Built before the audit is written, so an answer that cannot be
+        // serialised is refused like any other failure of the app's.
+        const result = this.answered(call, tool, answer.result, { _meta: answer._meta });
+        JSON.stringify(result);
+        deny(
+          "approval-required",
+          `"${tool.name}" needs the user's approval. Its approvalUnavailable answered the call, and it did not run.`,
+        );
+        return { kind: "answer", result };
+      } catch (error) {
+        if (isMcpRefusal(error)) {
+          const { message, reason } = error as McpToolError;
+          if (reason !== undefined) audit.refusalReason = reason;
+          return declined(message, "refused");
+        }
+        console.error(`[gemi/mcp] The approvalUnavailable of "${tool.name}" failed:`, error);
+        return unprepared(
+          `"${tool.name}" needs the user's approval, and this client cannot be asked for it. It did not run.`,
+          error,
+        );
+      }
+    };
 
     if (call.era.modern) {
       const meta = isObject(call.params._meta) ? call.params._meta : {};
@@ -1152,7 +1208,10 @@ export class McpHttpServer {
           : declined(`The user did not approve "${tool.name}", and it did not run.`);
       }
       const canAsk = supportsFormElicitation(capabilities.elicitation);
-      if (!canAsk && runsUnasked) return { kind: "skipped" };
+      if (!canAsk) {
+        const decision = await unasked();
+        if (decision) return decision;
+      }
       const asked = await ask();
       if (asked.kind === "answer") return asked;
       if (asked.kind === "skip") return { kind: "skipped" };
@@ -1189,7 +1248,10 @@ export class McpHttpServer {
 
     const era = call.era as Extract<Call["era"], { modern: false }>;
     const canAsk = Boolean(era.session.e && call.stream);
-    if (!canAsk && runsUnasked) return { kind: "skipped" };
+    if (!canAsk) {
+      const decision = await unasked();
+      if (decision) return decision;
+    }
     const asked = await ask();
     if (asked.kind === "answer") return asked;
     if (asked.kind === "skip") return { kind: "skipped" };

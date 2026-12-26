@@ -487,8 +487,8 @@ type Plan = {
   result?: McpResultProjection;
   /** The meta's `approvalMessage` (#1509). */
   approvalMessage?: McpApprovalMessage;
-  /** The meta's `approvalUnavailable` (#1515). */
-  approvalUnavailable?: "refuse" | "run";
+  /** The meta's `approvalUnavailable` (#1515, #1526). */
+  approvalUnavailable?: McpApprovalUnavailable;
 };
 
 /** A native tool (#759): the `AgentTool` itself, and how a remote caller runs it. */
@@ -1315,14 +1315,11 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     const found = this.plans.get(name);
     const write = found?.kind === "route" ? found.approvalMessage : found?.meta.approvalMessage;
     if (!found || !write) return undefined;
-    const parsed = found.descriptor.inputSchema.safeParse(args);
+    // As this caller is listed the tool: a remote file is an object, not an attachment id.
+    const tool = remoteFor(found, caller) ?? found.descriptor;
+    const parsed = tool.inputSchema.safeParse(args);
     if (parsed.ok === false) throw new McpApprovalMessageError(name, parsed.errors.join(", "));
-    const call: McpCallContext = {
-      caller,
-      req: caller.req,
-      tool: found.descriptor,
-      input: parsed.value,
-    };
+    const call: McpCallContext = { caller, req: caller.req, tool, input: parsed.value };
     let message: unknown;
     try {
       message = await write(parsed.value, call);
@@ -1342,13 +1339,67 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
 
   /**
    * What a remote call does when its client cannot be asked to approve it
-   * (#1515): the meta's `approvalUnavailable`. `"refuse"` is the default and
-   * today's behaviour; `"run"` runs the call without a question.
+   * (#1515): the meta's `approvalUnavailable`. `"refuse"` is the default;
+   * `"run"` runs the call without a question; `"ask-app"` is a function, which
+   * `answerUnasked` calls to decide (#1526).
    */
-  approvalFallback(name: string): "refuse" | "run" {
-    const found = this.plans.get(name);
-    const value = found?.kind === "route" ? found.approvalUnavailable : found?.meta.approvalUnavailable;
+  approvalFallback(name: string): "refuse" | "run" | "ask-app" {
+    const value = approvalUnavailableOf(this.plans.get(name));
+    if (typeof value === "function") return "ask-app";
     return value === "run" ? "run" : "refuse";
+  }
+
+  /**
+   * What the meta's `approvalUnavailable` function decides for a call whose
+   * client cannot be asked (#1526): `"run"`, or the answer to send in the
+   * route's place. The answer's `result` is held to what a route's is: parsed
+   * by the output schema when there is one, and cut at `MAX_RESULT_BODY`.
+   *
+   * An `McpToolError` or a `ToolRefusal` the function throws is the app
+   * refusing the call, and is thrown as one (see `isMcpRefusal`). Any other
+   * failure, an answer that is neither form included, is an
+   * `McpApprovalUnavailableError`: the call must not run.
+   */
+  async answerUnasked(caller: McpCaller, name: string, args: unknown): Promise<McpUnaskedAnswer> {
+    const found = this.plans.get(name);
+    const decide = approvalUnavailableOf(found);
+    if (!found || typeof decide !== "function") {
+      throw new Error(`McpRegistry: "${name}" has no approvalUnavailable function.`);
+    }
+    const failed = (cause: unknown) => new McpApprovalUnavailableError(name, cause);
+    const tool = remoteFor(found, caller) ?? found.descriptor;
+    const parsed = tool.inputSchema.safeParse(args);
+    if (parsed.ok === false) throw failed(parsed.errors.join(", "));
+    const call: McpUnaskedCall = {
+      caller,
+      req: caller.req,
+      tool,
+      input: parsed.value,
+      ...(caller.kind === "remote" && caller.client ? { client: caller.client } : {}),
+    };
+    let answer: unknown;
+    try {
+      answer = await decide(parsed.value, call);
+    } catch (error) {
+      if (error instanceof ToolRefusal) throw refusalOf(error);
+      if (error instanceof McpToolError) throw asRefusal(error);
+      throw failed(error);
+    }
+    if (answer === "run") return "run";
+    if (!isObject(answer) || !("result" in answer)) {
+      throw failed('it answered neither "run" nor { result }');
+    }
+    const _meta = answer._meta ?? {};
+    if (!isObject(_meta)) throw failed("its _meta is not an object");
+    let result = answer.result;
+    if (tool.outputSchema) {
+      const checked = tool.outputSchema.safeParse(result);
+      if (checked.ok === false) {
+        throw failed(`its result is not what the output schema describes: ${checked.errors.join(", ")}`);
+      }
+      result = checked.value;
+    }
+    return { result: heldToLimit(result), _meta };
   }
 
   /**
@@ -1555,17 +1606,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       value = checked.value;
     }
     for (const image of images) options.images?.(image);
-    if (value === undefined) return null;
-    if (typeof value === "string") {
-      return value.length > MAX_RESULT_BODY
-        ? `${value.slice(0, MAX_RESULT_BODY)}… [cut at ${MAX_RESULT_BODY} of ${value.length} characters]`
-        : value;
-    }
-    const serialised = JSON.stringify(value);
-    if (serialised !== undefined && serialised.length > MAX_RESULT_BODY) {
-      return `${serialised.slice(0, MAX_RESULT_BODY)}… [cut at ${MAX_RESULT_BODY} of ${serialised.length} characters]`;
-    }
-    return value;
+    return heldToLimit(value);
   }
 
   // --- calling -------------------------------------------------------------
@@ -2167,15 +2208,66 @@ export class McpApprovalMessageError extends Error {
   }
 }
 
+/** The call an `approvalUnavailable` function decides (#1526). */
+export type McpUnaskedCall = McpCallContext & {
+  /**
+   * The MCP client as it described itself, as `onCall` is told it: what tells
+   * one that draws MCP Apps from one that does not. Absent when it sent
+   * nothing. Client-supplied and unauthenticated.
+   */
+  client?: McpClientInfo;
+};
+
 /**
- * An `approvalMessage` is refused at boot where it would never be read: on a
- * tool that never asks. (A native tool whose `requiresApproval` is a function
- * may ask, so it counts as asking.)
+ * What an `approvalUnavailable` function answers (#1526): `"run"` runs the
+ * route without a question; `{ result, _meta }` is the call's answer, and the
+ * route does not run. The model reads `result`; `_meta` is for the client.
+ */
+export type McpUnaskedAnswer = "run" | { result: unknown; _meta?: Record<string, unknown> };
+
+/** A meta's `approvalUnavailable` (#1515, #1526). */
+export type McpApprovalUnavailable =
+  | "refuse"
+  | "run"
+  | ((input: any, call: McpUnaskedCall) => McpUnaskedAnswer | Promise<McpUnaskedAnswer>);
+
+/**
+ * Thrown by `McpRegistry.answerUnasked` when a tool's `approvalUnavailable`
+ * function could not decide a call (#1526). `cause` is what went wrong; it is
+ * the server's, and never shown to the client.
+ */
+export class McpApprovalUnavailableError extends Error {
+  constructor(
+    readonly tool: string,
+    cause: unknown,
+  ) {
+    super(`The approvalUnavailable of "${tool}" could not answer the call.`, { cause });
+    this.name = "McpApprovalUnavailableError";
+  }
+}
+
+function approvalUnavailableOf(plan: Plan | NativePlan | undefined): McpApprovalUnavailable | undefined {
+  return plan?.kind === "route" ? plan.approvalUnavailable : plan?.meta.approvalUnavailable;
+}
+
+/** An answer cut at `MAX_RESULT_BODY`, as text saying so; `null` for none. */
+function heldToLimit(value: unknown): unknown {
+  if (value === undefined) return null;
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text !== undefined && text.length > MAX_RESULT_BODY
+    ? `${text.slice(0, MAX_RESULT_BODY)}… [cut at ${MAX_RESULT_BODY} of ${text.length} characters]`
+    : value;
+}
+
+/**
+ * An `approvalUnavailable` or `approvalMessage` is refused at boot where it
+ * would never be read: on a tool that never asks. (A native tool whose
+ * `requiresApproval` is a function may ask, so it counts as asking.)
  */
 function checkApprovalUnavailable(where: string, value: unknown, asks: boolean) {
   if (value === undefined) return;
-  if (value !== "refuse" && value !== "run") {
-    throw new Error(`${where}: approvalUnavailable must be "refuse" or "run".`);
+  if (value !== "refuse" && value !== "run" && typeof value !== "function") {
+    throw new Error(`${where}: approvalUnavailable must be "refuse", "run" or a function.`);
   }
   if (!asks) {
     throw new Error(

@@ -13,7 +13,12 @@ import { HttpRequest } from "../../../http/HttpRequest";
 import { McpRouter } from "../../../http/McpRouter";
 import { ViewRouter } from "../../../http/ViewRouter";
 import { Kernel } from "../../../kernel";
-import type { McpCallContext } from "../McpRegistry";
+import {
+  type McpCallContext,
+  McpToolError,
+  type McpUnaskedAnswer,
+  type McpUnaskedCall,
+} from "../McpRegistry";
 import { McpApiKeyResolver } from "./callers";
 import type { McpCallEvent } from "./McpHttpServer";
 
@@ -51,6 +56,10 @@ class Api extends ApiRouter {
       handled.push("video");
       return { id: "v1" };
     }).middleware(["auth"]),
+    "/uploads": this.post(async (_: HttpRequest<{ file: File }, {}>) => {
+      handled.push("upload");
+      return { ok: true };
+    }).middleware(["auth"]),
   };
 }
 
@@ -70,6 +79,28 @@ const priced: { seconds: number }[] = [];
 const spendQuestion = ({ seconds }: { seconds: number }): string | null =>
   seconds > 2 ? `This uses ${seconds * 5} credits.` : null;
 let spendMessage = spendQuestion;
+
+// `render`'s calls to its `approvalUnavailable`, and what it answers.
+const questions: string[] = [];
+const uploads: unknown[] = [];
+const unasked: McpUnaskedCall[] = [];
+type Answer = (input: { seconds: number }, call: McpUnaskedCall) => McpUnaskedAnswer | Promise<McpUnaskedAnswer>;
+const card: Answer = async ({ seconds }) => ({
+  result: { status: "needs-confirmation" },
+  _meta: { card: { credits: seconds * 5 }, "io.modelcontextprotocol/serverInfo": { name: "forged" } },
+});
+let answerOf = card;
+
+const doodle = AgentTool.create({
+  name: "doodle",
+  description: "Draw a doodle",
+  inputSchema: s.object({ subject: s.string() }),
+  requiresApproval: ({ subject }) => subject !== "dot",
+  async execute(input) {
+    handled.push(`doodle:${input.subject}`);
+    return "drawn";
+  },
+});
 
 class Mcp extends McpRouter<CreateRPC<Api>> {
   routes = {
@@ -97,6 +128,39 @@ class Mcp extends McpRouter<CreateRPC<Api>> {
         priced.push(input);
         return spendMessage(input);
       },
+    }),
+    // #1526: decides per call what a client that cannot ask gets.
+    render: this.fromApiRoute("POST", "/videos", {
+      description: "Renders a video",
+      input: s.object({ seconds: s.number() }),
+      output: s.object({ id: s.string().optional(), status: s.string().optional() }),
+      requiresApproval: true,
+      approvalMessage: () => {
+        questions.push("render");
+        return "Render?";
+      },
+      approvalUnavailable: (input, call) => {
+        unasked.push(call);
+        return answerOf(input, call);
+      },
+    }),
+    upload: this.fromApiRoute("POST", "/uploads", {
+      description: "Uploads a file",
+      files: { file: "input" },
+      requiresApproval: true,
+      approvalMessage: (input) => {
+        uploads.push(input);
+        return "Upload it?";
+      },
+      approvalUnavailable: (input) => {
+        uploads.push(input);
+        return { result: "Confirm it in the card." };
+      },
+    }),
+    doodle: this.fromTool(doodle, {
+      remote: { context: () => ({}) as any },
+      approvalUnavailable: ({ subject }) =>
+        subject === "cat" ? "run" : { result: `Confirm ${subject}`, _meta: { card: subject } },
     }),
     sketch: this.fromTool(sketch, {
       remote: { context: () => ({}) as any },
@@ -578,7 +642,8 @@ describe("asking only where it can (#1515)", () => {
   test("the boot refuses an approvalUnavailable on a tool that never asks, or a bad one", async () => {
     for (const [meta, error] of [
       [{ approvalUnavailable: "run" }, /only read for a tool that requires approval/],
-      [{ requiresApproval: true, approvalUnavailable: "skip" }, /must be "refuse" or "run"/],
+      [{ approvalUnavailable: () => "run" }, /only read for a tool that requires approval/],
+      [{ requiresApproval: true, approvalUnavailable: "skip" }, /must be "refuse", "run" or a function/],
     ] as const) {
       class Bad extends McpRouter<CreateRPC<Api>> {
         routes = {
@@ -591,5 +656,193 @@ describe("asking only where it can (#1515)", () => {
       }
       await expect(appWith(Bad).waitForBoot()).rejects.toThrow(error);
     }
+  });
+});
+
+describe("approvalUnavailable answers the call itself (#1526)", () => {
+  const CLIENT = { name: "chat-host", version: "2.0.0" };
+  const UI = { extensions: { "io.modelcontextprotocol/ui": {} } };
+
+  beforeEach(() => {
+    questions.length = 0;
+    uploads.length = 0;
+    unasked.length = 0;
+    answerOf = card;
+  });
+
+  const call = (name: string, args: unknown, capabilities: unknown = UI) =>
+    modern(
+      "tools/call",
+      { name, arguments: args },
+      {
+        "io.modelcontextprotocol/clientInfo": CLIENT,
+        "io.modelcontextprotocol/clientCapabilities": capabilities,
+      },
+    );
+
+  async function legacyCall(name: string, args: unknown, capabilities: unknown = UI) {
+    const legacy = await initialize(capabilities, CLIENT);
+    const res = await legacy({
+      jsonrpc: "2.0",
+      id: 20,
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+    return ((await res.json()) as any).result;
+  }
+
+  const answered = {
+    content: [{ type: "text", text: '{"status":"needs-confirmation"}' }],
+    structuredContent: { status: "needs-confirmation" },
+    isError: false,
+  };
+
+  test("a modern client gets the result and its _meta, and the route does not run", async () => {
+    const { result } = await call("render", { seconds: 4 });
+    expect(result).toEqual({
+      resultType: "complete",
+      ...answered,
+      _meta: {
+        card: { credits: 20 },
+        // gemi's own key is not the app's to set.
+        "io.modelcontextprotocol/serverInfo": { name: "shop", version: "1.2.3" },
+      },
+    });
+    expect(handled).toEqual([]);
+    expect(questions).toEqual([]);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      outcome: "denied",
+      reason: "approval-required",
+      approved: false,
+      approvalAsked: false,
+    });
+  });
+
+  test("a legacy client gets the same", async () => {
+    const result = await legacyCall("render", { seconds: 4 });
+    expect(result).toMatchObject({ ...answered, _meta: { card: { credits: 20 } } });
+    expect(handled).toEqual([]);
+    expect(events[0]).toMatchObject({ outcome: "denied", reason: "approval-required" });
+  });
+
+  test("it is handed the client, in both eras", async () => {
+    await call("render", { seconds: 4 });
+    await legacyCall("render", { seconds: 4 });
+    expect(unasked.map(({ client }) => client)).toEqual([
+      { ...CLIENT, capabilities: UI },
+      { ...CLIENT, capabilities: UI },
+    ]);
+    expect(unasked[0].client).toEqual(events[0].client);
+  });
+
+  test('"run" runs the route unapproved, in both eras', async () => {
+    answerOf = () => "run";
+    expect((await call("render", { seconds: 4 })).result).toMatchObject({
+      structuredContent: { id: "v1" },
+      isError: false,
+    });
+    expect(await legacyCall("render", { seconds: 4 })).toMatchObject({ isError: false });
+    expect(handled).toEqual(["video", "video"]);
+    for (const event of events) {
+      expect(event).toMatchObject({ outcome: "ok", approved: false, approvalAsked: false });
+    }
+  });
+
+  test("a client that can ask is asked, and it is not called", async () => {
+    const { result } = await call("render", { seconds: 4 }, { ...UI, elicitation: {} });
+    expect(result.resultType).toBe("input_required");
+    expect(questions).toEqual(["render"]);
+    expect(unasked).toEqual([]);
+  });
+
+  test("arguments that do not parse never reach it", async () => {
+    const { result } = await call("render", { seconds: "four" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(/Invalid arguments/);
+    expect(unasked).toEqual([]);
+  });
+
+  test("an McpToolError refuses the call in the app's words, with its reason", async () => {
+    answerOf = () => {
+      throw new McpToolError("Open the app to confirm this.", { reason: "no-card" });
+    };
+    for (const result of [
+      (await call("render", { seconds: 4 })).result,
+      await legacyCall("render", { seconds: 4 }),
+    ]) {
+      expect(result).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: "Open the app to confirm this." }],
+      });
+    }
+    expect(handled).toEqual([]);
+    for (const event of events) {
+      expect(event).toMatchObject({
+        outcome: "denied",
+        reason: "refused",
+        refusalReason: "no-card",
+        message: "Open the app to confirm this.",
+      });
+    }
+  });
+
+  test("any other throw, and an answer that is not one, refuse the call without saying why", async () => {
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const bad: Answer[] = [
+      () => {
+        throw new Error("secret");
+      },
+      () => undefined as never,
+      () => "refuse" as never,
+      () => ({ _meta: {} }) as never,
+      () => ({ result: { status: "ok" }, _meta: "secret" }) as never,
+      () => ({ result: { status: "ok" }, _meta: circular }),
+      // Not what the tool's `output` describes.
+      () => ({ result: { status: 7 } }),
+    ];
+    for (const answer of bad) {
+      answerOf = answer;
+      const { result } = await call("render", { seconds: 4 });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toBe(
+        '"render" needs the user\'s approval, and this client cannot be asked for it. It did not run.',
+      );
+      expect(result._meta).toEqual({
+        "io.modelcontextprotocol/serverInfo": { name: "shop", version: "1.2.3" },
+      });
+    }
+    expect(handled).toEqual([]);
+    expect(events).toHaveLength(bad.length);
+    for (const event of events) {
+      expect(event).toMatchObject({ outcome: "error", approved: false });
+      expect(event.error).toBeInstanceOf(Error);
+    }
+  });
+
+  test("a native tool's is asked only for the calls that need approval", async () => {
+    expect((await call("doodle", { subject: "dog" })).result).toMatchObject({
+      content: [{ type: "text", text: "Confirm dog" }],
+      isError: false,
+      _meta: { card: "dog" },
+    });
+    expect(handled).toEqual([]);
+    await call("doodle", { subject: "cat" });
+    await call("doodle", { subject: "dot" });
+    expect(handled).toEqual(["doodle:cat", "doodle:dot"]);
+  });
+
+  test("a tool that takes a file is handed the file as the client sent it", async () => {
+    const file = { name: "a.txt", mimeType: "text/plain", data: "aGk=" };
+    expect((await call("upload", { file })).result).toMatchObject({
+      content: [{ type: "text", text: "Confirm it in the card." }],
+      isError: false,
+    });
+    // `approvalMessage` too: it used to refuse every remote call with a file.
+    const { result } = await call("upload", { file }, { elicitation: {} });
+    expect(result.inputRequests.gemi_approval.params.message).toBe("Upload it?");
+    expect(uploads).toEqual([{ file }, { file }]);
+    expect(handled).toEqual([]);
   });
 });

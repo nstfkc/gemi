@@ -690,6 +690,36 @@ It runs only when the user is about to be asked (not for the retry that carries 
 
 A client that cannot ask (a modern one whose request declares no `elicitation`, a legacy one that did not at `initialize`) is refused by default. A tool that should ask where it can, and still work on a host that cannot, sets `approvalUnavailable: "run"` (#1515, `"refuse"` is the default): the call then runs without a question. `onCall` tells the cases apart: such a call, and one whose message answered `null`, are `outcome: "ok"` with `approved: false` and `approvalAsked: false`; a call the user answered has `approvalAsked: true`. With `"run"`, `approvalMessage` is not called for a client that cannot ask, so a slow or failing one does not hold up a call nobody is asked about (#1517). Everywhere else an `approvalMessage` that throws refuses the call. With `"refuse"` it is still called for such a client, because an answer of `null` lets the call run. An in-process agent does not read it: its approvals are the chat's. A native tool whose `requiresApproval` is a function is asked only when the function answers `true` for the call; answered `false`, it runs without a question, for any client ([AI Tool Approvals](./ai-tool-approvals.md)).
 
+#### Answering a call nobody can be asked about
+
+A client that cannot elicit may still have a way to ask: one with MCP Apps can draw a card from the tool's result. `approvalUnavailable` may be a function (#1526) that decides per call, called only when the client cannot be asked and once the arguments have parsed. It gets the parsed input and the call, whose `client` is what the client declared about itself (`name`, `version`, `capabilities`, as `onCall` gets it):
+
+```ts
+"make-video": this.fromApiRoute("POST", "/videos", {
+  description: "Makes a video",
+  input: s.object({ model: s.string(), seconds: s.number() }),
+  _meta: { ui: { resourceUri: "ui://shop/confirm.html" } },
+  requiresApproval: true,
+  approvalMessage: ({ model, seconds }) => `This uses ${creditsFor(model, seconds)} credits.`,
+  approvalUnavailable: ({ model, seconds }, { client }) => {
+    const extensions = client?.capabilities.extensions as Record<string, unknown> | undefined;
+    if (!extensions?.["io.modelcontextprotocol/ui"]) return "run";
+    return {
+      result: { status: "needs-confirmation" },
+      _meta: { quote: { credits: creditsFor(model, seconds) } },
+    };
+  },
+}),
+```
+
+- **`"run"`** runs the route without a question, as the string does.
+- **`{ result, _meta? }`** is the call's answer, and the route does not run. `result` is sent as a route's is (text, and `structuredContent` when the tool has an `output`, which it must then match), with `isError: false`. `_meta` goes to the client beside it, for what the model should not be given; gemi's own `serverInfo` key wins over one in it. `onCall` reports `outcome: "denied"`, `reason: "approval-required"`.
+- **A throw refuses the call.** An `McpToolError` (or a `ToolRefusal`) reaches the model with its message, and `onCall` with its `reason` as `refusalReason` (`denied`, `refused`). That is how the function refuses a client it has no other way to ask. Any other throw, an answer of another shape, or a `result` the tool's `output` does not describe is logged, the client is told only that the call did not run, and `onCall` reports `outcome: "error"`.
+- `approvalMessage` is not called for such a client, so a call that needs no question is the function's to answer `"run"` for.
+- The confirmation is then the app's. If the card confirms by calling another tool, make sure the model cannot call that tool on its own, or it can approve for the user.
+
+#### Remembering approvals
+
 The one-time approvals are remembered in `nonces`, in this process by default. With more than one instance, pass a shared store: `RedisNonceStore` from `gemi/ai`, or, without Redis, one on your database. `mcpOAuthStore.nonces()` keeps them in the OAuth store's `McpOAuthUse` table; `new PrismaNonceStore(model, { prefix })` from `gemi/ai` keeps them in any model with `key String @id` and `expiresAt DateTime`. Both spend a nonce by inserting it as the primary key, so two instances handed the same approval cannot both run it. Delete expired rows from time to time (`mcpOAuthStore.prune()`, or `nonces.prune()`).
 
 ```ts
@@ -799,7 +829,7 @@ remote: {
 | `user`, `via`, `credentialId`, `clientId`, `scopes` | Who called, from the resolver's principal. `credentialId` is the OAuth grant (one user's consent to one client) or the API key's id, never the secret. `clientId` is `null` for an API key. |
 | `tool`, `arguments` | The tool's name and the arguments as the client sent them, file data included. Keep only what you need. |
 | `outcome` | `ok`, `error` (invalid arguments, a `McpToolError`, a route that answered 4xx or 5xx, a timeout, a crash) or `denied`. |
-| `reason` | For `denied`: `unknown-tool` (out of the credential's scopes, behind a feature that is off, or not there), `approval-declined`, `approval-unavailable` (the client cannot ask), `approval-invalid`, `approval-replayed`, `approval-required`, `forbidden` (the route answered 401 or 403), or `refused` (the app refused the call: a param binder threw an `McpToolError`, or a native tool a `ToolRefusal`; see [above](#a-param-binder-that-refuses-the-call)). |
+| `reason` | For `denied`: `unknown-tool` (out of the credential's scopes, behind a feature that is off, or not there), `approval-declined`, `approval-unavailable` (the client cannot ask), `approval-invalid`, `approval-replayed`, `approval-required` (it needs an approval it does not have; also a call an `approvalUnavailable` function [answered itself](#answering-a-call-nobody-can-be-asked-about)), `forbidden` (the route answered 401 or 403), or `refused` (the app refused the call: a param binder threw an `McpToolError`, or a native tool a `ToolRefusal`; see [above](#a-param-binder-that-refuses-the-call)). |
 | `refusalReason` | For `refused`: the `McpToolError`'s `reason`, or the `ToolRefusal`'s `code`, when there is one. Never sent to the client. |
 | `message`, `status`, `error` | What the client was told, the route's error status, and, for an unexpected failure, what was thrown (logged; the client is only told the tool failed). |
 | `approved` | Whether the user approved this call. |

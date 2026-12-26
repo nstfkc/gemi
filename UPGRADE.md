@@ -1,5 +1,11 @@
 # Unreleased
 
+## Remote MCP: `approvalUnavailable` can answer the call itself (#1526)
+
+New, nothing changes for existing tools. `approvalUnavailable` on a `fromApiRoute` or `fromTool` meta also takes a function of the parsed input and the call (with `client`, what the client declared), called when the client cannot be asked. It answers `"run"`, or `{ result, _meta? }` to answer the call without running the route: a client with MCP Apps can then ask its user with a card. A throw refuses the call; an `McpToolError` reaches the model. `onCall` reports an answered call as `denied`, `approval-required`. See [Answering a call nobody can be asked about](docs/mcp.md#answering-a-call-nobody-can-be-asked-about).
+
+Fixed: a tool with `approvalMessage` and an `"input"` file refused every remote call, because the file was checked as a local attachment id. The function is now handed the file object the client sent.
+
 ## Remote MCP: no approval question is written where nobody can be asked (#1517)
 
 A `requiresApproval` tool with `approvalUnavailable: "run"` no longer calls its `approvalMessage` for a client that cannot ask: the call runs at once, and a message that throws no longer refuses it. Nothing else changes. If the function did more than write the question, move that to the tool's handler or `onCall`.
