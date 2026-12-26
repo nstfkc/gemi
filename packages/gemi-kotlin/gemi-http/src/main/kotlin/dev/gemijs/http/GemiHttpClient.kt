@@ -25,8 +25,14 @@ public class GemiHttpClient(baseUrl: String, okHttp: OkHttpClient = defaultClien
     .followRedirects(false)
     .build()
   private val base = baseUrl.toHttpUrl()
-  private val json = Json { ignoreUnknownKeys = true }
 
+  /** Decodes replies. Encode request bodies with it too, so its settings apply both ways. */
+  public val json: Json = Json { ignoreUnknownKeys = true }
+
+  /**
+   * Without a [body], POST, PUT and PATCH send an empty one, which OkHttp requires.
+   * GET and HEAD cannot carry a body: passing one throws [IllegalArgumentException].
+   */
   public suspend fun <Output, Failure> send(
     method: String, segments: List<String>, body: String? = null,
     output: DeserializationStrategy<Output>, rejection: DeserializationStrategy<Failure>,
@@ -38,8 +44,10 @@ public class GemiHttpClient(baseUrl: String, okHttp: OkHttpClient = defaultClien
         addPathSegment(segment)
       }
     }.build()
+    val payload = body?.toRequestBody("application/json".toMediaType())
+      ?: if (method in bodyMethods) ByteArray(0).toRequestBody() else null
     val request = Request.Builder().url(url)
-      .method(method, body?.toRequestBody("application/json".toMediaType()))
+      .method(method, payload)
       .build()
     val (code, data) = client.newCall(request).readResponse()
     if (code in 200..299) return json.decodeFromString(output, data)
@@ -59,6 +67,7 @@ public class GemiHttpClient(baseUrl: String, okHttp: OkHttpClient = defaultClien
 
   private companion object {
     val defaultClient = OkHttpClient()
+    val bodyMethods = setOf("POST", "PUT", "PATCH")
   }
 }
 

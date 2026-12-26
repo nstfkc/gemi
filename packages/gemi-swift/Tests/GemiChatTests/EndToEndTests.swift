@@ -50,12 +50,21 @@ struct EndToEndTests {
 
   @Test func transportUsesTheRequestedMethod() async throws {
     let client = GemiHTTPClient(baseURL: server!.appendingPathComponent("api"))
-    do {
-      _ = try await client.send(method: "GET", segments: ["notes", "42"],
-                                response: PATCHNotesIdResponse.self, rejection: PATCHNotesIdError.self)
-      Issue.record("The notes item route only accepts PATCH")
-    } catch let error as GemiHTTPStatusError {
-      #expect(error.status == 405)
+    for method in ["GET", "POST"] {
+      do {
+        _ = try await client.send(method: method, segments: ["notes", "42"],
+                                  response: PATCHNotesIdResponse.self, rejection: PATCHNotesIdError.self)
+        Issue.record("The notes item route only accepts PATCH")
+      } catch let error as GemiHTTPStatusError {
+        #expect(error.httpStatus == 405)
+      }
+    }
+    for method in ["GET", "HEAD"] {
+      let refused = await #expect(throws: URLError.self) {
+        try await client.send(method: method, segments: ["notes", "42"], body: PATCHNotesIdInput(title: "Milk"),
+                              response: PATCHNotesIdResponse.self, rejection: PATCHNotesIdError.self)
+      }
+      #expect(refused?.localizedDescription == "\(method) must not have a body")
     }
   }
 
@@ -70,10 +79,13 @@ struct EndToEndTests {
       _ = try await client.patchNotesById(id: "42", body: .init(title: ""))
       Issue.record("Expected an empty title to be rejected")
     } catch let refusal as any GemiHTTPError {
-      #expect(refusal.status == 422)
+      #expect(refusal.httpStatus == 422)
       let rejected = try #require(refusal as? PATCHNotesIdError)
       #expect(rejected.kind == .emptyTitle)
-      #expect(rejected.status == ._422)
+      // No type context: `status` is only the generated enum.
+      let status = rejected.status
+      #expect(status == ._422)
+      #expect(rejected.httpStatus == 422)
     }
     for (prefix, status, body) in [
       ("api/missing", 404, #"{"error":{"kind":"not_found","message":"Not found","status":404}}"#),
@@ -85,7 +97,7 @@ struct EndToEndTests {
         _ = try await other.patchNotesById(id: "42", body: .init(title: "Milk"))
         Issue.record("Expected HTTP \(status)")
       } catch let refusal as any GemiHTTPError {
-        #expect(refusal.status == status)
+        #expect(refusal.httpStatus == status)
         let unknown = try #require(refusal as? GemiHTTPStatusError)
         #expect(unknown.body == Data(body.utf8))
       }

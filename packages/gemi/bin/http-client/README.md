@@ -79,10 +79,11 @@ target stays internal while the public API for #1280 is being designed.
 
 Both clients default to cookie-free sessions. To supply cookies or customize
 networking, inject a configured URLSession or OkHttpClient. Swift callers can
-catch `GemiHTTPError` and Kotlin callers can catch `GemiHttpException` to read
-the HTTP status of any server refusal. Kotlin transport failures use `IOException`.
+catch `GemiHTTPError` and read `httpStatus`, and Kotlin callers can catch
+`GemiHttpException` and read `status`, for any server refusal. Kotlin transport failures use `IOException`.
 The generated method supplies the verb and path to each platform's `send`
-transport. Only the PATCH route shape above is selectable by the generator.
+transport. `send` accepts a POST, PUT or PATCH without a body, and refuses a GET
+or HEAD with one before sending. Only the PATCH route shape above is selectable by the generator.
 
 The request sends the ID as one path segment. A successful reply decodes to
 `PATCHNotesIdResponse`. On HTTP 422, the client decodes the envelope's `error`
