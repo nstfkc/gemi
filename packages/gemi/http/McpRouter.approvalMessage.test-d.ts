@@ -8,7 +8,7 @@ import { AgentTool } from "../ai/Agent";
 import { s } from "../ai/Schema";
 import { ApiRouter, type CreateRPC } from "./ApiRouter";
 import { HttpRequest } from "./HttpRequest";
-import type { McpCallContext } from "../services/mcp/McpRegistry";
+import type { McpCallContext, McpClientInfo } from "../services/mcp/McpRegistry";
 import { McpRouteDeclaration, McpRouter } from "./McpRouter";
 
 class Api extends ApiRouter {
@@ -49,6 +49,43 @@ describe("approvalMessage", () => {
             expectTypeOf(input).toEqualTypeOf<{ subject: string }>();
             return `Draw ${input.subject}?`;
           },
+        }),
+      };
+    }
+    expectTypeOf(new Mcp().routes.make_video).toEqualTypeOf<
+      McpRouteDeclaration<
+        "POST",
+        "/videos/:folderId",
+        { seconds: number; model: string; folderId: string },
+        { id: string },
+        readonly []
+      >
+    >();
+  });
+
+  test("an approvalUnavailable function is typed by the input, and its answer is checked (#1526)", () => {
+    class Mcp extends McpRouter<CreateRPC<Api>> {
+      routes = {
+        make_video: this.fromApiRoute("POST", "/videos/:folderId", {
+          description: "Makes a video",
+          input: s.object({ seconds: s.number(), model: s.string() }),
+          params: { folderId: "input" },
+          requiresApproval: true,
+          approvalUnavailable: (input, call) => {
+            expectTypeOf(input).toEqualTypeOf<{ seconds: number; model: string; folderId: string }>();
+            expectTypeOf(call.client).toEqualTypeOf<McpClientInfo | undefined>();
+            return call.client ? { result: { status: "confirm" }, _meta: { card: 1 } } : "run";
+          },
+        }),
+        sketch: this.fromTool(sketch, {
+          approvalUnavailable: async (input) => {
+            expectTypeOf(input).toEqualTypeOf<{ subject: string }>();
+            return { result: input.subject };
+          },
+        }),
+        bad: this.fromTool(sketch, {
+          // @ts-expect-error "refuse" is not an answer: throw an McpToolError
+          approvalUnavailable: () => "refuse",
         }),
       };
     }

@@ -5,10 +5,13 @@ import type { UrlParser } from "../client/types";
 import type { Prettify } from "../utils/type";
 import type {
   McpApprovalMessage,
+  McpApprovalUnavailable,
   McpCallContext,
   McpCredentials,
   McpScope,
   McpToolAnnotations,
+  McpUnaskedAnswer,
+  McpUnaskedCall,
 } from "../services/mcp/McpRegistry";
 import type { ApiRouterHandler } from "./ApiRouter";
 import type { HttpRequest } from "./HttpRequest";
@@ -653,8 +656,28 @@ type ApprovalMessageMeta<In> = {
    * confirmation of a cost; `approvalMessage` is not called for it, so it
    * costs nothing and cannot fail the call (#1517). `onCall` reports it with `approved: false` and
    * `approvalAsked: false`. Only for a tool that requires approval.
+   *
+   * A function decides per call (#1526), from the parsed input and the call,
+   * whose `client` is what the client declared. `"run"` runs it as above.
+   * `{ result, _meta }` answers it without running the route, so a client
+   * that draws MCP Apps can ask its user with a card: the model reads
+   * `result`, sent (and held to `output`) as a route's is, and the client
+   * gets `_meta`. `onCall` reports that as `denied` for `approval-required`.
+   *
+   * ```ts
+   * approvalUnavailable: ({ seconds }, { client }) =>
+   *   drawsApps(client)
+   *     ? { result: { status: "needs-confirmation" }, _meta: { card: quote(seconds) } }
+   *     : "run",
+   * ```
+   *
+   * It fails closed: a throw refuses the call. An `McpToolError`'s message
+   * reaches the model, and its `reason` `onCall`; anything else is logged.
    */
-  approvalUnavailable?: "refuse" | "run";
+  approvalUnavailable?:
+    | "refuse"
+    | "run"
+    | ((input: In, call: McpUnaskedCall) => McpUnaskedAnswer | Promise<McpUnaskedAnswer>);
 };
 
 export type McpRouteMeta<
@@ -736,7 +759,7 @@ export type McpRouteMetaRuntime = {
   result?: McpResultProjection;
   output?: AnySchema;
   approvalMessage?: McpApprovalMessage;
-  approvalUnavailable?: "refuse" | "run";
+  approvalUnavailable?: McpApprovalUnavailable;
 };
 
 /**
@@ -845,7 +868,7 @@ export type McpNativeToolMetaRuntime = {
   requiresApproval?: boolean;
   remote?: McpNativeToolRemote<any, any>;
   approvalMessage?: McpApprovalMessage;
-  approvalUnavailable?: "refuse" | "run";
+  approvalUnavailable?: McpApprovalUnavailable;
 };
 
 /**
