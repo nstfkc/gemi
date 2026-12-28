@@ -68,7 +68,6 @@ function App() {
         >
           <Tree
             action={null as any}
-            tree={componentTree}
             entries={route.entries}
             pathname={route.pathname}
           />

@@ -4,7 +4,6 @@ import {
   getActiveLocale,
   preloadDictionaries,
 } from "../i18n/dictionaryRegistry";
-import { flattenComponentTree } from "./helpers/flattenComponentTree";
 import type { ServerDataContextValue } from "./ServerDataProvider";
 import {
   RELOAD_STUB_EXPORT,
@@ -20,6 +19,8 @@ declare const window: {
       default: React.ComponentType<unknown>;
     }>
   >;
+  /** `import(url)`, from the document's bootstrap script. */
+  importChunk?: (url: string) => Promise<{ default: React.ComponentType<unknown> }>;
 } & Window;
 
 /**
@@ -132,10 +133,21 @@ export function getViewModule(name: string) {
 let viewImportMap: Record<string, ReturnType<typeof lazy>> | null = null;
 if (typeof window !== "undefined" && process.env.NODE_ENV !== "test") {
   viewImportMap = {};
-  const { componentTree = [] } = window.__GEMI_DATA__ ?? {};
-
-  for (const viewName of flattenComponentTree(componentTree)) {
+  for (const viewName of Object.keys(window.loaders ?? {})) {
     viewImportMap[viewName] = lazy(() => loadViewModule(viewName));
+  }
+}
+
+/**
+ * Makes the views of a route part loadable, the way the ones the document came
+ * with are. A view that already is keeps its loader and its `lazy`: a second
+ * one would mount it anew.
+ */
+export function registerViewChunks(chunks: Record<string, string>) {
+  if (!window.loaders) return;
+  for (const [viewName, url] of Object.entries(chunks)) {
+    window.loaders[viewName] ??= () => window.importChunk!(url);
+    if (viewImportMap) viewImportMap[viewName] ??= lazy(() => loadViewModule(viewName));
   }
 }
 
@@ -210,14 +222,14 @@ export const initialViewModulesReady: Promise<unknown> =
     : Promise.resolve();
 
 /**
- * The view names the server rendered this document with — the same lookup
- * `ClientRouterProvider` seeds its route state from, so the two agree on what
- * the first render is going to mount.
+ * The view names the server rendered this document with, which
+ * `ClientRouterProvider` seeds its route state from too, so the two agree on
+ * what the first render is going to mount.
  */
 function initialViewNames(data: ServerDataContextValue | undefined): string[] {
   if (!data?.router) return [];
   if (data.router.is404) return ["404"];
-  return data.routeManifest?.[data.router.pathname] ?? ["404"];
+  return data.router.views ?? data.routeManifest?.[data.router.pathname] ?? ["404"];
 }
 
 export const ComponentsContext = createContext({

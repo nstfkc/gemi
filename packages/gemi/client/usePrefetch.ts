@@ -5,26 +5,10 @@ import { canonicalPath } from "../utils/pathParams";
 import { ClientRouterContext } from "./ClientRouterContext";
 import { I18nContext } from "./I18nContext";
 import { useLocation } from "./useLocation";
+import { connectionRefusesPrefetch } from "./helpers/connectionRefusesPrefetch";
 import type { IsViewPath, UrlParser, ViewPaths } from "./types";
 
 type Search = Record<string, string | number | boolean | undefined | null>;
-
-/**
- * A prefetch spends the visitor's data on a page they may never open, so it
- * stands down when they have asked for less of that or the connection cannot
- * spare it. `navigator.connection` only exists in Chromium — everywhere else
- * there is nothing to go on and prefetching proceeds.
- */
-function connectionRefusesPrefetch() {
-  const connection = (navigator as any)?.connection;
-  if (!connection) {
-    return false;
-  }
-  if (connection.saveData) {
-    return true;
-  }
-  return ["slow-2g", "2g"].includes(connection.effectiveType);
-}
 
 type Options<T extends string> =
   UrlParser<T> extends Record<string, never>

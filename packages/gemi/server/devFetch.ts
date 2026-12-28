@@ -8,6 +8,7 @@ import { Socket } from "node:net";
 import type { RunnableDevEnvironment, ViteDevServer } from "vite";
 
 import type { App } from "../app";
+import type { ClientBuild } from "../services/router/routeParts";
 import { renderErrorPage } from "./renderErrorPage";
 import { createDevStyles } from "./styles";
 import type { Instrumentation } from "./types";
@@ -267,6 +268,22 @@ export function createDevFetch(
 ): (req: Request) => Promise<Response> {
   const appDir = join(process.cwd(), "app");
 
+  // The URLs a view's module is imported by: root-relative
+  // (`/app/views/Foo.tsx`), NOT the absolute filesystem path the server's
+  // runner uses. The browser's import and `client.tsx`'s `import.meta.glob`
+  // map must name the exact same URL — otherwise Vite serves the module under
+  // two (`/app/views/Foo.tsx` vs `/Users/.../app/views/Foo.tsx`) and
+  // loads/instantiates the view twice. One object until the views change.
+  let clientBuild: ClientBuild = { chunks: {}, css: {}, preload: {} };
+  const updateClientBuild = () => {
+    const views = ["404", ...app.getFlatComponentTree.call(app)];
+    if (views.some((view) => !(view in clientBuild.chunks))) {
+      const chunks = Object.fromEntries(views.map((view) => [view, `/app/views/${view}.tsx`]));
+      clientBuild = { chunks, css: {}, preload: {} };
+    }
+    app.setClientBuild(clientBuild);
+  };
+
   return async (req) => {
     const { pathname } = new URL(req.url);
     const errorResponse = async (err: any): Promise<Response> => {
@@ -307,6 +324,7 @@ export function createDevFetch(
       }
       try {
         const handler = app.fetch.bind(app);
+        updateClientBuild();
         // Vite serves `public/` on every host; a host whose views opt out
         // (#1015) gets its routes there, as in production.
         const skipVite = isPublicFile(vite, pathname) && !(await app.staticFiles(req)).publicFiles;
@@ -318,10 +336,6 @@ export function createDevFetch(
         const viewImportMap = {};
         const ogMap = {};
         const viewModules = {};
-        const template = (viewName: string, path: string) =>
-          `"${viewName}": () => import("${path}")`;
-        const templates = [];
-
         const requiredViews = app.getRequiredViews.call(app);
         for (const fileName of ["404", ...app.getFlatComponentTree.call(app)]) {
           if (process.env.NODE_ENV === "test") {
@@ -339,16 +353,7 @@ export function createDevFetch(
           // The whole module, so a streaming render can put the view's
           // `Loading`/`Error` exports into the shell it sends.
           viewModules[fileName] = mod;
-          // Emit a root-relative URL (`/app/views/Foo.tsx`), NOT the absolute
-          // filesystem path the runner import above uses. The browser's
-          // `window.loaders` preload and `client.tsx`'s `import.meta.glob` map
-          // must import the exact same URL — otherwise Vite serves the module
-          // under two URLs (`/app/views/Foo.tsx` vs `/Users/.../app/views/Foo.tsx`)
-          // and loads/instantiates the view twice.
-          templates.push(template(fileName, `/app/views/${fileName}.tsx`));
         }
-
-        const loaders = `{${templates.join(",")}}`;
 
         return await result({
           getStyles: async (currentViews: string[], options?: { static?: boolean; layout?: string }) =>
@@ -365,8 +370,6 @@ export function createDevFetch(
           viewImportMap,
           viewModules,
           ogMap,
-          loaders,
-          cssManifest: {},
         });
       } catch (err: any) {
         return await errorResponse(err);

@@ -14,6 +14,8 @@ interface LoadRoutePayloadOptions {
   url: string;
   /** `x-gemi-from` value for the route currently on screen. */
   from: string;
+  /** Sent with every request: the parts of the route table this page has. */
+  headers?: () => Record<string, string>;
   /** Hands over a payload warmed ahead of this navigation, if there is one. */
   takePrefetched?: (url: string) => Promise<unknown> | null;
   /**
@@ -52,8 +54,16 @@ interface LoadRoutePayloadOptions {
 export async function loadRoutePayload(
   options: LoadRoutePayloadOptions,
 ): Promise<any> {
-  const { url, from, takePrefetched, renderedRoute, onQueryPayload, buildId, onOtherBuild } =
-    options;
+  const {
+    url,
+    from,
+    headers = () => ({}),
+    takePrefetched,
+    renderedRoute,
+    onQueryPayload,
+    buildId,
+    onOtherBuild,
+  } = options;
   // Before the body is read: a page of another build has nothing to render.
   const fromOtherBuild = (response: Response) => {
     const served = otherBuild(response, buildId);
@@ -70,7 +80,7 @@ export async function loadRoutePayload(
 
   let response = { ok: false, json: async () => ({}) } as Response;
   try {
-    response = await fetch(url, { headers: { [PARTIAL_RENDER_HEADER]: from } });
+    response = await fetch(url, { headers: { [PARTIAL_RENDER_HEADER]: from, ...headers() } });
   } catch (e) {
     console.error(e);
     return null;
@@ -90,7 +100,7 @@ export async function loadRoutePayload(
   const claimed: PartialRenderInfo | null = payload?.partial ?? null;
   if (claimed && claimed.from !== renderedRoute()) {
     try {
-      const full = await fetch(url);
+      const full = await fetch(url, { headers: headers() });
       if (isRoutePayloadResponse(full)) {
         if (fromOtherBuild(full)) return null;
         return await readRoutePayload(full, onQueryPayload);

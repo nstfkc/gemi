@@ -16,8 +16,7 @@ import type { PropsWithChildren, ComponentType, lazy } from "react";
 import { ErrorBoundary, type FallbackProps } from "react-error-boundary";
 
 import { ServerDataContext } from "./ServerDataProvider";
-import { ClientRouterContext, ClientRouterProvider } from "./ClientRouterContext";
-import type { ComponentTree } from "./types";
+import { ClientRouterContext, ClientRouterProvider, loadDocument } from "./ClientRouterContext";
 import {
   ComponentsContext,
   ComponentsProvider,
@@ -157,61 +156,31 @@ const Route = memo((props: PropsWithChildren<RouteProps>) => {
 export const Tree = memo(
   (props: {
     action: Action;
-    tree: ComponentTree;
+    /** The matched route's view chain, outermost layout first. */
     entries: string[];
     pathname: string;
     /** Index into `entries` this level of the tree renders. */
     depth?: number;
   }) => {
-    const { entries, tree, pathname, action, depth = 0 } = props;
+    const { entries, pathname, action, depth = 0 } = props;
+    const componentPath = entries[depth];
+    if (componentPath === undefined) return null;
 
+    // One slot per level, whatever view is in it, never keyed by the view
+    // path: the Suspense/error boundary inside `Route` must survive a sibling
+    // swap (Home → Pricing under the same layout), so React treats it as
+    // already revealed and a suspending navigation keeps the previous page on
+    // screen. A path key would remount the boundary every navigation, and a
+    // brand-new boundary commits its fallback the moment any sibling content
+    // (the layout's re-rendered chrome) commits — blanking the outgoing page.
+    // The view itself still remounts when the path changes: `Route` keys its
+    // Component render.
     return (
-      <>
-        {/* `entries` is the matched route's chain, outermost layout first, so
-            each level renders the one view at its own position. Matching on
-            membership instead mounted a view twice when it also sat at
-            another depth of the tree (#788). */}
-        {tree
-          .filter(([path]) => path === entries[depth])
-          .map((node, slot) => {
-            const [path, subtree] = node;
-            // Keyed by tree SLOT, not by view path: the Suspense/error
-            // boundary inside `Route` must survive a sibling swap (Home →
-            // Pricing under the same layout), so React treats it as already
-            // revealed and a suspending navigation keeps the previous page on
-            // screen. A path key would remount the boundary every navigation,
-            // and a brand-new boundary commits its fallback the moment any
-            // sibling content (the layout's re-rendered chrome) commits —
-            // blanking the outgoing page. The view itself still remounts when
-            // the path changes: `Route` keys its Component render.
-            if (subtree.length > 0) {
-              return (
-                <Route
-                  action={action}
-                  key={`slot-${slot}`}
-                  componentPath={path}
-                  pathname={pathname}
-                >
-                  <Tree
-                    action={action}
-                    tree={subtree}
-                    entries={entries}
-                    pathname={pathname}
-                    depth={depth + 1}
-                  />
-                </Route>
-              );
-            }
-            return (
-              <Route
-                action={action}
-                key={`slot-${slot}`}
-                componentPath={path}
-                pathname={pathname}
-              />
-            );
-          })}
-      </>
+      <Route action={action} componentPath={componentPath} pathname={pathname}>
+        {depth + 1 < entries.length ? (
+          <Tree action={action} entries={entries} pathname={pathname} depth={depth + 1} />
+        ) : undefined}
+      </Route>
     );
   },
 );
@@ -224,12 +193,18 @@ export const Tree = memo(
  */
 const MAX_CLIENT_REDIRECTS = 5;
 
-const Routes = (props: { componentTree: ComponentTree }) => {
-  const { componentTree } = props;
+const Routes = () => {
   const [isPending, startTransition] = useTransition();
   const [isFetching, setIsFetching] = useState(false);
-  const { routerSubject, fetchRouteCSS, preloadRouteModules, takePrefetched } =
-    useContext(ClientRouterContext);
+  const {
+    routerSubject,
+    fetchRouteCSS,
+    preloadRouteModules,
+    takePrefetched,
+    matchRoute,
+    adoptRoute,
+    knownParts,
+  } = useContext(ClientRouterContext);
   const { hydrate } = useContext(QueryManagerContext);
 
   const [transitionPath, setTransitionPath] = useState<[string, string]>([
@@ -317,7 +292,7 @@ const Routes = (props: { componentTree: ComponentTree }) => {
   // after a navigation that ended in `is404`.
   const renderedRouteRef = useRef(isNotFoundDocument ? "" : initialRenderedRoute(routeState));
 
-  // The views on screen, for the subscriber below, whose closure outlives the
+  // The route on screen, for the subscriber below, whose closure outlives the
   // render it was created in.
   //
   // Recorded in an insertion effect, which runs while the commit mutates the
@@ -325,10 +300,10 @@ const Routes = (props: { componentTree: ComponentTree }) => {
   // here runs after the routes' own layout effects, so a shallow navigation
   // sent from one of them right after a route commits was measured against
   // the previous route's views and fetched again.
-  const committedViewsRef = useRef(routeState.views);
+  const committedRef = useRef(routeState);
   useInsertionEffect(() => {
-    committedViewsRef.current = routeState.views;
-  }, [routeState.views]);
+    committedRef.current = routeState;
+  }, [routeState]);
 
   // What the subscriber below calls, read at call time. The subscription
   // itself depends on nothing that changes between navigations (#1383): one
@@ -359,6 +334,9 @@ const Routes = (props: { componentTree: ComponentTree }) => {
   // navigation starts a new one.
   const redirectChainRef = useRef<string[]>([]);
   const followingRedirectRef = useRef(false);
+  // The newest navigation that asked for data. An older one whose answer comes
+  // later has nothing to show: the address bar is already the newer one's.
+  const latestNavigationRef = useRef(0);
 
   useEffect(() => {
     return routerSubject?.subscribe(async (routerState) => {
@@ -378,23 +356,19 @@ const Routes = (props: { componentTree: ComponentTree }) => {
         const [, prevTarget] = current;
         return [prevTarget, pathname];
       });
-      if (routerState.views.length === 0) {
-        // Same reason as the `is404` branch below: the tree about to be mounted
-        // carries none of the segments the stale `from` would have the server
-        // skip.
-        renderedRouteRef.current = "";
-        setRouteState((routerState) => ({
-          ...routerState,
-          views: ["404"],
-        }));
-        return;
-      }
-
       // A shallow navigation keeps the data on screen, so it can only stay
       // shallow while the views do too: a different set of views has nothing
       // under the current data and would mount with empty props (#1048).
-      // Anything else is fetched like a normal navigation.
-      if (state?.shallow && sameViews(views, committedViewsRef.current)) {
+      // Anything else is fetched like a normal navigation, and so is a path
+      // this page cannot be sure of the route of: another router's `/pricing`
+      // has the same guess as `/:slug`, and other views.
+      const committed = committedRef.current;
+      const samePath = canonicalPath(pathname) === canonicalPath(committed.pathname);
+      if (
+        state?.shallow &&
+        sameViews(views, committed.views) &&
+        (samePath || matchRoute(pathname)?.certain)
+      ) {
         setRouteState((state) => ({
           ...state,
           ...routerState,
@@ -409,6 +383,9 @@ const Routes = (props: { componentTree: ComponentTree }) => {
         return;
       }
 
+      const navigation = ++latestNavigationRef.current;
+      const superseded = () => latestNavigationRef.current !== navigation;
+
       const localeSegment = routerState.locale ? `/${routerState.locale}` : "";
 
       const url = routeDataUrl({ pathname, search, localeSegment });
@@ -416,7 +393,9 @@ const Routes = (props: { componentTree: ComponentTree }) => {
       setIsFetching(true);
 
       // `fetchRouteCSS` keys off the route manifest, so it needs the pattern
-      // rather than the concrete path — `/posts/:id`, not `/posts/123`.
+      // rather than the concrete path — `/posts/:id`, not `/posts/123`. The
+      // route here is the best this page knows, empty when it knows none; the
+      // payload names the one that answered, below.
       fetchRouteCSS(routerState.routePath).catch((e) => console.error(e));
       // Announced before the imports below start, so each view's own static
       // imports are already in flight rather than discovered one parse at a
@@ -436,6 +415,7 @@ const Routes = (props: { componentTree: ComponentTree }) => {
       const payload = await loadRoutePayload({
         url,
         from,
+        headers: knownParts,
         takePrefetched,
         renderedRoute: () => renderedRouteRef.current,
         // Query results streaming behind the envelope (#290): hydrating each
@@ -456,6 +436,15 @@ const Routes = (props: { componentTree: ComponentTree }) => {
             serverBuild,
           }),
       });
+
+      if (superseded()) return;
+
+      // A file or a `.static()` page of a part this page did not have: there
+      // is nothing to render, only a document to load.
+      if (payload?.document) {
+        if (currentUrl() === here) loadDocument();
+        return;
+      }
 
       if (payload) {
         const {
@@ -516,11 +505,8 @@ const Routes = (props: { componentTree: ComponentTree }) => {
         // the return this updater's `["404"]` is queued and then overwritten in
         // the same batch, and the route renders its real views with no data.
         //
-        // Reachable only since `.feature()`: a path the client cannot match is
-        // caught by the `views.length === 0` guard above and never fetched, so
-        // `is404` from the server used to imply an empty client `views`. A gated
-        // route keeps its manifest entry, which is exactly the case where the
-        // server says 404 and the client still knows how to render the page.
+        // Both a path no route has and one the client matched but the server
+        // gates (`.feature()`, a refusal) end here.
         if (is404) {
           // Not `${pathname}${search}`. `x-gemi-from` tells the server which
           // segments are already mounted so it can skip their handlers, and
@@ -532,6 +518,9 @@ const Routes = (props: { componentTree: ComponentTree }) => {
             setRouteState((state) => ({
               ...state,
               ...routerState,
+              // No route answered, whichever this page guessed.
+              routePath: "",
+              params: {},
               appId,
               i18n,
               features: features ?? state.features,
@@ -543,6 +532,31 @@ const Routes = (props: { componentTree: ComponentTree }) => {
           return;
         }
 
+        const route = adoptRoute(pathname, payload);
+        if (!route) {
+          // Not a navigation payload at all (`/foo` is no page, and
+          // `/foo.json` a file), or one whose part did not come along.
+          if (currentUrl() === here) loadDocument();
+          return;
+        }
+        if (route.routePath !== routerState.routePath) {
+          // What was started above was for another route, or for none. The
+          // chunks are what the transition below waits for; a stylesheet it
+          // would not, so that is waited for here.
+          preloadRouteModules(route.routePath);
+          for (const component of route.views) {
+            loadViewModule(component).catch(() => {});
+          }
+          await fetchRouteCSS(route.routePath).catch((e) => console.error(e));
+          if (superseded()) return;
+        }
+        const matched = {
+          ...routerState,
+          routePath: route.routePath,
+          views: route.views,
+          params: route.params,
+        };
+
         const carriedViews: string[] = payload.partial?.carriedViews ?? [];
         renderedRouteRef.current = `${pathname}${search}`;
 
@@ -553,7 +567,7 @@ const Routes = (props: { componentTree: ComponentTree }) => {
 
         startTransition(() => {
           setRouteState((state) => ({
-            ...routerState,
+            ...matched,
             appId,
             i18n,
             // `?? state.features` rather than a bare assignment: an error-path
@@ -563,7 +577,7 @@ const Routes = (props: { componentTree: ComponentTree }) => {
             prefetchedData,
             ...mergeCarriedSegments(
               state,
-              { pathname, routePath: routerState.routePath, data, breadcrumbs },
+              { pathname, routePath: route.routePath, data, breadcrumbs },
               carriedViews,
             ),
           }));
@@ -571,7 +585,7 @@ const Routes = (props: { componentTree: ComponentTree }) => {
       }
       setIsFetching(false);
     });
-  }, [routerSubject, replace]);
+  }, [routerSubject, replace, matchRoute, adoptRoute, knownParts]);
 
   return (
     <RouteTransitionProvider
@@ -588,7 +602,6 @@ const Routes = (props: { componentTree: ComponentTree }) => {
           // `john@x.com` gives `john%40x.com`, and a `:` in a concrete path
           // would be read as a param.
           pathname={routeState.pathname || "/"}
-          tree={componentTree}
           entries={routeState.pathname ? routeState.views : ["404"]}
         />
       </RouteStateProvider>
@@ -612,7 +625,6 @@ export const ClientRouter = (props: {
   const {
     routeManifest,
     router,
-    componentTree,
     pageData,
     cssManifest,
     modulePreloadManifest,
@@ -641,6 +653,7 @@ export const ClientRouter = (props: {
               params={router.params}
               pageData={pageData}
               is404={router.is404}
+              views={router.views}
               is500={false}
               pathname={router.pathname}
               currentPath={router.currentPath}
@@ -651,7 +664,7 @@ export const ClientRouter = (props: {
               <StrictMode>
                 <DocumentDirectionContext.Provider value={documentDirection}>
                   <RootLayout locale={i18n.currentLocale} htmlAttributes={htmlAttributes}>
-                    <Routes componentTree={componentTree} />
+                    <Routes />
                   </RootLayout>
                 </DocumentDirectionContext.Provider>
               </StrictMode>

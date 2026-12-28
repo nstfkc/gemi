@@ -5,13 +5,15 @@ import {
   createContext,
   useContext,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type PropsWithChildren,
 } from "react";
 import { Subject } from "../utils/Subject";
-import { urlPattern as createURLPattern } from "./urlPattern";
+import { RouteTable, type RouteMatch } from "./RouteTable";
+import { createLinkAsker } from "./helpers/askLinkRoutes";
+import { ROUTE_PARTS_HEADER, type MatchedRoute, type RoutePart } from "../utils/routePart";
+import { isApiPath } from "../services/router/apiPath";
 import { ProgressManager } from "./ProgressManager";
 import { HttpReload } from "./HttpReload";
 import type { Breadcrumb } from "./useBreadcrumbs";
@@ -21,10 +23,8 @@ import { PrefetchCache } from "./PrefetchCache";
 import { routeDataUrl } from "./helpers/routeDataUrl";
 import { splitLocalePrefix } from "../i18n/localePrefix";
 import { applyParams } from "../utils/applyParams";
-import { decodePathParams } from "../utils/pathParams";
-import { compareRouteSpecificity } from "../utils/routeSpecificity";
 import { isRoutePayloadResponse, readSettledRoutePayload } from "./helpers/readRoutePayload";
-import { loadViewModule } from "./ComponentContext";
+import { loadViewModule, registerViewChunks } from "./ComponentContext";
 import { otherBuild } from "./chunkLoadRecovery";
 import { ServerDataContext } from "./ServerDataProvider";
 import { currentEntryKey, entryKey, manageScroll, saveScroll } from "./scrollRestoration";
@@ -48,7 +48,21 @@ interface ClientRouterContextValue {
   getPageData: (key: string, pathname: string) => Record<string, unknown>;
   getScrollPosition: (path: string) => number;
   getViewPathsFromPathname: (pathname: string) => string[];
-  getRoutePathnameFromHref: (href: string) => string | null;
+  /** The route of a pathname, as far as this page knows; see `RouteTable`. */
+  matchRoute: (pathname: string) => RouteMatch | null;
+  /**
+   * Takes in what a navigation payload says of the route it is for: the part
+   * of the route table it brought, and which route answered. Returns that
+   * route, or `null` when the payload names none this page can render.
+   */
+  adoptRoute: (
+    pathname: string,
+    answer: { route?: MatchedRoute; part?: RoutePart },
+  ) => MatchedRoute | null;
+  /** The parts this page has, as the `x-gemi-parts` header. */
+  knownParts: () => Record<string, string>;
+  /** Tells the router a link to `pathname` is on the page. */
+  expectRoute: (pathname: string) => void;
   isNavigatingSubject: Subject<boolean>;
   setNavigationAbortController: (controller: AbortController) => void;
   progressManager: ProgressManager;
@@ -68,6 +82,8 @@ export const ClientRouterContext = createContext(
 
 interface ClientRouterProviderProps {
   pathname: string;
+  /** The view chain the document was rendered with. */
+  views?: string[];
   routeManifest: Record<string, string[]>;
   cssManifest: Record<string, string[]>;
   modulePreloadManifest: Record<string, string[]>;
@@ -86,6 +102,17 @@ interface ClientRouterProviderProps {
 /** One instance, so effects keyed on the locale list do not re-run each render. */
 const NO_LOCALES: string[] = [];
 
+/** Loads the page the history entry just pushed names, in full. */
+export function loadDocument() {
+  // `replace`, not `assign`: history already holds the entry. With a hash,
+  // replacing a URL with itself only scrolls.
+  if (window.location.hash) {
+    window.location.reload();
+  } else {
+    window.location.replace(window.location.href);
+  }
+}
+
 export const ClientRouterProvider = (
   props: PropsWithChildren<ClientRouterProviderProps>,
 ) => {
@@ -95,6 +122,7 @@ export const ClientRouterProvider = (
     currentPath,
     is404,
     is500,
+    views,
     routeManifest,
     cssManifest,
     modulePreloadManifest,
@@ -111,15 +139,23 @@ export const ClientRouterProvider = (
   });
 
   const i18nContext = useContext(I18nContext);
-  // `.static()` routes: there is no client router on the other side to render
-  // them into, so a navigation there is a full page load.
-  const { staticRoutes, i18n, buildId } = useContext(ServerDataContext);
+  const { staticRoutes, looseRoutes, part, i18n, buildId } = useContext(ServerDataContext);
   // Views out of locale routing (`localeRouting: "off"`) have no locale in
   // their URLs: none is read off a path, and links get none prepended.
   const localeRouted = i18n?.localeRouting !== "off";
   const supportedLocales = localeRouted ? (i18nContext.supportedLocales ?? NO_LOCALES) : NO_LOCALES;
   const locale = localeRouted ? i18nContext.locale : null;
-  const staticRoutesRef = useRef(new Set<string>(staticRoutes ?? []));
+  const [routeTable] = useState(
+    () =>
+      new RouteTable({
+        id: part,
+        routeManifest,
+        looseRoutes,
+        staticRoutes,
+        cssManifest,
+        modulePreloadManifest,
+      }),
+  );
 
   const [progressManager] = useState(new ProgressManager(isNavigatingSubject));
   const [prefetchCache] = useState(() => new PrefetchCache());
@@ -135,7 +171,7 @@ export const ClientRouterProvider = (
     ? ["404"]
     : is500
       ? ["500"]
-      : (routeManifest[pathname] ?? ["404"]);
+      : (views ?? routeManifest[pathname] ?? ["404"]);
   const viewEntriesSubject = useRef(new Subject<string[]>(initalViewEntries));
 
   const [routerSubject] = useState(() => {
@@ -175,50 +211,57 @@ export const ClientRouterProvider = (
     return history;
   });
 
-  const findMatchingRouteFromParams = useMemo(
-    () => (pathname: string) => {
-      let routePath = pathname.replace("/en-US", "").replace("/tr-TR", "");
-      routePath = routePath === "" ? "/" : routePath;
-      const candidates: string[] = [];
-      for (const route of Object.keys(routeManifest)) {
-        const urlPattern = createURLPattern(route);
-        if (urlPattern.test({ pathname: routePath })) {
-          candidates.push(route);
+  // All of these read the table when they are called, so they keep their
+  // identity while it grows.
+  const [routes] = useState(() => {
+    const matchRoute = (pathname: string) => routeTable.match(pathname);
+    const askLinkRoutes = createLinkAsker({
+      isKnown: (pathname) => matchRoute(pathname)?.certain ?? false,
+      headers: () => ({ [ROUTE_PARTS_HEADER]: routeTable.known }),
+      buildId,
+      onAnswer: ({ parts, routes }) => {
+        for (const newPart of parts) learn(newPart);
+        for (const [path, routePath] of Object.entries(routes)) {
+          routeTable.confirm(path, routePath);
         }
-      }
-      return candidates.sort(compareRouteSpecificity)[0];
-    },
-    [routeManifest],
-  );
-
-  const getViewPathsFromPathname = useMemo(
-    () => (pathname: string) => {
-      const route = findMatchingRouteFromParams(pathname);
-      return routeManifest[route] ?? [];
-    },
-    [findMatchingRouteFromParams, routeManifest],
-  );
-
-  const getRoutePathnameFromHref = useMemo(
-    () => (href: string) => {
-      const route = findMatchingRouteFromParams(href);
-      return route;
-    },
-    [findMatchingRouteFromParams],
-  );
-
-  const getParams = useMemo(
-    () => (pathname: string) => {
-      const route = findMatchingRouteFromParams(pathname);
-      const urlPattern = createURLPattern(route);
-      // Decoded once after matching, as the server's `matchViewRoute` does, so
-      // a refresh and an in-app navigation hand a view the same ID (#1322).
-      // A malformed escape gets no params: the server matches no route for
-      // it, and the `.json` envelope's `is404` brings up the `404` view.
-      return decodePathParams(urlPattern.exec({ pathname })?.pathname.groups ?? {}) ?? {};
-    },
-    [findMatchingRouteFromParams],
-  );
+      },
+    });
+    const learn = (newPart: RoutePart) => {
+      routeTable.learn(newPart);
+      registerViewChunks(newPart.chunks);
+    };
+    return {
+      matchRoute,
+      // Breadcrumbs ask with the route's own template.
+      getViewPathsFromPathname: (pathname: string) =>
+        routeTable.has(pathname)
+          ? routeTable.viewsOf(pathname)
+          : (matchRoute(pathname)?.views ?? []),
+      knownParts: () => ({ [ROUTE_PARTS_HEADER]: routeTable.known }),
+      adoptRoute: (
+        pathname: string,
+        answer: { route?: MatchedRoute; part?: RoutePart },
+      ): MatchedRoute | null => {
+        if (answer.part) learn(answer.part);
+        const { route } = answer;
+        // A payload without `route` (a harness's, an older server's) is for
+        // the route this page matched, when it is sure of it.
+        if (!route) {
+          const match = matchRoute(pathname);
+          return match?.certain ? match : null;
+        }
+        if (!routeTable.has(route.routePath)) return null;
+        routeTable.confirm(pathname, route.routePath);
+        return route;
+      },
+      expectRoute: (pathname: string) => {
+        // Not another site's address, and an app may write the locale itself.
+        if (!/^\/(?!\/)/.test(pathname)) return;
+        askLinkRoutes(splitLocalePrefix(pathname, supportedLocales).pathname);
+      },
+    };
+  });
+  const { matchRoute, adoptRoute, knownParts } = routes;
 
   useEffect(() => manageScroll(), []);
 
@@ -232,34 +275,29 @@ export const ClientRouterProvider = (
         location.pathname,
         supportedLocales,
       );
-      const routePath = getRoutePathnameFromHref(_pathname);
-      if (routePath && staticRoutesRef.current.has(routePath)) {
-        // `replace`, not `assign`: history already holds the entry for this
-        // URL, pushed by the navigation that got us here.
-        window.location.replace(location.pathname + location.search + location.hash);
+      const match = matchRoute(_pathname);
+      // There is no client router on the other side to render these into: a
+      // `.static()` page, or an address the api answers.
+      if ((match?.certain && routeTable.isStatic(match.routePath)) || isApiPath(_pathname)) {
+        loadDocument();
         return;
       }
       routerSubject.next({
-        views: getViewPathsFromPathname(_pathname),
-        params: getParams(_pathname),
+        // Empty for a path this page has no route for: the navigation asks the
+        // server, and a path that is no route comes back as the `404` view.
+        views: match?.views ?? [],
+        params: match?.params ?? {},
         search: location.search,
         state: location.state as Record<string, unknown>,
         pathname: _pathname,
         action,
-        routePath,
+        routePath: match?.routePath ?? "",
         hash: location.hash,
         locale: _locale,
         key: entryKey(location),
       });
     });
-  }, [
-    supportedLocales,
-    history,
-    routerSubject,
-    getParams,
-    getRoutePathnameFromHref,
-    getViewPathsFromPathname,
-  ]);
+  }, [supportedLocales, history, routerSubject, matchRoute, routeTable]);
 
   const updatePageData = (
     newPageData: Record<string, unknown>,
@@ -286,16 +324,7 @@ export const ClientRouterProvider = (
   };
 
   const fetchRouteCSS = async (routePath: string) => {
-    const views = routeManifest[routePath];
-    if (!views) {
-      return;
-    }
-    const cssFiles = views
-      .flatMap((view) => {
-        return cssManifest?.[view];
-      })
-      .filter(Boolean)
-      .filter((file) => !document.getElementById(file));
+    const cssFiles = routeTable.cssOf(routePath).filter((file) => !document.getElementById(file));
 
     if (cssFiles.length === 0) {
       return;
@@ -327,7 +356,7 @@ export const ClientRouterProvider = (
    * `layout -> view -> components` route still costs a round trip per level on
    * every navigation, holding the transition open for exactly the interval the
    * shell's head hints remove from the first load (#352). These are the same
-   * per-view lists the shell renders, shipped in the document payload.
+   * per-view lists the shell renders, shipped with the route's part.
    *
    * `modulepreload` rather than `import()`: it fills the HTTP cache without
    * evaluating anything, so warming a link that is never clicked costs a
@@ -350,18 +379,16 @@ export const ClientRouterProvider = (
     }
     const preloaded = preloadedModulesRef.current;
 
-    for (const view of routeManifest[routePath] ?? []) {
-      for (const href of modulePreloadManifest?.[view] ?? []) {
-        if (preloaded.has(href)) {
-          continue;
-        }
-        preloaded.add(href);
-        const link = document.createElement("link");
-        link.rel = "modulepreload";
-        link.href = href;
-        applyDocumentNonce(link);
-        document.head.appendChild(link);
+    for (const href of routeTable.modulesOf(routePath)) {
+      if (preloaded.has(href)) {
+        continue;
       }
+      preloaded.add(href);
+      const link = document.createElement("link");
+      link.rel = "modulepreload";
+      link.href = href;
+      applyDocumentNonce(link);
+      document.head.appendChild(link);
     }
   };
 
@@ -383,28 +410,32 @@ export const ClientRouterProvider = (
       return;
     }
     const { pathname, search = "", localeSegment = "" } = target;
-    const routePath = getRoutePathnameFromHref(pathname);
-    if (!routePath || staticRoutesRef.current.has(routePath)) {
+    const { pathname: routePathname } = splitLocalePrefix(pathname, supportedLocales);
+    const match = matchRoute(routePathname);
+    if ((match?.certain && routeTable.isStatic(match.routePath)) || isApiPath(routePathname)) {
       return;
     }
 
     const url = routeDataUrl({ pathname, search, localeSegment });
 
-    // Alongside the payload rather than joined to it: a stylesheet that 404s
-    // must not throw away page data that arrived perfectly well.
-    fetchRouteCSS(routePath).catch(() => {});
-    preloadRouteModules(routePath);
-    // Through `loadViewModule` so each view's `Loading`/`Error`
-    // exports are registered by the time the route commits.
-    // A failure here is nobody's yet: the navigation that needs the chunk
-    // meets it again and recovers then (see `ViewModulePurpose`).
-    for (const view of routeManifest[routePath] ?? []) {
-      loadViewModule(view, "prefetch").catch(() => {});
-    }
+    const warm = (routePath: string) => {
+      // Alongside the payload rather than joined to it: a stylesheet that 404s
+      // must not throw away page data that arrived perfectly well.
+      fetchRouteCSS(routePath).catch(() => {});
+      preloadRouteModules(routePath);
+      // Through `loadViewModule` so each view's `Loading`/`Error`
+      // exports are registered by the time the route commits.
+      // A failure here is nobody's yet: the navigation that needs the chunk
+      // meets it again and recovers then (see `ViewModulePurpose`).
+      for (const view of routeTable.viewsOf(routePath)) {
+        loadViewModule(view, "prefetch").catch(() => {});
+      }
+    };
+    if (match) warm(match.routePath);
 
     await prefetchCache.prime(url, async () => {
       const response = await fetch(url, {
-        headers: { Purpose: "prefetch" },
+        headers: { Purpose: "prefetch", ...knownParts() },
       });
       // Another build's data is not kept: the navigation fetches it again and
       // meets the mismatch there (#1056).
@@ -420,7 +451,12 @@ export const ClientRouterProvider = (
       // The settled aggregate: every streamed query result merged back into
       // the envelope's `prefetchedData` — a warmed payload is stored whole,
       // exactly as the blocking response used to arrive (#290).
-      return await readSettledRoutePayload(response);
+      const payload = await readSettledRoutePayload(response);
+      // Nothing to keep for a page that is loaded in full.
+      if (!payload || payload.document) return null;
+      const route = payload.is404 ? null : adoptRoute(routePathname, payload);
+      if (route && route.routePath !== match?.routePath) warm(route.routePath);
+      return payload;
     });
   };
 
@@ -431,7 +467,7 @@ export const ClientRouterProvider = (
         prefetchRoute,
         takePrefetched: (url: string) => prefetchCache.take(url),
         clearPrefetchCache: () => prefetchCache.clear(),
-        getViewPathsFromPathname,
+        ...routes,
         history,
         getScrollPosition: (path: string) => {
           return scrollHistoryRef.current.get(path) || 0;
@@ -439,7 +475,6 @@ export const ClientRouterProvider = (
         viewEntriesSubject: viewEntriesSubject.current,
         updatePageData,
         getPageData,
-        getRoutePathnameFromHref,
         setNavigationAbortController,
         progressManager,
         fetchRouteCSS,

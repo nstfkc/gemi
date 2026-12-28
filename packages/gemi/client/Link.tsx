@@ -23,6 +23,7 @@ import { useParams } from "./useParams";
 import { I18nContext } from "./I18nContext";
 import { useRouteTransition } from "./RouteTransitionProvider";
 import { usePrefetch } from "./usePrefetch";
+import { ClientRouterContext } from "./ClientRouterContext";
 
 type Views = {
   [K in keyof ViewRPC as K extends `view:${infer P}`
@@ -204,6 +205,12 @@ const RouteLink = memo(<T extends keyof Views>(props: LinkProps<T>) => {
   // Clicking through to the path we are already on is a shallow navigation —
   // it moves the URL without fetching, so there is nothing to warm.
   const isShallowTarget = canonicalPath(resolvedPath) === canonicalPath(location.pathname);
+
+  // Lets the router find out which route this is, if it cannot tell by itself.
+  const { expectRoute } = useContext(ClientRouterContext);
+  useEffect(() => {
+    expectRoute?.(resolvedPath);
+  }, [expectRoute, resolvedPath]);
 
   const strategies = !prefetch
     ? []

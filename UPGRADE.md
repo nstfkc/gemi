@@ -1,5 +1,18 @@
 # Unreleased
 
+## A page is sent its own router's routes, not the whole route table
+
+Every document used to carry the full route table, the component tree and the chunk, stylesheet and preload lists of every view. It now carries those of its own router and the routers around it, and the router learns the rest from the links on the page and from the navigations themselves. See [What a page knows of your routes](docs/navigation.md#what-a-page-knows-of-your-routes). Nothing to change in an app that uses `Link`, `useNavigate` and `Redirect`.
+
+What may need a look:
+
+- **Code that reads `window.__GEMI_DATA__`** (or a rendered document in a test): `routeManifest`, `cssManifest`, `modulePreloadManifest` and `staticRoutes` hold only the page's part, and `componentTree` is gone. `router.views` is the view chain the document was rendered with.
+- **Middleware on a router or a layout** may also run for `GET /__gemi__/routes.json`, with the linked page's URL as the request's. It must not count that as a visit; it already had to hold for prefetches.
+- **A proxy or firewall** that lists the paths it lets through has to let `/__gemi__/routes.json` through. Without it navigation still works; the first click into another router waits for its data before its chunks start.
+- **Links to a `this.file(...)` route or a path under `/api`** now load it. They used to end on the `404` view.
+
+Fixed: when a slow navigation was answered after a newer one, its page replaced the newer one's under the newer one's address.
+
 ## Remote MCP: `onList` and `answerNote` (#1528)
 
 New, both optional; without them every answer is what it was. `route.mcp.remote.onList` is called once per answered `tools/list` with the caller and the tools listed, so an app can record which list a connection last fetched. `route.mcp.remote.answerNote` gets `onCall`'s event (without `durationMs`) before a tool result is sent, and a string it returns is added as the last text item of `content`, on failed and refused calls too. A throw in either is logged and changes nothing. See [Clients with an outdated tool list](docs/mcp.md#clients-with-an-outdated-tool-list).

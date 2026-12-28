@@ -1,6 +1,7 @@
 import type { Kernel } from "../kernel";
 import type { CarriedContext } from "../http/requestContext";
 import { isApiPath } from "../services/router/apiPath";
+import type { ClientBuild } from "../services/router/routeParts";
 import type { SocketHub } from "../services/broadcast/SocketHub";
 
 /** What the servers use of the broadcast `SocketHub`. */
@@ -57,6 +58,16 @@ export class App {
       }
     }
     return Array.from(views);
+  }
+
+  /**
+   * The client build's files per view, for the parts of the route table the
+   * documents and navigations carry. The servers set it before they serve.
+   */
+  public setClientBuild(build: ClientBuild) {
+    for (const dispatcher of this.kernel.domains().viewDispatchers()) {
+      dispatcher.clientBuild = build;
+    }
   }
 
   /**

@@ -87,8 +87,7 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
   // Which chunks a route's views pull in, so the shell can preload the chain
   // the client would otherwise discover one round trip at a time (#352).
   const modulePreloadManifest: Record<string, string[]> = {};
-  const template = (viewName: string, path: string) => `"${viewName}": () => import("${path}")`;
-  const templates = [];
+  const viewChunks: Record<string, string> = {};
 
   const requiredViews = app.getRequiredViews.call(app);
   for (const fileName of ["404", ...app.getFlatComponentTree.call(app)]) {
@@ -116,7 +115,7 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
       cssManifest[fileName] = clientFile?.css;
     }
     if (clientFile) {
-      templates.push(template(fileName, assetUrl(clientFile?.file, assetBase)));
+      viewChunks[fileName] = assetUrl(clientFile?.file, assetBase);
       modulePreloadManifest[fileName] = collectModulePreloads(
         manifest,
         `app/views/${fileName}.tsx`,
@@ -125,7 +124,9 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
     }
   }
 
-  const loaders = `{${templates.join(",")}}`;
+  // A page gets the files of its own part's views from here, and a navigation
+  // those of a part it brings (`RouteParts`).
+  app.setClientBuild({ chunks: viewChunks, css: cssManifest, preload: modulePreloadManifest });
 
   // Booted from the bootstrap script rather than through React's
   // `bootstrapModules`, which would preload it at `fetchPriority="low"` — see
@@ -363,11 +364,9 @@ export async function httpProd(app: App, instrumentation: Instrumentation) {
           getStyles,
           clientEntry,
           modulePreloadManifest,
-          loaders,
           viewImportMap,
           viewModules,
           ogMap,
-          cssManifest,
           assetBase,
           resolveIsland,
           buildId,
