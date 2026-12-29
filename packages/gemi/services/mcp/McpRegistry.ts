@@ -207,6 +207,14 @@ export type McpExecuteOptions = {
    * are dropped. Local calls show the model through the run, and ignore it.
    */
   images?: (image: McpImageContent) => void;
+  /**
+   * Set by the remote transport when the client can follow a task (#1533):
+   * a route tool whose meta has a `task` then has its `task.start` asked, once
+   * the route has answered. When that answers a task, this receives it and
+   * `execute` answers `null`; when it answers `null`, or this is not set, the
+   * call is answered as any other.
+   */
+  task?: (started: McpTaskStarted) => void;
 };
 
 /** MCP's image content: base64 `data` and its `mimeType`, as a tool result carries it. */
@@ -489,6 +497,8 @@ type Plan = {
   approvalMessage?: McpApprovalMessage;
   /** The meta's `approvalUnavailable` (#1515, #1526). */
   approvalUnavailable?: McpApprovalUnavailable;
+  /** The meta's `task` (#1533). */
+  task?: McpToolTask;
 };
 
 /** A native tool (#759): the `AgentTool` itself, and how a remote caller runs it. */
@@ -821,10 +831,70 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       console.error(`[gemi/mcp] Dispatching "${name}" failed:`, error);
       throw new McpToolError(`"${name}" failed on the server.`, 500);
     }
+    if (options.task && plan.task && response.ok) {
+      // A copy, since the answer is still to be read when there is no task.
+      const started = await this.startTask(name, plan.task, call, response.clone());
+      if (started) {
+        options.task(started);
+        return null;
+      }
+    }
     if (!plan.result && !descriptor.outputSchema) {
       return await readResponse(name, response);
     }
     return await this.project(plan, call, response);
+  }
+
+  /**
+   * Asks a tool's `task.start` about the call its route has just answered
+   * (#1533). Its failures are the app's, like a `result`'s: logged, and the
+   * model is told only that the tool failed.
+   */
+  private async startTask(
+    name: string,
+    task: McpToolTask,
+    call: McpCallContext,
+    response: Response,
+  ): Promise<McpTaskStarted | null> {
+    try {
+      const text = await response.text();
+      const started: unknown = await task.start(text === "" ? null : JSON.parse(text), call);
+      return started === null || started === undefined ? null : checkedStart(started);
+    } catch (error) {
+      console.error(`[gemi/mcp] "${name}" failed to start its task:`, error);
+      throw new McpToolError(`"${name}" failed on the server.`, 500);
+    }
+  }
+
+  /** Whether any tool may be answered with a task (#1533). */
+  get hasTasks(): boolean {
+    return [...this.plans.values()].some((plan) => plan.kind === "route" && plan.task !== undefined);
+  }
+
+  /** The `task` of the route tool `name`, when it has one (#1533). */
+  taskOf(name: string): McpToolTask | undefined {
+    const plan = this.plans.get(name);
+    return plan?.kind === "route" ? plan.task : undefined;
+  }
+
+  /**
+   * A finished task's `result`, held to what the tool's own answer is (#1533):
+   * its `output` schema, when it has one, and `MAX_RESULT_BODY`. Throws what
+   * the model is told when the schema refuses it.
+   */
+  taskResult(name: string, value: unknown): unknown {
+    const schema = this.plans.get(name)?.descriptor.outputSchema;
+    if (schema) {
+      const parsed = schema.safeParse(value);
+      if (parsed.ok === false) {
+        console.error(
+          `[gemi/mcp] The task of "${name}" finished with what its output schema refuses: ${parsed.errors.join(", ")}`,
+        );
+        throw new McpToolError(`"${name}" failed on the server.`, 500);
+      }
+      value = parsed.value;
+    }
+    return heldToLimit(value);
   }
 
   private async isOn(descriptor: McpToolDescriptor): Promise<boolean> {
@@ -851,6 +921,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     }
     checkApprovalMessage(where, meta.approvalMessage, meta.requiresApproval === true);
     checkApprovalUnavailable(where, meta.approvalUnavailable, meta.requiresApproval === true);
+    checkTask(where, meta.task);
     if (url.startsWith("/__gemi__")) {
       throw new Error(`${where} is a framework route, not an app route.`);
     }
@@ -1084,6 +1155,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       ...(meta.result ? { result: meta.result } : {}),
       ...(meta.approvalMessage ? { approvalMessage: meta.approvalMessage } : {}),
       ...(meta.approvalUnavailable ? { approvalUnavailable: meta.approvalUnavailable } : {}),
+      ...(meta.task ? { task: meta.task } : {}),
     };
   }
 
@@ -2243,6 +2315,120 @@ export class McpApprovalUnavailableError extends Error {
   ) {
     super(`The approvalUnavailable of "${tool}" could not answer the call.`, { cause });
     this.name = "McpApprovalUnavailableError";
+  }
+}
+
+/** What may be said about a task whenever it is described (#1533). */
+export type McpTaskFields = {
+  /** One line about where it is, for people: `"Drawing picture 2 of 4"`. */
+  statusMessage?: string;
+  /** How long the client should wait before it asks again, in milliseconds. */
+  pollIntervalMs?: number;
+  /**
+   * How long after its start the task can be asked for, in milliseconds;
+   * `null` (the default) promises no end.
+   */
+  ttlMs?: number | null;
+};
+
+/** What `task.start` answers for work that goes on (#1533). */
+export type McpTaskStarted = McpTaskFields & {
+  /**
+   * The app's own id for the work, which `get`, `update` and `cancel` are
+   * handed back: visible ASCII without spaces, at most 512 characters. The
+   * client is given a longer one with this in it, bound to its credential.
+   */
+  taskId: string;
+};
+
+/**
+ * A question a task waits on (#1533): the message, and the JSON Schema of the
+ * form that answers it (a flat object of strings, numbers, booleans and
+ * enums, as MCP's elicitation takes).
+ */
+export type McpTaskQuestion = { message: string; requestedSchema: Record<string, unknown> };
+
+/** The user's answer to an `McpTaskQuestion` (#1533). `content` is there when they accepted; check it, it is the client's. */
+export type McpTaskAnswer = {
+  action: "accept" | "decline" | "cancel";
+  content?: Record<string, unknown>;
+};
+
+/**
+ * Where a task is (#1533), as `task.get` answers it.
+ *
+ * - `working`: it goes on.
+ * - `input_required`: it waits for the user. `inputRequests` are the questions
+ *   still open, each under a key that is never used again in this task;
+ *   `task.update` is handed the answers.
+ * - `completed`: `result` is what the tool answers without tasks. `error`
+ *   instead is an answer the model reads as a failed call, as it reads an
+ *   `McpToolError`'s message: work that ended without a result.
+ * - `failed`: the server could not carry it out. The client reads `message`.
+ * - `cancelled`.
+ */
+export type McpTaskState<Result = unknown> = McpTaskFields & {
+  /** When it last changed. The default is now. */
+  updatedAt?: Date | string | number;
+} & (
+    | { status: "working" | "cancelled" }
+    | { status: "input_required"; inputRequests: Record<string, McpTaskQuestion> }
+    | { status: "completed"; result: Result; _meta?: Record<string, unknown> }
+    | { status: "completed"; error: string }
+    | { status: "failed"; message?: string }
+  );
+
+/** A route tool's `task` (#1533), generics erased. */
+export type McpToolTask<Data = any, Result = any> = {
+  start: (
+    data: Data,
+    call: McpCallContext,
+  ) => McpTaskStarted | null | undefined | Promise<McpTaskStarted | null | undefined>;
+  get: (
+    taskId: string,
+    caller: McpCaller,
+  ) => McpTaskState<Result> | null | Promise<McpTaskState<Result> | null>;
+  update?: (
+    taskId: string,
+    answers: Record<string, McpTaskAnswer>,
+    caller: McpCaller,
+  ) => void | Promise<void>;
+  cancel?: (
+    taskId: string,
+    caller: McpCaller,
+  ) => McpTaskState<Result> | null | Promise<McpTaskState<Result> | null>;
+};
+
+function checkTask(where: string, task: unknown) {
+  if (task === undefined) return;
+  if (!isObject(task) || typeof task.start !== "function" || typeof task.get !== "function") {
+    throw new Error(`${where}: task needs a start and a get function.`);
+  }
+  for (const hook of ["update", "cancel"]) {
+    if (task[hook] !== undefined && typeof task[hook] !== "function") {
+      throw new Error(`${where}: task.${hook} must be a function.`);
+    }
+  }
+}
+
+function checkedStart(started: unknown): McpTaskStarted {
+  if (!isObject(started) || typeof started.taskId !== "string" || !/^[\x21-\x7e]{1,512}$/.test(started.taskId)) {
+    throw new Error(
+      "task.start must answer { taskId }, visible ASCII without spaces and at most 512 characters, or null.",
+    );
+  }
+  checkTaskTimes(started);
+  return started as McpTaskStarted;
+}
+
+/** Refuses a `ttlMs` or `pollIntervalMs` no client could read. @internal */
+export function checkTaskTimes({ ttlMs, pollIntervalMs }: Record<string, unknown>) {
+  const whole = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  if (ttlMs !== undefined && ttlMs !== null && !whole(ttlMs)) {
+    throw new Error("a task's ttlMs must be a whole number of milliseconds, or null.");
+  }
+  if (pollIntervalMs !== undefined && !whole(pollIntervalMs)) {
+    throw new Error("a task's pollIntervalMs must be a whole number of milliseconds.");
   }
 }
 

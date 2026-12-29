@@ -187,11 +187,23 @@ export function checkModernHeaders(req: Request, message: JsonRpcRequest, versio
       : message.method === "resources/read"
         ? params.uri
         : undefined;
-  if (named !== undefined) {
-    const header = req.headers.get("mcp-name");
-    if (header === null || decodeHeaderValue(header) !== named) {
-      throw mismatch("Mcp-Name does not match the request's name.");
-    }
+  if (named !== undefined) checkNameHeader(req, named);
+}
+
+/**
+ * That `Mcp-Name` repeats what a modern request names. The tasks extension
+ * asks it of its methods too (the task's id), which `checkModernHeaders`
+ * leaves alone: on a server without tasks they are methods it does not have.
+ */
+export function checkNameHeader(req: Request, named: unknown) {
+  const header = req.headers.get("mcp-name");
+  if (header === null || decodeHeaderValue(header) !== named) {
+    throw new JsonRpcError(
+      ErrorCode.HeaderMismatch,
+      "Header mismatch: Mcp-Name does not match the request's name.",
+      undefined,
+      400,
+    );
   }
 }
 

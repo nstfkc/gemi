@@ -146,6 +146,12 @@ export {
   type McpRemoteFileOptions,
   type McpRemotePrincipal,
   type McpScope,
+  type McpTaskAnswer,
+  type McpTaskFields,
+  type McpTaskQuestion,
+  type McpTaskStarted,
+  type McpTaskState,
+  type McpToolTask,
   type McpCredentials,
   type McpToolAnnotations,
   type McpNativeToolDescriptor,
@@ -162,6 +168,7 @@ export {
   type McpRemoteHttpConfig,
   type McpRemoteResource,
 } from "./mcp/http/McpHttpServer";
+export type { McpSkill, McpSkills } from "./mcp/http/skills";
 export {
   bearerToken,
   McpApiKeyResolver,
