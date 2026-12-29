@@ -1,5 +1,11 @@
 # Unreleased
 
+## client: `queryConfig.onMutationError`, one handler for failed mutations with no `onError` (#1530)
+
+New, nothing changes without it. `init(RootLayout, { queryConfig: { onMutationError(error, { method, path }) {} } })` is called when a `<Form>`, `useMutation` (and its shorthands) or `useUpload` fails and neither the hook nor the `trigger` call passed an `onError`, so an app can say "not saved" in one place. Not called for `validation_error` and `form_error`, for a cancelled or superseded request, or for an `authentication` refusal `onAuthenticationError` acted on. Before setting it, look for components that show a hook's `error` themselves and have no `onError`: they would show the failure twice; pass `onError: () => {}` there. See [One handler for every failed mutation](docs/data-fetching.md#one-handler-for-every-failed-mutation-onmutationerror).
+
+Fixed: `onError: undefined` passed explicitly to `useMutation` made a failed `trigger` reject with a `TypeError`. It now counts as no `onError`.
+
 ## Remote MCP: `onList` and `answerNote` (#1528)
 
 New, both optional; without them every answer is what it was. `route.mcp.remote.onList` is called once per answered `tools/list` with the caller and the tools listed, so an app can record which list a connection last fetched. `route.mcp.remote.answerNote` gets `onCall`'s event (without `durationMs`) before a tool result is sent, and a string it returns is added as the last text item of `content`, on failed and refused calls too. A throw in either is logged and changes nothing. See [Clients with an outdated tool list](docs/mcp.md#clients-with-an-outdated-tool-list).

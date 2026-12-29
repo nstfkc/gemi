@@ -23,6 +23,16 @@ function isValidationError(error: unknown): error is MutationValidationError {
   return isObject(error) && error.kind === "validation_error";
 }
 
+/**
+ * Whether `<ValidationErrors>` or `<FormError>` renders it, so
+ * `queryConfig.onMutationError` does not hear of it (#1530).
+ *
+ * @internal
+ */
+export function isRenderedError(error: unknown): boolean {
+  return isValidationError(error) || (isObject(error) && error.kind === "form_error");
+}
+
 // A `QueryError`'s refusal, read as the mutation hooks read a body. Read by
 // shape, not `instanceof`, so a copy of the class from another bundle works.
 function unwrapQueryError(error: unknown): unknown {

@@ -206,6 +206,9 @@ To show the failure in words, `error.list(fallback)` gives its messages as a lis
 <Form action="/todos" onError={(error) => toast(error.list("Could not save.")[0])}>
 ```
 
+To show these failures the same way for every form that has no `onError`, set
+[`queryConfig.onMutationError`](./data-fetching.md#one-handler-for-every-failed-mutation-onmutationerror) once.
+
 `onError` also receives the route's typed errors, the bodies its handler answers
 with `HttpResponse.error` / `httpError`. The error types, the full list of guards,
 `isHttpError`, `mutationErrorKind` and the helpers are in [Data Fetching](./data-fetching.md#errors).

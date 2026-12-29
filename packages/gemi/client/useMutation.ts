@@ -15,7 +15,12 @@ import {
 import { realtime } from "./realtime/loader";
 import { reportAuthenticationRefusal } from "./authenticationErrors";
 import { SOCKET_ID_HEADER } from "../services/broadcast/socketHeader";
-import { QueryConfigContext, QueryManagerContext } from "./QueryManagerContext";
+import {
+  QueryConfigContext,
+  QueryManagerContext,
+  type MutationErrorContext,
+  type QueryConfig,
+} from "./QueryManagerContext";
 import { RequestTimeoutError, startRequestTimeout } from "./requestTimeout";
 import type { QueryUpdate } from "./useSetQueryData";
 import { loadLazy } from "./lazyModule";
@@ -75,6 +80,9 @@ type Config<T, E = never> = {
    *
    * It carries `error.list()` and `error.field(name)`.
    *
+   * Without one here or on the `trigger` call, a failure goes to
+   * `queryConfig.onMutationError`, when the app sets one.
+   *
    * Method syntax, so a handler written as `(error: MutationError) => …`
    * before the route had typed errors still compiles.
    */
@@ -108,6 +116,32 @@ type Config<T, E = never> = {
    */
   invalidates?: ReadonlyArray<InvalidationKey>;
 };
+
+// What `<Form>` passes besides `Config`: whether the `onError` it always gives
+// includes one of the caller's.
+type FormConfig = { handlesErrors?: boolean };
+
+/**
+ * Hands a failure nobody took to the app's `queryConfig.onMutationError`
+ * (#1530), except the two kinds `<ValidationErrors>` and `<FormError>` render.
+ * A handler that throws is logged: thrown on, it would reach the hook's own
+ * `catch` and be reported as a second failure.
+ */
+function reportToApp(
+  onMutationError: QueryConfig["onMutationError"],
+  error: unknown,
+  context: MutationErrorContext,
+) {
+  if (!onMutationError) return;
+  // Loaded by now: every failure waited for it in `withErrorHelpers`. If it
+  // could not be, the app hears of the failure whatever its kind.
+  if (mutationExtras.current?.isRenderedError(error)) return;
+  try {
+    onMutationError(error as WithMutationErrorHelpers<MutationError>, context);
+  } catch (thrown) {
+    console.error(thrown);
+  }
+}
 
 type GetPaths = {
   [K in keyof RPC as K extends `GET:${infer P}` ? P : never]: true;
@@ -234,7 +268,8 @@ export function useMutation<
   // and a prefetched payload is committed wholesale — into the query cache too.
   const { clearPrefetchCache } = useContext(ClientRouterContext);
   const { getResource, allResources } = useContext(QueryManagerContext);
-  const appTimeout = useContext(QueryConfigContext)?.mutationTimeout;
+  const appConfig = useContext(QueryConfigContext);
+  const appTimeout = appConfig?.mutationTimeout;
   const [state, setState] = useState<State<T, E>>({
     data: null,
     error: null,
@@ -268,6 +303,8 @@ export function useMutation<
   // through `onError`.
   const [inputs = {}, config] = args ?? [];
   const options = { ...defaultOptions, ...config } as Config<T, E>;
+  const handlesErrors =
+    (config as FormConfig | undefined)?.handlesErrors ?? Boolean(config?.onError);
 
   // Resolves `undefined` rather than rejecting whenever there is no result to
   // hand back: a non-2xx response or a network failure (both already reported
@@ -364,6 +401,13 @@ export function useMutation<
     const socketId = realtime.client?.socketId;
     const timeoutMs = options.timeout ?? appTimeout;
     const timeout = startRequestTimeout(controller, timeoutMs);
+    const toApp = (error: unknown) => {
+      if (handlesErrors || call.onError) return;
+      reportToApp(appConfig?.onMutationError, error, { method, path: finalUrl });
+    };
+    // Set once a 2xx has been read. What throws after that is a callback of
+    // the caller's, not a failed save.
+    let succeeded = false;
     try {
       const response = await fetch(`/api${finalUrl}`, {
         method,
@@ -414,21 +458,24 @@ export function useMutation<
         // keeps it.
         settle((prev) => ({ data: prev.data, error }));
 
-        options.onError(error!);
+        options.onError?.(error!);
         call.onError?.(error!);
         // The caller has its error, unchanged; `onAuthenticationError` hears
         // about an `authentication` refusal as well (#1119).
-        reportAuthenticationRefusal({
+        const taken = reportAuthenticationRefusal({
           source: "mutation",
           path: finalUrl,
           status: response.status,
           body: data,
           headers: response.headers,
           error,
+          onUnhandled: () => toApp(error),
         });
+        if (!taken) toApp(error);
         return;
       }
 
+      succeeded = true;
       clearPrefetchCache?.();
       extras?.applyQueryUpdates(getResource, { ..._params, ...call.params }, options.updates, data);
       options.onSuccess(data);
@@ -460,8 +507,9 @@ export function useMutation<
       }
       // A `TypeError` from `fetch` (no answer) or a `SyntaxError` from
       // reading the body (an answer that was not JSON) — both `Error`s.
-      options.onError(error);
+      options.onError?.(error);
       call.onError?.(error);
+      if (!succeeded) toApp(error);
       // A parallel call's failure doesn't take back another call's result.
       settle((prev) => ({
         data: parallel ? prev.data : null,
@@ -574,6 +622,7 @@ export function useUpload<
   const _params = useParams();
   const { clearPrefetchCache } = useContext(ClientRouterContext);
   const { getResource, allResources } = useContext(QueryManagerContext);
+  const onMutationError = useContext(QueryConfigContext)?.onMutationError;
   const abortRef = useRef<VoidFunction | null>(null);
 
   const [inputs = {}, options = defaultOptions] = args ?? [];
@@ -636,6 +685,12 @@ export function useUpload<
     setState("uploading");
     setProgress(0);
 
+    const toApp = (error: unknown) => {
+      if (options?.onError && options !== defaultOptions) return;
+      reportToApp(onMutationError, error, { method, path: finalUrl });
+    };
+    // As in `useMutation`: past a 2xx that was read, the save did not fail.
+    let succeeded = false;
     try {
       const outcome = await new Promise<
         | { type: "load"; status: number; statusText: string; body: string }
@@ -715,17 +770,20 @@ export function useUpload<
         } catch {
           // Not JSON: not a refusal of gemi's.
         }
-        reportAuthenticationRefusal({
+        const taken = reportAuthenticationRefusal({
           source: "mutation",
           path: finalUrl,
           status: outcome.status,
           body,
           headers: { get: (name) => xhr.getResponseHeader(name) },
           error: failure,
+          onUnhandled: () => toApp(failure),
         });
+        if (!taken) toApp(failure);
         return;
       }
       const json = JSON.parse(outcome.body);
+      succeeded = true;
       clearPrefetchCache?.();
       if (options.updates) {
         (await loadOrNull())?.applyQueryUpdates(getResource, { ..._params, ...call.params }, options.updates, json);
@@ -738,6 +796,7 @@ export function useUpload<
       const failure = await withErrorHelpers(error as MutationError);
       setState("error");
       options?.onError?.(failure);
+      if (!succeeded) toApp(failure);
       return;
     }
   };
