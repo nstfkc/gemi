@@ -280,6 +280,7 @@ export function useQuery<T extends keyof GetRPC>(
   const {
     user: _user,
     mutationTimeout: _mutationTimeout,
+    onMutationError: _onMutationError,
     ...queryConfig
   } = useContext(QueryConfigContext) ?? {};
   const merged = mergeDefinedConfig<Config<Data<T>>>(queryConfig, config);

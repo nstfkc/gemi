@@ -178,6 +178,7 @@ export function useMultipleQuery(
   const {
     user: _user,
     mutationTimeout: _mutationTimeout,
+    onMutationError: _onMutationError,
     ...appConfig
   } = useContext(QueryConfigContext) ?? {};
   const routeParams = useParams();
