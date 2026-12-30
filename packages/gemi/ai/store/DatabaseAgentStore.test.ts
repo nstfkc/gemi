@@ -429,7 +429,7 @@ for (const backend of backends) {
     test("an expired thread is one the store does not have, until the sweep deletes its rows", async () => {
       const expiring = db.store(undefined, undefined, { ttlMs: 60_000 });
       const kept = await expiring.createThread({ userId: 1 });
-      const gone = await expiring.createThread({ userId: 1, ttlMs: 150 });
+      const gone = await expiring.createThread({ userId: 1, ttlMs: 1500 });
       await expiring.appendMessages(gone.threadId, [message("u1", "user", "photo")]);
       await expiring.saveSummary(gone.threadId, summary("u1"));
       expect(await expiring.loadThread(gone.threadId)).toHaveLength(1);
@@ -438,7 +438,7 @@ for (const backend of backends) {
       expect(record.expiresAt).toBeGreaterThanOrEqual(record.createdAt + 59_000);
       expect(record.expiresAt).toBeLessThanOrEqual(record.createdAt + 61_000);
 
-      await sleep(300);
+      await sleep(1600);
       expect(await expiring.loadThread(gone.threadId)).toBeNull();
       expect(await expiring.getThread(gone.threadId)).toBeNull();
       expect(await expiring.loadSummaries(gone.threadId)).toEqual([]);
