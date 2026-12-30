@@ -425,11 +425,17 @@ for (const backend of backends) {
       )) as { n: number | string }[];
       return Number(rows[0]!.n);
     };
+    // Ends a thread's time without waiting for it: a short ttl can also run
+    // out on a slow machine before the test has written to the thread.
+    const expire = async (table: string, threadId: string) => {
+      const quoted = db.dialect === "mysql" || db.dialect === "mariadb" ? `\`${table}\`` : `"${table}"`;
+      await db.connect().unsafe(`UPDATE ${quoted} SET expires_at = ${Date.now() - 1000} WHERE id = '${threadId}'`);
+    };
 
     test("an expired thread is one the store does not have, until the sweep deletes its rows", async () => {
       const expiring = db.store(undefined, undefined, { ttlMs: 60_000 });
       const kept = await expiring.createThread({ userId: 1 });
-      const gone = await expiring.createThread({ userId: 1, ttlMs: 1500 });
+      const gone = await expiring.createThread({ userId: 1, ttlMs: 30_000 });
       await expiring.appendMessages(gone.threadId, [message("u1", "user", "photo")]);
       await expiring.saveSummary(gone.threadId, summary("u1"));
       expect(await expiring.loadThread(gone.threadId)).toHaveLength(1);
@@ -438,7 +444,8 @@ for (const backend of backends) {
       expect(record.expiresAt).toBeGreaterThanOrEqual(record.createdAt + 59_000);
       expect(record.expiresAt).toBeLessThanOrEqual(record.createdAt + 61_000);
 
-      await sleep(1600);
+      // Its time is up now, however long the lines above took.
+      await expire(expiring.threadsTable, gone.threadId);
       expect(await expiring.loadThread(gone.threadId)).toBeNull();
       expect(await expiring.getThread(gone.threadId)).toBeNull();
       expect(await expiring.loadSummaries(gone.threadId)).toEqual([]);
@@ -456,15 +463,20 @@ for (const backend of backends) {
     });
 
     test("a fixed expiry stays put on append; a sliding one moves with it", async () => {
-      const fixed = db.store(undefined, undefined, { ttlMs: 700 });
-      const sliding = db.store(undefined, undefined, { ttlMs: 700, slidingTtl: true });
+      const fixed = db.store(undefined, undefined, { ttlMs: 60_000 });
+      const sliding = db.store(undefined, undefined, { ttlMs: 60_000, slidingTtl: true });
       const a = await fixed.createThread({});
       const b = await sliding.createThread({});
-      await sleep(450);
+      const until = (await fixed.getThread(a.threadId))!.expiresAt!;
+      const slidingUntil = (await sliding.getThread(b.threadId))!.expiresAt!;
+      await sleep(50);
       await fixed.appendMessages(a.threadId, [message("u1", "user", "hi")]);
       await sliding.appendMessages(b.threadId, [message("u1", "user", "hi")]);
-      await sleep(450);
-      // 900 ms after creation, 450 after the append.
+      expect((await fixed.getThread(a.threadId))!.expiresAt).toBe(until);
+      const moved = (await sliding.getThread(b.threadId))!.expiresAt!;
+      expect(moved).toBeGreaterThanOrEqual(slidingUntil + 40);
+      // At the moment both would have ended, only the fixed one has.
+      expect(await fixed.sweepExpired({ now: slidingUntil })).toEqual({ deleted: 1 });
       expect(await fixed.loadThread(a.threadId)).toBeNull();
       expect(await sliding.loadThread(b.threadId)).toHaveLength(1);
     });
