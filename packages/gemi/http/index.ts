@@ -62,10 +62,15 @@ export {
   createFileResponse,
   ViewRouter,
   type CreateViewRPC,
+  type DynamicConfig,
+  type DynamicOptions,
   type FileOutput,
+  type LoadConfig,
+  type RouteBuilder,
   type ViewHandler,
   type StaticViewOptions,
   type StaticNavigationOptions,
+  type ViewRoutes,
 } from "./ViewRouter";
 export { toMiddlewareList, type MiddlewareInput } from "./middlewareList";
 export {

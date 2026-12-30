@@ -32,7 +32,7 @@ describe("RouteTable", () => {
     table.learn(shop);
     expect(table.match("/basket")).toMatchObject({ routePath: "/basket", certain: true });
     expect(table.match("/hello")).toMatchObject({ routePath: "/:slug", certain: true });
-    expect(table.known).toBe("home,shop");
+    expect(table.headers).toEqual({ "x-gemi-parts": "home,shop" });
     expect(table.cssOf("/basket")).toEqual(["shell.css", "basket.css"]);
     expect(table.modulesOf("/basket")).toEqual(["/shell.js", "/basket.js", "/lib.js"]);
     expect(table.cssOf("/nowhere")).toEqual([]);
@@ -52,5 +52,21 @@ describe("RouteTable", () => {
     const table = new RouteTable(home);
     expect(table.match("/a%2Fb")?.params).toEqual({ slug: "a/b" });
     expect(table.match("/%E0%A4%A")?.params).toEqual({});
+  });
+
+  test("another version's routes replace all of these", () => {
+    const table = new RouteTable(home);
+    expect(table.takes("v1")).toBe(true);
+    // The first version named goes with what the document had.
+    table.renew("v1");
+    table.confirm("/hello", "/:slug");
+    expect(table.headers).toEqual({ "x-gemi-parts": "home", "x-gemi-routes": "v1" });
+    table.renew(undefined);
+    table.renew("v1");
+    expect(table.match("/hello")?.certain).toBe(true);
+    expect([table.takes(undefined), table.takes("v1"), table.takes("v2")]).toEqual([true, true, false]);
+    table.renew("v2");
+    expect(table.match("/hello")).toBeNull();
+    expect(table.headers).toEqual({ "x-gemi-parts": "", "x-gemi-routes": "v2" });
   });
 });

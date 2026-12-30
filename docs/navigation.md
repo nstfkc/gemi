@@ -175,6 +175,11 @@ runs them (rate limits excepted). A refusal is silent, and the routes of a
 router a page does not reach by itself are not in its HTML. That is not access
 control: guard the routes themselves, as before.
 
+Routes that come from a [`this.dynamic(...)`](./routing.md#routes-that-are-data--thisdynamic)
+have a version. When a navigation is answered with another one, because the site
+was published in the meantime, the page forgets the routes it had and takes the
+new ones.
+
 A link to a `this.file(...)` route, a `.static()` page or a path under `/api`
 loads the document.
 

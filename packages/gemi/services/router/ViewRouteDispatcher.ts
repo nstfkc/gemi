@@ -6,7 +6,6 @@ import { GEMI_REQUEST_BREAKER_ERROR, RespondWith, respondWithResponse } from "..
 import { type CarriedContext, ensureSessionId, RequestContext } from "../../http/requestContext";
 import type { RouterMiddleware } from "../../http/Router";
 import {
-  createFlatViewRoutes,
   type FlatViewRoutes,
   type ViewRouteExec,
 } from "./createFlatViewRoutes";
@@ -30,11 +29,12 @@ import { cloneElement, createElement, Fragment, type ReactElement } from "react"
 import { documentChildren } from "../../client/documentTree";
 
 import { createFileResponse, type FileOutput, type ViewRoutes } from "../../http/ViewRouter";
-import { createRouteManifest } from "./createRouteManifest";
-import { NO_CLIENT_BUILD, RouteParts, type ClientBuild } from "./routeParts";
+import { ViewRouteTables, type ViewRouteTable } from "./ViewRouteTable";
+import { NO_CLIENT_BUILD, type ClientBuild } from "./routeParts";
 import {
   MAX_ASKED_PATHS,
   ROUTE_PARTS_HEADER,
+  ROUTES_VERSION_HEADER,
   ROUTE_PARTS_PATH,
   type MatchedRoute,
   type RoutePart,
@@ -288,13 +288,27 @@ export function viewDataBreakResponse(api: Record<string, any>, pageUrl?: string
   });
 }
 
+/**
+ * What `pathname` could name a route by: as it is (a file at `/data.json`),
+ * without the suffix that asks for a page's data or image, and each of those
+ * without its locale.
+ */
+function possibleRoutePaths(pathname: string, supportedLocales: string[]): string[] {
+  const paths = [pathname.replace(/\.(json|og)$/, "") || "/", pathname];
+  const withoutLocale = paths.map((path) => {
+    const [, first, ...rest] = path.split("/");
+    return supportedLocales.includes(first) ? `/${rest.join("/")}` : path;
+  });
+  return [...new Set([...withoutLocale, ...paths])];
+}
+
 export class ViewRouteDispatcher {
   static token = "router.view";
 
+  /** The app's own routes. A request's are `tables.resolve(...)`. */
   flatViewRoutes: FlatViewRoutes = {};
   routeManifest: Record<string, string[]> = {};
-  /** The route table as browsers get it: a page's own part, not all of it. */
-  private readonly routeParts: RouteParts;
+  private readonly tables: ViewRouteTables;
   /**
    * The client build's files per view, set by the server at boot. `null` for a
    * caller that is not one of the servers; the document then names whatever
@@ -327,10 +341,10 @@ export class ViewRouteDispatcher {
   private shellReporter = createShellContentReporter();
 
   /**
-   * `modulepreload` elements per route, built once instead of per request —
+   * `modulepreload` elements per view chain, built once instead of per request —
    * everything they derive from (the built chunk graph, the client entry) is
    * fixed at boot, and React elements are immutable, so one set is reusable
-   * across every render of that route.
+   * across every render of it.
    *
    * Keyed on the manifest object rather than a plain field so a process that
    * ever renders against two of them — a test suite, most obviously — can
@@ -338,7 +352,7 @@ export class ViewRouteDispatcher {
    */
   private preloadCache = new WeakMap<
     object,
-    { clientEntry: unknown; byRoute: Map<string, any[]> }
+    { clientEntry: unknown; byViews: Map<string, any[]> }
   >();
 
   private readonly hooks: Required<
@@ -422,19 +436,20 @@ export class ViewRouteDispatcher {
     this.requiredViews = Object.fromEntries(
       authViewRequirements(auth).map(({ view, requiredBy }) => [view, requiredBy]),
     );
-    this.flatViewRoutes = createFlatViewRoutes(routes);
     // A group that owns `/assets` (#1015) is served there whenever the build
     // has no file, so its routes are reachable.
-    if (!this.assetRoutes) {
-      assertNoReservedRoutePaths(Object.keys(this.flatViewRoutes));
-    }
-    this.routeManifest = createRouteManifest(routes);
+    this.tables = new ViewRouteTables(
+      routes,
+      this.assetRoutes ? undefined : assertNoReservedRoutePaths,
+    );
+    this.flatViewRoutes = this.tables.base.flat;
+    this.routeManifest = this.tables.base.manifest;
     this.componentTree = createComponentTree(routes);
     this.flatComponentTree = flattenComponentTree(this.componentTree);
-    this.staticRoutes = Object.entries(this.flatViewRoutes)
-      .filter(([, route]) => route.static)
-      .map(([path]) => path);
-    this.routeParts = new RouteParts(routes, this.routeManifest, this.staticRoutes);
+    this.staticRoutes = this.tables.base.staticRoutes;
+    for (const view of this.tables.dynamicViews) {
+      if (!this.flatComponentTree.includes(view)) this.flatComponentTree.push(view);
+    }
     // A static view's own document layout is a view module like any other —
     // the servers load every name in this list up front — but it is in no
     // route's chain, so it would not be here otherwise.
@@ -512,9 +527,11 @@ export class ViewRouteDispatcher {
     clientEntry?: { module: string; preload: string[] };
     modulePreloadManifest?: Record<string, string[]>;
     views: string[];
-    routeKey: string;
   }) {
-    const { clientEntry, modulePreloadManifest, views, routeKey } = args;
+    const { clientEntry, modulePreloadManifest, views } = args;
+    // By what the route renders: one pattern can be another page in the next
+    // site's config (`this.dynamic`).
+    const key = views.join("|");
 
     const build = () => {
       const hrefs = new Set<string>(clientEntry?.preload ?? []);
@@ -539,13 +556,13 @@ export class ViewRouteDispatcher {
 
     let cached = this.preloadCache.get(modulePreloadManifest);
     if (!cached || cached.clientEntry !== clientEntry) {
-      cached = { clientEntry, byRoute: new Map() };
+      cached = { clientEntry, byViews: new Map() };
       this.preloadCache.set(modulePreloadManifest, cached);
     }
-    let links = cached.byRoute.get(routeKey);
+    let links = cached.byViews.get(key);
     if (!links) {
       links = build();
-      cached.byRoute.set(routeKey, links);
+      cached.byViews.set(key, links);
     }
     return links;
   }
@@ -715,6 +732,8 @@ export class ViewRouteDispatcher {
 
   private async render(props: {
     req: HttpRequest;
+    /** The route table the request was matched in. */
+    table: ViewRouteTable;
     /**
      * Re-enters the kernel + request AsyncLocalStorage scopes captured while
      * the request was live. Every stream lifecycle callback below runs after
@@ -762,6 +781,7 @@ export class ViewRouteDispatcher {
   }) {
     const {
       req,
+      table,
       runInRequestScope,
       csrfTokenHMAC,
       currentPathName,
@@ -825,7 +845,9 @@ export class ViewRouteDispatcher {
           currentPath: pathname,
           searchParams: url.search,
           is404: !currentPathName ? true : false,
-          views: this.routeManifest[currentPathName] ?? ["404"],
+          views: table.manifest[currentPathName] ?? ["404"],
+          // Sent back with every navigation (`ROUTES_VERSION_HEADER`).
+          ...(table.version ? { version: table.version } : {}),
           // Only on the document: a client-side navigation never changes host.
           domain: req.domain ? clientDomain(req) : null,
         },
@@ -843,7 +865,7 @@ export class ViewRouteDispatcher {
     };
 
     const Root = this.root;
-    const currentViews = this.routeManifest[currentPathName];
+    const currentViews = table.manifest[currentPathName];
     return async (params: {
       /**
        * `static` is set for a static view, which has no client to load CSS
@@ -928,7 +950,7 @@ export class ViewRouteDispatcher {
         css: cssManifest ?? {},
         preload: modulePreloadManifest ?? {},
       };
-      const { id: partId, chunks, ...part } = this.routeParts.part(currentPathName, build);
+      const { id: partId, chunks, ...part } = table.parts.part(currentPathName, build);
 
       const bootstrapScriptContent = (data: string) =>
         [
@@ -1085,7 +1107,6 @@ export class ViewRouteDispatcher {
           clientEntry,
           modulePreloadManifest,
           views: currentViews ?? ["404"],
-          routeKey: currentPathName ?? "404",
         }),
         cspNonce,
       );
@@ -1327,13 +1348,19 @@ export class ViewRouteDispatcher {
    * browser does not have it yet.
    */
   private routeAnswer(
+    table: ViewRouteTable,
     routePath: string,
     params: Record<string, any>,
     knownParts: Set<string>,
   ): { route: MatchedRoute; part?: RoutePart } {
-    const part = this.routeParts.part(routePath, this.clientBuild ?? NO_CLIENT_BUILD);
+    const part = table.parts.part(routePath, this.clientBuild ?? NO_CLIENT_BUILD);
     return {
-      route: { routePath, views: this.routeManifest[routePath] ?? [], params },
+      route: {
+        routePath,
+        views: table.manifest[routePath] ?? [],
+        params,
+        ...(table.version ? { version: table.version } : {}),
+      },
       ...(knownParts.has(part.id) ? {} : { part }),
     };
   }
@@ -1356,6 +1383,8 @@ export class ViewRouteDispatcher {
   ): Promise<Response> {
     const knownParts = knownPartIds(req) ?? new Set<string>();
     const answer: RoutePartsAnswer = { parts: [], routes: {} };
+    let version = req.headers.get(ROUTES_VERSION_HEADER);
+    const chosenConfigs = new Map();
     // Decided once per part: every link into a guarded section would
     // otherwise run the guard again.
     const allowed = new Map<string, boolean>();
@@ -1364,39 +1393,56 @@ export class ViewRouteDispatcher {
     for (const path of paths) {
       if (!/^\/(?!\/)/.test(path)) continue;
       const target = new URL(path, url.origin);
-      const match = matchViewRoute(this.flatViewRoutes, target.pathname);
-      if (!match || match.route.segments.at(-1)?.viewPath === "FILE") continue;
+      const { table } = await this.tables.resolve(
+        [target.pathname],
+        (match) => this.pageRequest(req, target, match),
+        chosenConfigs,
+      );
+      // The page is from before a publish: it learns that from its next
+      // navigation, whose answer replaces the routes it has.
+      if (version && table.version && table.version !== version) continue;
+      const match = matchViewRoute(table.flat, target.pathname);
+      if (!match || match.route.dynamic || match.route.segments.at(-1)?.viewPath === "FILE") {
+        continue;
+      }
 
-      const part = this.routeParts.part(match.routePath, this.clientBuild ?? NO_CLIENT_BUILD);
+      const part = table.parts.part(match.routePath, this.clientBuild ?? NO_CLIENT_BUILD);
       if (!knownParts.has(part.id)) {
         if (!allowed.has(part.id)) {
-          const passes = await this.passesGate(req, target, match, carried);
+          const passes = await this.passesGate(req, target, table, match, carried);
           allowed.set(part.id, passes);
           if (passes) answer.parts.push(part);
         }
         if (!allowed.get(part.id)) continue;
       }
       answer.routes[path] = match.routePath;
+      if (table.version) answer.version = version = table.version;
     }
 
     return Response.json(answer, { headers: { "Cache-Control": "private, no-store" } });
+  }
+
+  /** `req`'s visitor asking for the page at `target`. */
+  private pageRequest(req: Request, target: URL, match: ViewRouteMatch) {
+    const pageRequest = new Request(target, { headers: req.headers });
+    const domain = requestDomain(req);
+    if (domain) setRequestDomain(pageRequest, domain);
+    return new HttpRequest<any, any>(pageRequest, match.params, "view", match.routePath);
   }
 
   /** Whether `req`'s visitor gets past the routers and layouts around a route. */
   private async passesGate(
     req: Request,
     target: URL,
+    table: ViewRouteTable,
     match: ViewRouteMatch,
     carried?: CarriedContext | null,
   ): Promise<boolean> {
-    const { middleware, features } = this.routeParts.gate(match.routePath);
+    const { middleware, features } = table.parts.gate(match.routePath);
     if (middleware.length === 0 && features.length === 0) return true;
 
     // The page's own request, as its middleware would see it.
-    const pageRequest = new Request(target, { headers: req.headers });
-    const domain = requestDomain(req);
-    if (domain) setRequestDomain(pageRequest, domain);
-    const httpRequest = new HttpRequest(pageRequest, match.params, "view", match.routePath);
+    const httpRequest = this.pageRequest(req, target, match);
     return await RequestContext.run(
       httpRequest,
       async () => {
@@ -1419,10 +1465,16 @@ export class ViewRouteDispatcher {
     if (url.pathname === ROUTE_PARTS_PATH && (req.method === "GET" || req.method === "HEAD")) {
       return await this.handleRouteParts(req, url, carried);
     }
+    // One table for all of the request: what the path is a suffix, a locale or
+    // a route of depends on the routes, and a publish may come in between.
+    const { table, failure } = await this.tables.resolve(
+      possibleRoutePaths(url.pathname, app(Translator).supportedLocales),
+      (match) => new HttpRequest<any, any>(req, match.params, "view", match.routePath),
+    );
     // A file route declared at the literal path (`/.well-known/x.json`) is
     // that file, not a view's data URL (#1275). Only the suffix is cut.
-    const isViewDataRequest = isViewDataPath(this.flatViewRoutes, url.pathname);
-    const isOgRequest = isViewOgPath(this.flatViewRoutes, url.pathname);
+    const isViewDataRequest = isViewDataPath(table.flat, url.pathname);
+    const isOgRequest = isViewOgPath(table.flat, url.pathname);
     const urlPathnameWithLocale = isViewDataRequest
       ? url.pathname.slice(0, -".json".length)
       : isOgRequest
@@ -1437,7 +1489,7 @@ export class ViewRouteDispatcher {
     const translator = app(Translator);
 
     // The route the path names as it stands, before any locale is read off it.
-    const directMatch = matchViewRoute(this.flatViewRoutes, urlPathnameWithLocale);
+    const directMatch = matchViewRoute(table.flat, urlPathnameWithLocale);
 
     // Whether this request takes part in locale routing at all: a locale-aware
     // app, on a view tree that did not opt out (`localeRouting: "off"`, e.g. a
@@ -1552,7 +1604,7 @@ export class ViewRouteDispatcher {
     let fileRoute = false;
 
     try {
-      let match = matchViewRoute(this.flatViewRoutes, urlPathname);
+      let match = matchViewRoute(table.flat, urlPathname);
       // A `"no-locale"` route has no locale-prefixed URL: `/tr-TR/about` is
       // not its page under another name.
       if (urlLocale && match?.route.middleware.includes(NO_LOCALE_DIRECTIVE)) {
@@ -1563,6 +1615,14 @@ export class ViewRouteDispatcher {
         currentPathName = match.routePath;
         params = match.params;
         handlers = match.route.exec;
+        if (match.route.dynamic && failure) {
+          // Its config, not its page, but reported and answered like one.
+          handlers = [
+            () => {
+              throw failure.error;
+            },
+          ];
+        }
         middlewares = match.route.middleware;
         featureGates = match.route.features;
         noStream = middlewares.includes("no-stream");
@@ -1574,8 +1634,11 @@ export class ViewRouteDispatcher {
         // tree, and the client has nothing to carry forward yet.
         if (isViewDataRequest && this.partialRendering) {
           const from = req.headers.get(PARTIAL_RENDER_HEADER);
+          // What the client has was rendered with the routes it names. With
+          // others, only what is outside every config is still the same.
+          const sameRoutes = req.headers.get(ROUTES_VERSION_HEADER) === table.version;
           const plan = resolvePartialRender({
-            flatViewRoutes: this.flatViewRoutes,
+            flatViewRoutes: sameRoutes ? table.flat : this.flatViewRoutes,
             supportedLocales: app(Translator).supportedLocales,
             from,
             origin: url.origin,
@@ -1601,7 +1664,13 @@ export class ViewRouteDispatcher {
     // A client router that does not have this route yet asks, though, and is
     // told to load the page (`x-gemi-parts`), as it is for a file: a handler
     // that writes one must not run for a payload nothing would read.
-    const knownParts = isViewDataRequest ? knownPartIds(req) : null;
+    const heldVersion = req.headers.get(ROUTES_VERSION_HEADER);
+    const knownParts = !isViewDataRequest
+      ? null
+      : // It forgets the routes of another version when it gets this one's.
+        heldVersion && table.version && heldVersion !== table.version && knownPartIds(req)
+        ? new Set<string>()
+        : knownPartIds(req);
     if (knownParts && (staticView || fileRoute)) {
       return Response.json(
         { document: true },
@@ -2026,7 +2095,7 @@ export class ViewRouteDispatcher {
           headers.set("Content-Type", "application/x-ndjson; charset=utf-8");
           // The body depends on the route the client came from, so no shared
           // cache may serve one client's partial response to another.
-          headers.append("Vary", `${PARTIAL_RENDER_HEADER}, ${ROUTE_PARTS_HEADER}`);
+          headers.append("Vary", `${PARTIAL_RENDER_HEADER}, ${ROUTE_PARTS_HEADER}, ${ROUTES_VERSION_HEADER}`);
 
           cookies.forEach((cookie) => headers.append("Set-Cookie", cookie.toString()));
           privateWhenSettingCookies(headers, currentPathName);
@@ -2056,7 +2125,7 @@ export class ViewRouteDispatcher {
             // Only for a client that asks, and never for a request that became
             // the `404` view: a refused route is not named.
             ...(knownParts && currentPathName !== null
-              ? this.routeAnswer(currentPathName, params, knownParts)
+              ? this.routeAnswer(table, currentPathName, params, knownParts)
               : {}),
           };
 
@@ -2157,6 +2226,7 @@ export class ViewRouteDispatcher {
 
         return await this.render({
           req: httpRequest,
+          table,
           runInRequestScope,
           csrfTokenHMAC: Buffer.from(""),
           currentPathName,

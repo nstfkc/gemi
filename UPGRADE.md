@@ -1,5 +1,9 @@
 # Unreleased
 
+## `this.dynamic(loadConfig, { views })`: view routes that are data
+
+New, nothing changes without it. A view router can mount routes an async function chooses per request, for an app whose pages its customers make: `"(site)/": this.dynamic(loadConfig, { views })`, where `loadConfig(req, r)` answers `{ version, routes }` or `null`. Layouts nest and stay mounted, and a publish shows on the visitor's next click without a reload. See [Routes that are data](docs/routing.md#routes-that-are-data--thisdynamic). `LoadConfig`, `DynamicConfig`, `DynamicOptions`, `RouteBuilder` and `ViewRoutes` are exported from `gemi/http`.
+
 ## A page is sent its own router's routes, not the whole route table
 
 Every document used to carry the full route table, the component tree and the chunk, stylesheet and preload lists of every view. It now carries those of its own router and the routers around it, and the router learns the rest from the links on the page and from the navigations themselves. See [What a page knows of your routes](docs/navigation.md#what-a-page-knows-of-your-routes). Nothing to change in an app that uses `Link`, `useNavigate` and `Redirect`.

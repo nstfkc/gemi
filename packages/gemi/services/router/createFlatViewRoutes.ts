@@ -1,5 +1,5 @@
 import type { HttpRequest } from "../../http";
-import type { StaticViewOptions, ViewRoutes } from "../../http/ViewRouter";
+import type { DynamicRoute, StaticViewOptions, ViewRoutes } from "../../http/ViewRouter";
 import { compareRouteSpecificity } from "../../utils/routeSpecificity";
 
 export type ViewRouteExec = (req: HttpRequest<any, any>) => any; // TODO: fix type
@@ -39,6 +39,8 @@ export type FlatViewRoutes = Record<
      * the layouts above it render into the same static document.
      */
     static?: StaticViewOptions;
+    /** Set where a `this.dynamic(...)` stands whose config is not in the table. */
+    dynamic?: DynamicRoute;
   }
 >;
 
@@ -87,7 +89,7 @@ export function createFlatViewRoutes(routes: ViewRoutes) {
 
         for (const [
           path,
-          { exec, middleware, segments, features, static: staticOptions },
+          { exec, middleware, segments, features, static: staticOptions, dynamic },
         ] of Object.entries(result)) {
           const _key = joinRoutePath(routePath, path);
 
@@ -108,6 +110,7 @@ export function createFlatViewRoutes(routes: ViewRoutes) {
               ...prefixSegments(routePath, segments),
             ],
             ...(staticOptions ? { static: staticOptions } : {}),
+            ...(dynamic ? { dynamic } : {}),
           };
         }
       } else {
@@ -122,6 +125,7 @@ export function createFlatViewRoutes(routes: ViewRoutes) {
           ...("staticOptions" in route && route.staticOptions
             ? { static: route.staticOptions }
             : {}),
+          ...("kind" in route && route.kind === "dynamic" ? { dynamic: route } : {}),
         };
       }
     } else {
@@ -129,7 +133,7 @@ export function createFlatViewRoutes(routes: ViewRoutes) {
       const result = createFlatViewRoutes(router.routes);
       for (const [
         path,
-        { exec, middleware, viewPath, segments, features, static: staticOptions },
+        { exec, middleware, viewPath, segments, features, static: staticOptions, dynamic },
       ] of Object.entries(result)) {
         const _key = joinRoutePath(routePath, path);
         flatRoutes[removeGroupPrefix(_key)] = {
@@ -139,6 +143,7 @@ export function createFlatViewRoutes(routes: ViewRoutes) {
           viewPath,
           segments: prefixSegments(routePath, segments),
           ...(staticOptions ? { static: staticOptions } : {}),
+          ...(dynamic ? { dynamic } : {}),
         };
       }
     }

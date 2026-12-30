@@ -25,6 +25,8 @@ export interface ServerDataContextValue {
     is404: boolean;
     /** The view chain the document was rendered with. */
     views?: string[];
+    /** The version of the routes, with `this.dynamic(...)`. */
+    version?: string;
     searchParams: string;
     urlLocaleSegment: string | null;
     /** The `route.domains` group the page was served under; `null` without `route.domains`. */

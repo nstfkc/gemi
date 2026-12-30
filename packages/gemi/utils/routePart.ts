@@ -8,6 +8,14 @@
 export const ROUTE_PARTS_HEADER = "x-gemi-parts";
 
 /**
+ * The version of the routes a page has, for an app with `this.dynamic(...)`:
+ * sent on the same requests, once a document or an answer has named one. The
+ * routes of another version are not the page's any more, whatever they are
+ * called.
+ */
+export const ROUTES_VERSION_HEADER = "x-gemi-routes";
+
+/**
  * Where the browser asks which routes the links on a page lead to. Ends in
  * `.json` like every other navigation payload, so it is answered with the
  * build it came from.
@@ -41,6 +49,8 @@ export interface MatchedRoute {
   routePath: string;
   views: string[];
   params: Record<string, string>;
+  /** Set for an app with `this.dynamic(...)`: the version of its routes. */
+  version?: string;
 }
 
 /** What `ROUTE_PARTS_PATH` answers. */
@@ -48,4 +58,6 @@ export interface RoutePartsAnswer {
   parts: RoutePart[];
   /** The route pattern of each path asked about whose part the browser may have. */
   routes: Record<string, string>;
+  /** The version of the routes it names, as `MatchedRoute.version`. */
+  version?: string;
 }

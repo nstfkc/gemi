@@ -32,12 +32,13 @@ export function createComponentTree(routes: ViewRoutes): ComponentTree {
         continue;
       }
 
-      // File and redirect routes never resolve to a component.
+      // File and redirect routes never resolve to a component, and a dynamic one
+      // only through its config.
       if (viewPath === "REDIRECT") {
         continue;
       }
 
-      if (viewPath === "FILE") {
+      if (viewPath === "FILE" || viewPath === "DYNAMIC") {
         continue;
       }
 
