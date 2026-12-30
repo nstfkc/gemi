@@ -2034,4 +2034,7 @@ init(RootLayout, {
 ```
 
 A mutation's caller still gets its error, unchanged (`isAuthenticationError(error)` is true),
-before the check runs, so code that already handles it keeps working.
+before the check runs, so code that already handles it keeps working. A mutation with no
+`onError` is not also reported to
+[`queryConfig.onMutationError`](./data-fetching.md#one-handler-for-every-failed-mutation-onmutationerror)
+when this hook acts on it.

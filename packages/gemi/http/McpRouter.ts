@@ -10,6 +10,7 @@ import type {
   McpCredentials,
   McpScope,
   McpToolAnnotations,
+  McpToolTask,
   McpUnaskedAnswer,
   McpUnaskedCall,
 } from "../services/mcp/McpRegistry";
@@ -680,6 +681,63 @@ type ApprovalMessageMeta<In> = {
     | ((input: In, call: McpUnaskedCall) => McpUnaskedAnswer | Promise<McpUnaskedAnswer>);
 };
 
+/**
+ * `task` (#1533), typed by what the route answers and what the tool does.
+ */
+type TaskMeta<Data, Result> = {
+  /**
+   * Lets a remote client follow work the route starts, instead of the model
+   * asking a second tool how it is going: MCP's tasks extension. Read only
+   * for a client that declares `io.modelcontextprotocol/tasks`; every other
+   * one, and an in-process agent, is answered as if it were not here.
+   *
+   * ```ts
+   * "make-video": this.fromApiRoute("POST", "/videos", {
+   *   description: "Makes a video",
+   *   input: s.object({ prompt: s.string() }),
+   *   task: {
+   *     start: (job) => (job.status === "running" ? { taskId: job.id, pollIntervalMs: 5000 } : null),
+   *     get: async (id, caller) => videoTask(await Job.of(caller.req.ctx().user, id)),
+   *     cancel: async (id, caller) => videoTask(await Job.stop(caller.req.ctx().user, id)),
+   *   },
+   * }),
+   * ```
+   *
+   * gemi stores nothing: the id is the app's, and the app's own record of the
+   * work is the only one, so a restart or another instance answers the same.
+   */
+  task?: {
+    /**
+     * Asked once the route has answered 2xx, in place of `result`, with the
+     * route's JSON and the call. The route has run as ever, its middleware
+     * and the approval included, and should have only started the work.
+     * `null` when there is nothing to follow (it is done already, or was
+     * turned down): the call is then answered as it is without tasks.
+     */
+    start: McpToolTask<Data, Result>["start"];
+    /**
+     * Where the work is. `null` when there is none by that id, or none the
+     * caller may see. gemi has checked that the credential is the one that
+     * started it, and still reaches the tool; whether its user may still see
+     * the work is the app's to check, as in a route. A throw is logged and
+     * answered as an internal error, which a client may ask again after.
+     */
+    get: McpToolTask<Data, Result>["get"];
+    /**
+     * The user's answers to the questions an `input_required` state asked, by
+     * key. Needed by a task that asks any. Ignore a key that is not open: the
+     * client may send an answer twice.
+     */
+    update?: McpToolTask<Data, Result>["update"];
+    /**
+     * The client asks for the work to stop. Answers where it is then, which
+     * need not be `cancelled` yet. Without it a cancel is acknowledged and
+     * the work goes on.
+     */
+    cancel?: McpToolTask<Data, Result>["cancel"];
+  };
+};
+
 export type McpRouteMeta<
   H,
   K,
@@ -697,7 +755,8 @@ export type McpRouteMeta<
   ToolInputMeta<BodyOf<H>, I, TI> &
   ParamsMeta<K, P> &
   FilesMeta<BodyOf<H>, F> &
-  ResultMeta<H, O, RR>;
+  ResultMeta<H, O, RR> &
+  TaskMeta<DataOf<H>, NoInfer<McpToolOutput<H, O, RR>>>;
 
 // --- the tool's types, for the client (#771) ---------------------------------
 
@@ -760,6 +819,7 @@ export type McpRouteMetaRuntime = {
   output?: AnySchema;
   approvalMessage?: McpApprovalMessage;
   approvalUnavailable?: McpApprovalUnavailable;
+  task?: McpToolTask;
 };
 
 /**

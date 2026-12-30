@@ -666,6 +666,31 @@ remote: {
 - **No scope of its own.** Every authenticated caller lists and reads every resource: the document is static UI, and the data comes from the tool call, which its scopes gate.
 - **Not a tool call.** `onCall` is not told of resource requests, so its log stays a log of tool calls.
 
+### Skills: instructions loaded when needed
+
+`server.instructions` is read on every connection and has to stay short. A skill is a folder of instructions (a `SKILL.md` and the files it refers to) that a client with MCP's skills extension (`io.modelcontextprotocol/skills`, Claude has it) loads only when it needs it. `skills` answers the ones a caller is offered (#1533):
+
+```ts
+remote: {
+  enabled: true,
+  // url, resolvers, ...
+  skills: (caller) => [
+    {
+      name: "import-products",
+      description: "How to import a seller's products from a website or a file. Use it before import_products.",
+      files: { "SKILL.md": importing, "references/fields.md": fields },
+    },
+  ],
+},
+```
+
+- **`name`** is lower-case letters, digits and single hyphens, at most 64. **`description`** (at most 1,024 characters) is all the client reads before it loads the skill, so say what it is for and when to use it.
+- **`files`** maps a path in the skill to its text. `SKILL.md` is required. Without YAML frontmatter it is served with one gemi writes from `name` and `description`; one that has it (for `license` or `metadata`) must give the same two there. At most 512 files and 16 MiB.
+- **Methods.** `skills/list` and `skills/get` answer each skill's frontmatter and its files' URIs (`skill://import-products/SKILL.md`), sizes and SHA-256 digests, and `resources/read` serves the files. `server/discover` declares the extension and the `resources` capability.
+- **Per caller.** `skills` is asked on each of those requests with the remote caller (`caller.principal`: its user, scopes and grant `context`), so it can follow the scopes as the tool list does. It should be quick. A skill the caller is not offered is not found (`-32602`).
+- **Only for 2026-07-28 clients.** An older client sees neither the capability nor the methods, so keep what every client must know in `server.instructions`.
+- A throw, or a skill no client could load, is logged and answered `-32603 Internal error.` `onCall` is not told of skill requests.
+
 ### Scopes: which tools a caller sees
 
 `McpRouter.scopes` maps scope names to tools by `tags` and by `names`. A remote caller lists and calls only the tools its scopes reach; any other tool answers as if it did not exist. A router without `scopes` has a single scope, `"mcp"`, that reaches every tool.
@@ -731,6 +756,56 @@ remote: { /* ... */ resolvers: [mcpOAuth], nonces: mcpOAuthStore.nonces() },
 ### Progress and cancellation
 
 A route reports progress with `req.reportProgress({ progress, total?, message? })`, which answers `false` when nobody is listening. When the client asked for progress, the response is a stream of `notifications/progress` followed by the result. When the client closes the stream or sends `notifications/cancelled`, the dispatched request's `signal` aborts.
+
+### Tasks: work that goes on after the call
+
+A route that starts long work (a video, an import, a build) answers at once, and the model then has to ask a second tool how it is going. A client that supports MCP's tasks extension (`io.modelcontextprotocol/tasks`, Claude does) can follow the work itself. Give the tool a `task` (#1533):
+
+```ts
+"make-video": this.fromApiRoute("POST", "/videos", {
+  description: "Makes a video",
+  input: s.object({ prompt: s.string() }),
+  result: (job) => ({ status: job.status, video: job.url }),
+  task: {
+    // The route has started the work and answered `job`. null: nothing to follow.
+    start: (job) => (job.status === "running" ? { taskId: job.id, pollIntervalMs: 5000 } : null),
+    get: async (id, caller) => videoTask(await VideoJob.of(caller.req.ctx().user, id)),
+    cancel: async (id, caller) => videoTask(await VideoJob.stop(caller.req.ctx().user, id)),
+  },
+}),
+```
+
+```ts
+function videoTask(job: VideoJob | null): McpTaskState<{ status: string; video: string | null }> | null {
+  if (!job) return null; // "Task not found"
+  if (job.status === "running") return { status: "working", statusMessage: `${job.percent}% drawn` };
+  if (job.status === "stopped") return { status: "cancelled" };
+  if (job.status === "refused") return { status: "completed", error: job.reason };
+  return { status: "completed", result: { status: job.status, video: job.url } };
+}
+```
+
+- **Only for a client that declares the extension**, on a 2026-07-28 request. Every other client, and an in-process agent, is answered as if `task` were not there, so keep the tool that reads the progress for them. `server/discover` declares the extension when any tool has a `task`.
+- **`start(data, call)`** runs after the route has answered 2xx, in place of `result`: the route's middleware, the tool's scopes and its approval have all run as ever. It answers `{ taskId, pollIntervalMs?, ttlMs?, statusMessage? }`, or `null` for a call with nothing to follow (it is done already, or was turned down), which is then answered as without tasks. A throw is a failed call, logged, as a `result`'s is.
+- **`get(taskId, caller)`** answers where the work is, an `McpTaskState`:
+
+  | `status` | With |
+  |---|---|
+  | `working` | |
+  | `input_required` | `inputRequests`: `{ [key]: { message, requestedSchema } }`, each asked of the user once. Never use a key twice in a task. Needs an `update`, and a client that can elicit. |
+  | `completed` | `result`: what the tool answers without tasks (after its own `result`), held to its `output`. Or `error`: a failed call the model reads, as an `McpToolError`'s message. |
+  | `failed` | `message`: the server could not carry the work out. |
+  | `cancelled` | |
+
+  Each may also give `statusMessage`, `pollIntervalMs`, `ttlMs` and `updatedAt`. `null` is "Task not found".
+- **`update(taskId, answers, caller)`** is handed the user's answers, `{ [key]: { action, content? } }`. Check `content`, and ignore a key that is not open: the client may send an answer twice.
+- **`cancel(taskId, caller)`** stops the work and answers its state, which need not be `cancelled` yet. Without it a cancel is acknowledged and the work goes on.
+- **The task is yours.** gemi stores nothing, so a restart or another instance answers the same. The client is given a longer id with yours in it, signed with `SECRET` and bound to the credential and the tool. The id of another credential, a forged one, and one whose tool the credential no longer reaches are all "Task not found". A user who disconnects and connects again has a new credential, and the old one's tasks are not found. Whether the user may still see the work is for `get` to check, as in a route.
+- **`taskId`** is visible ASCII without spaces, at most 512 characters. Keep it short, a UUID say: some clients take at most 128 characters for the whole id.
+- A hook that throws is logged and answered `-32603 Internal error.`
+- Each `tasks/*` request is authenticated and spends the credential's rate limit, so leave `pollIntervalMs` at seconds.
+
+`onCall` reports the start, each `tasks/get` that finds the work finished, and each `tasks/cancel`; see [`task`](#auditing-calls) on the event.
 
 ### Files
 
@@ -834,13 +909,14 @@ remote: {
 | `message`, `status`, `error` | What the client was told, the route's error status, and, for an unexpected failure, what was thrown (logged; the client is only told the tool failed). |
 | `approved` | Whether the user approved this call. |
 | `approvalAsked` | Whether the user was asked (#1515). `false` with `approved: false` and `outcome: "ok"` on a `requiresApproval` tool is a call that ran without a question: its `approvalMessage` answered `null`, or the client cannot ask and the tool says `approvalUnavailable: "run"`. |
+| `task` | For a call about a [task](#tasks-work-that-goes-on-after-the-call) (#1533): `{ id, method, status }`, with your own id. `method` is `tools/call` (the start), `tasks/get` (it is finished) or `tasks/cancel`; the last two have no `arguments`. A client may read a finished task again, and each time is reported. |
 | `durationMs` | How long the call took to answer. For a legacy client that includes the wait for the user's approval. |
 | `client` | The MCP client as it described itself (#1510): `{ name?, version?, capabilities }`, from a modern request's `io.modelcontextprotocol/clientInfo` and `/clientCapabilities`, or from a legacy `initialize` (kept by the session). Absent when it sent none. `name` and `version` are cut at 200 characters, and capabilities over 4 KB of JSON keep only their keys. Client-supplied and unauthenticated: log it, never authorize by it. The same value is on a remote `McpCaller` (`call.caller.client`), for a binder, `result` or `approvalMessage`. |
 | `req` | The endpoint's `HttpRequest`, for headers or `clientIp(req)`. |
 
 - It is awaited before the answer is sent, and it never changes the answer: a hook that throws is logged and the call is answered as it would have been.
 - A modern client's first call to a `requiresApproval` tool is answered `input_required` and is not reported. The retry carrying the user's answer is the call, and it is reported once. A user who never answers leaves no event.
-- Only `tools/call` is reported. `tools/list` has [its own hook](#clients-with-an-outdated-tool-list), and a request refused before it reaches a tool (no credential, an unknown method, a rate limit) is not reported.
+- Only `tools/call`, and the `tasks/*` requests above, are reported. `tools/list` has [its own hook](#clients-with-an-outdated-tool-list), and a request refused before it reaches a tool (no credential, an unknown method, a rate limit) is not reported.
 
 ### Clients with an outdated tool list
 

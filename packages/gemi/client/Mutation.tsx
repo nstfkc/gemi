@@ -104,7 +104,8 @@ interface FormProps<
    * `isPermissionError`, `isHttpError` and the other guards from
    * `gemi/client`, or read it with `error.list()` / `error.field(name)`.
    * Validation and form errors are already rendered by `<ValidationErrors>`
-   * and `<FormError>`.
+   * and `<FormError>`. Without an `onError`, the other failures go to
+   * `queryConfig.onMutationError`, when the app sets one.
    */
   // Method syntax, so a handler typed `(error: MutationError, form) => …`
   // still compiles for a route that has typed errors.
@@ -146,7 +147,7 @@ export function Form<
     method = "POST",
     action,
     onSuccess = () => {},
-    onError = () => {},
+    onError,
     onSubmitStart,
     onSettled,
     onSubmit,
@@ -242,10 +243,13 @@ export function Form<
         onSettled?.(formRef.current);
       },
       onError: (error) => {
-        onError(error as Any, formRef.current);
+        onError?.(error as Any, formRef.current);
         onSettled?.(formRef.current);
       },
-    },
+      // The `onError` above is there for `onSettled` too. Without one of the
+      // caller's, the failure still goes to `queryConfig.onMutationError`.
+      handlesErrors: Boolean(onError),
+    } as Any,
   );
 
   const handleSubmit = async (e: FormSubmitEvent) => {

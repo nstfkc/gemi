@@ -101,7 +101,7 @@ export {
   ValidationErrors,
 } from "./Mutation";
 export { QueryManagerProvider } from "./QueryManagerContext";
-export type { QueryConfig, UserQueryConfig } from "./QueryManagerContext";
+export type { MutationErrorContext, QueryConfig, UserQueryConfig } from "./QueryManagerContext";
 export { useParams } from "./useParams";
 export { useDomain } from "./useDomain";
 export { useLocation } from "./useLocation";

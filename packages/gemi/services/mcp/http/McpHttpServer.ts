@@ -10,12 +10,16 @@ import { RequestContext } from "../../../http/requestContext";
 import {
   McpCallRefusedError,
   McpToolError,
+  checkTaskTimes,
   isMcpRefusal,
   type McpCaller,
   type McpClientInfo,
   type McpImageContent,
   type McpRegistry,
   type McpRemotePrincipal,
+  type McpTaskAnswer,
+  type McpTaskStarted,
+  type McpTaskState,
   type McpToolDescriptor,
 } from "../McpRegistry";
 import { bearerToken, type McpCallerResolver, type McpResolveContext } from "./callers";
@@ -32,6 +36,7 @@ import {
 } from "./resources";
 import {
   checkModernHeaders,
+  checkNameHeader,
   classify,
   ErrorCode,
   errorResponse,
@@ -52,6 +57,17 @@ import {
   type LegacyVersion,
 } from "./protocol";
 import { sign, verify } from "./signedState";
+import { servedSkills, SKILLS_EXTENSION, type McpSkills, type ServedSkill } from "./skills";
+import {
+  createTaskResult,
+  readTaskId,
+  TASK_METHODS,
+  taskFields,
+  taskIdFor,
+  TASKS_EXTENSION,
+  takesTasks,
+  type TaskRef,
+} from "./tasks";
 import { featureOn } from "../../features/gate";
 
 /**
@@ -241,6 +257,29 @@ export type McpRemoteHttpConfig = {
    * `McpRemoteResource`.
    */
   resources?: Record<string, McpRemoteResource>;
+  /**
+   * The skills this caller is offered (#1533), MCP's skills extension:
+   * instructions a client loads when it needs them, so they are not held to
+   * the length of `server.instructions`, which stay for every other client.
+   *
+   * ```ts
+   * skills: ({ principal }) => [
+   *   {
+   *     name: "import-products",
+   *     description: "How to import a seller's products. Use it before import_products.",
+   *     files: { "SKILL.md": importing, "references/fields.md": fields },
+   *   },
+   * ],
+   * ```
+   *
+   * Set, `server/discover` declares the extension, and `skills/list`,
+   * `skills/get` and `resources/read` answer from it to a 2026-07-28 client;
+   * an older one sees nothing of it. Asked on each of those requests, so it
+   * can follow the caller's scopes and should be quick. See `McpSkill`. A
+   * throw, or a skill no client could load, is logged and answered as an
+   * internal error.
+   */
+  skills?: McpSkills;
 };
 
 /**
@@ -334,6 +373,14 @@ export type McpCallEvent = {
    * says `approvalUnavailable: "run"`.
    */
   approvalAsked: boolean;
+  /**
+   * Set when the call is about a task (#1533): its start (`tools/call`), a
+   * `tasks/get` that found it finished, or a `tasks/cancel`. `id` is the app's
+   * own. The last two carry no `arguments`; `durationMs` is the request's, not
+   * the work's. A finished task is `ok`, or `error` with the `message` the
+   * client was told; one that was cancelled is `ok`.
+   */
+  task?: { id: string; method: "tools/call" | "tasks/get" | "tasks/cancel"; status: McpTaskState["status"] };
   /** How long the call took to answer, in ms: for a legacy client, including the wait for its user's approval. */
   durationMs: number;
   /** The MCP endpoint's request: its headers and `clientIp(req)`. */
@@ -354,7 +401,7 @@ export type McpListEvent = Pick<
 
 /** What `callTool` found out, for the `onCall` and `answerNote` events. */
 type CallAudit = Partial<
-  Pick<McpCallEvent, "outcome" | "reason" | "refusalReason" | "message" | "status" | "error">
+  Pick<McpCallEvent, "outcome" | "reason" | "refusalReason" | "message" | "status" | "error" | "task">
 > & {
   approved: boolean;
   /** The user was asked (#1515). */
@@ -450,6 +497,8 @@ export class McpHttpServer {
   private readonly answerNote?: McpRemoteHttpConfig["answerNote"];
   /** `resources`, by URI (#1506); empty when none are declared. */
   private readonly resources: Record<string, McpRemoteResource>;
+  /** `skills` (#1533), when the app offers any. */
+  private readonly skills?: McpSkills;
   /** `feature`: the flag the endpoint is served behind, if any (#885). */
   private readonly feature?: string;
   private readonly featureOn: (key: string) => boolean | Promise<boolean>;
@@ -530,7 +579,7 @@ export class McpHttpServer {
     this.instructions = config.server?.instructions;
     this.nonces = config.nonces ?? new MemoryNonceStore();
     this.approvalTimeoutMs = config.approvalTimeoutMs ?? APPROVAL_TTL;
-    for (const hook of ["onCall", "onList", "answerNote"] as const) {
+    for (const hook of ["onCall", "onList", "answerNote", "skills"] as const) {
       if (config[hook] !== undefined && typeof config[hook] !== "function") {
         throw new Error(`route.mcp.remote.${hook} must be a function.`);
       }
@@ -539,6 +588,7 @@ export class McpHttpServer {
     this.onList = config.onList;
     this.answerNote = config.answerNote;
     this.resources = checkedResources(config.resources);
+    this.skills = config.skills;
     if (config.feature !== undefined) {
       if (typeof config.feature !== "string" || config.feature === "") {
         throw new Error("route.mcp.remote.feature must be a feature key from app/features.");
@@ -789,12 +839,22 @@ export class McpHttpServer {
   // --- the two eras -----------------------------------------------------------
 
   private async modern(call: Call): Promise<unknown> {
+    if (this.skills) {
+      const answer = await this.serveSkill(call, this.skills);
+      if (answer) return this.complete(answer);
+    }
+    if (TASK_METHODS.has(call.message.method) && this.registry.hasTasks) return await this.followTask(call);
     if (this.servesResource(call)) return this.complete(await this.serveResource(call, true));
     switch (call.message.method) {
       case "server/discover":
         return this.complete({
           supportedVersions: SUPPORTED_VERSIONS,
-          capabilities: { tools: {}, ...(this.hasResources() ? { resources: {} } : {}) },
+          capabilities: {
+            tools: {},
+            // The skills extension reads its files as resources.
+            ...(this.hasResources() || this.skills ? { resources: {} } : {}),
+            ...this.extensions(),
+          },
           ...(this.instructions ? { instructions: this.instructions } : {}),
           ttlMs: 60_000,
           cacheScope: "private",
@@ -834,6 +894,15 @@ export class McpHttpServer {
       ...result,
       _meta: { ...(isObject(result._meta) ? result._meta : {}), [META_SERVER_INFO]: this.serverInfo },
     };
+  }
+
+  /** The extensions `server/discover` declares (#1533): none, unless the app set them up. */
+  private extensions() {
+    const extensions = {
+      ...(this.registry.hasTasks ? { [TASKS_EXTENSION]: {} } : {}),
+      ...(this.skills ? { [SKILLS_EXTENSION]: {} } : {}),
+    };
+    return Object.keys(extensions).length > 0 ? { extensions } : {};
   }
 
   private initialize(
@@ -906,7 +975,10 @@ export class McpHttpServer {
 
   /** A resource method, on a server that declares resources; any other server has no such method. */
   private servesResource(call: Call) {
-    return RESOURCE_METHODS.has(call.message.method) && this.hasResources();
+    return (
+      RESOURCE_METHODS.has(call.message.method) &&
+      (this.hasResources() || (call.era.modern && this.skills !== undefined))
+    );
   }
 
   /**
@@ -961,6 +1033,177 @@ export class McpHttpServer {
     }
   }
 
+  // --- skills (#1533) ----------------------------------------------------------
+
+  /**
+   * `skills/list`, `skills/get`, and `resources/read` of a skill's file;
+   * `null` for anything else. All three are made from `skills(caller)` anew:
+   * what one caller is offered is no other's.
+   */
+  private async serveSkill(call: Call, skills: McpSkills): Promise<Record<string, unknown> | null> {
+    const { method } = call.message;
+    const { uri } = call.params;
+    const reads =
+      method === "resources/read" &&
+      typeof uri === "string" &&
+      uri.startsWith("skill://") &&
+      !Object.hasOwn(this.resources, uri);
+    if (method !== "skills/list" && method !== "skills/get" && !reads) return null;
+    let served: ServedSkill[];
+    try {
+      served = servedSkills(await skills(call.caller));
+    } catch (error) {
+      console.error("[gemi/mcp] route.mcp.remote.skills failed:", error);
+      throw new JsonRpcError(ErrorCode.InternalError, "Internal error.", undefined, 500);
+    }
+    const cached = { ttlMs: 60_000, cacheScope: "private" };
+    if (method === "skills/list") return { skills: served.map(({ entry }) => entry), ...cached };
+    if (method === "skills/get") {
+      const skill = served.find((skill) => skill.uri === uri);
+      if (!skill) throw new JsonRpcError(ErrorCode.InvalidParams, "Skill not found");
+      return { skill: skill.entry, ...cached };
+    }
+    for (const { files } of served) {
+      const file = files.get(uri as string);
+      if (file) return { contents: [{ uri, ...file }], ...cached };
+    }
+    throw new JsonRpcError(ErrorCode.InvalidParams, "Resource not found", { uri: (uri as string).slice(0, 2048) });
+  }
+
+  // --- tasks (#1533) -----------------------------------------------------------
+
+  /**
+   * `tasks/get`, `tasks/update` and `tasks/cancel`, on a server with a tool
+   * that starts tasks. The id names the tool and is only good for the
+   * credential it was made for; the tool must still be one it can call. Any
+   * other id is one there is no task for, and never says why.
+   */
+  private async followTask(call: Call): Promise<Record<string, unknown>> {
+    const { method } = call.message;
+    const id = call.params.taskId;
+    checkNameHeader(call.caller.req.rawRequest, id);
+    if (!takesTasks(capabilitiesOf(call))) {
+      throw new JsonRpcError(
+        ErrorCode.MissingRequiredClientCapability,
+        `${method} needs a client that declares ${TASKS_EXTENSION}.`,
+        { requiredCapabilities: { extensions: { [TASKS_EXTENSION]: {} } } },
+        400,
+      );
+    }
+    const unknown = () => new JsonRpcError(ErrorCode.InvalidParams, "Task not found");
+    const ref = readTaskId(principalKey(call.principal), id);
+    const task = ref ? this.registry.taskOf(ref.tool) : undefined;
+    const tool = task && (await this.registry.available(call.caller, { names: [ref!.tool] }))[0];
+    if (!ref || !task || !tool) throw unknown();
+
+    if (method === "tasks/update") {
+      const answers = answersOf(call.params.inputResponses);
+      if (task.update && Object.keys(answers).length > 0) {
+        await this.taskCode(ref, method, () => task.update!(ref.taskId, answers, call.caller));
+      }
+      return this.complete({});
+    }
+
+    const started = performance.now();
+    const read = method === "tasks/get" ? task.get : task.cancel;
+    if (!read) return this.complete({});
+    const audit: CallAudit = { approved: false };
+    const answer = await this.taskCode(ref, method, async () => {
+      const state: McpTaskState | null = await read.call(task, ref.taskId, call.caller);
+      if (state === null || state === undefined) return null;
+      if (typeof state !== "object") throw new Error("It must answer a task's state, or null.");
+      // A cancel is only acknowledged: `tasks/get` says where the task is.
+      return { state, json: read === task.get ? await this.taskJson(call, id as string, ref, tool, state, audit) : {} };
+    });
+    if (!answer) throw unknown();
+    const { status } = answer.state;
+    if (method === "tasks/cancel" || !["working", "input_required"].includes(status)) {
+      audit.task = { id: ref.taskId, method: method as "tasks/get" | "tasks/cancel", status };
+      await this.report(call, tool.name, undefined, audit, started);
+    }
+    return this.complete(answer.json);
+  }
+
+  /** Runs a task's hook: what it throws is logged and answered as an internal error, which a client may ask again after. */
+  private async taskCode<T>(ref: TaskRef, method: string, run: () => T | Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof JsonRpcError) throw error;
+      console.error(`[gemi/mcp] ${method} of "${ref.tool}" failed:`, error);
+      throw new JsonRpcError(ErrorCode.InternalError, "Internal error.", undefined, 500);
+    }
+  }
+
+  /** A task as `tasks/get` answers it. */
+  private async taskJson(
+    call: Call,
+    id: string,
+    ref: TaskRef,
+    tool: McpToolDescriptor,
+    state: McpTaskState,
+    audit: CallAudit,
+  ): Promise<Record<string, unknown>> {
+    checkTaskTimes(state);
+    const fields = taskFields(id, state.status, ref, state);
+    const fail = (message: string) => {
+      audit.outcome = "error";
+      audit.message = message;
+    };
+    switch (state.status) {
+      case "working":
+      case "cancelled":
+        return fields;
+      case "input_required": {
+        const { inputRequests } = state;
+        if (!isObject(inputRequests) || Object.keys(inputRequests).length === 0) {
+          throw new Error("An input_required task needs inputRequests.");
+        }
+        if (!this.registry.taskOf(tool.name)?.update) {
+          throw new Error("A task that asks for input needs an update() for the answers.");
+        }
+        if (!supportsFormElicitation(capabilitiesOf(call).elicitation)) {
+          throw new JsonRpcError(
+            ErrorCode.MissingRequiredClientCapability,
+            `The task of "${tool.name}" waits for the user, and this client cannot ask them (elicitation).`,
+            { requiredCapabilities: { elicitation: { form: {} } } },
+            400,
+          );
+        }
+        const asked = Object.entries(inputRequests).map(([key, { message, requestedSchema }]) => {
+          if (typeof message !== "string" || message === "" || !isObject(requestedSchema)) {
+            throw new Error(`The question "${key}" needs a message and a requestedSchema.`);
+          }
+          return [key, { method: "elicitation/create", params: { mode: "form", message, requestedSchema } }];
+        });
+        return { ...fields, inputRequests: Object.fromEntries(asked) };
+      }
+      case "failed": {
+        const message = state.message || `"${tool.name}" failed on the server.`;
+        fail(message);
+        return { ...fields, error: { code: ErrorCode.InternalError, message } };
+      }
+      case "completed": {
+        let result: Record<string, unknown>;
+        try {
+          if ("error" in state) throw new McpToolError(state.error);
+          const value = this.registry.taskResult(tool.name, state.result);
+          result = this.toolAnswer(call, tool, value, { _meta: state._meta });
+        } catch (error) {
+          if (!(error instanceof McpToolError)) throw error;
+          fail(error.message);
+          result = { content: [{ type: "text", text: error.message }], isError: true };
+        }
+        audit.outcome ??= "ok";
+        // Noted as the call's own answer would have been (#1528).
+        audit.task = { id: ref.taskId, method: "tasks/get", status: "completed" };
+        return { ...fields, result: await this.noted(call, tool.name, undefined, audit, result) };
+      }
+      default:
+        throw new Error(`"${String((state as { status: unknown }).status)}" is not a task's status.`);
+    }
+  }
+
   // --- tools/list ------------------------------------------------------------
 
   /** The caller's tools as the client is sent them, once `onList` has been told of them (#1528). */
@@ -993,7 +1236,8 @@ export class McpHttpServer {
     try {
       const result = await this.runTool(call, name, args, audit);
       if (audit.pending) return result;
-      const answer = await this.noted(call, name, args, audit, result);
+      // A started task has no content yet: its result is noted, by `tasks/get`.
+      const answer = audit.task ? result : await this.noted(call, name, args, audit, result);
       await this.report(call, name, args, audit, started);
       return answer;
     } catch (error) {
@@ -1070,6 +1314,7 @@ export class McpHttpServer {
       ...(audit.error !== undefined ? { error: audit.error } : {}),
       approved: audit.approved,
       approvalAsked: audit.asked === true,
+      ...(audit.task ? { task: audit.task } : {}),
       req: call.caller.req,
     };
   }
@@ -1124,6 +1369,7 @@ export class McpHttpServer {
 
     const progress = progressSink(call);
     const images: McpImageContent[] = [];
+    let started: McpTaskStarted | undefined;
     let value: unknown;
     try {
       value = await this.registry.execute(caller, name, args, undefined, {
@@ -1131,6 +1377,14 @@ export class McpHttpServer {
         signal: call.signal,
         images: (image) => images.push(image),
         ...(progress ? { progress } : {}),
+        // Only a client that can follow a task is ever answered with one (#1533).
+        ...(call.era.modern && takesTasks(capabilitiesOf(call))
+          ? {
+              task: (task: McpTaskStarted) => {
+                started = task;
+              },
+            }
+          : {}),
       });
     } catch (error) {
       if (error instanceof McpToolError) {
@@ -1159,6 +1413,12 @@ export class McpHttpServer {
     }
 
     audit.outcome = "ok";
+    if (started) {
+      const { taskId, ttlMs = null, pollIntervalMs } = started;
+      const ref: TaskRef = { tool: name, taskId, createdAt: Date.now(), ttlMs, pollIntervalMs };
+      audit.task = { id: taskId, method: "tools/call", status: "working" };
+      return this.complete(createTaskResult(taskIdFor(principalKey(principal), ref), ref, started));
+    }
     return this.answered(call, tool, value, { images });
   }
 
@@ -1167,15 +1427,25 @@ export class McpHttpServer {
     call: Call,
     tool: McpToolDescriptor,
     value: unknown,
-    { images = [], _meta }: { images?: McpImageContent[]; _meta?: Record<string, unknown> } = {},
+    extra?: { images?: McpImageContent[]; _meta?: Record<string, unknown> },
   ) {
+    return this.toolResult(call, this.toolAnswer(call, tool, value, extra));
+  }
+
+  /** The same answer before it is a response of its own: what a finished task carries (#1533). */
+  private toolAnswer(
+    call: Call,
+    tool: McpToolDescriptor,
+    value: unknown,
+    { images = [], _meta }: { images?: McpImageContent[]; _meta?: Record<string, unknown> } = {},
+  ): Record<string, unknown> {
     const text = typeof value === "string" ? value : JSON.stringify(value ?? null);
     const structured =
       tool.outputSchema && (call.era.modern || isObject(value)) ? { structuredContent: value } : {};
     // The images a native tool showed follow its text (#1293). A tool that
     // answers nothing but images is answered with them alone.
     const content = [...(images.length > 0 && value === null ? [] : [{ type: "text", text }]), ...images];
-    return this.toolResult(call, { content, ...structured, isError: false, ...(_meta && Object.keys(_meta).length > 0 ? { _meta } : {}) });
+    return { content, ...structured, isError: false, ...(_meta && Object.keys(_meta).length > 0 ? { _meta } : {}) };
   }
 
   private toolResult(call: Call, result: Record<string, unknown>) {
@@ -1289,8 +1559,7 @@ export class McpHttpServer {
     };
 
     if (call.era.modern) {
-      const meta = isObject(call.params._meta) ? call.params._meta : {};
-      const capabilities = isObject(meta[META_CLIENT_CAPABILITIES]) ? meta[META_CLIENT_CAPABILITIES] : {};
+      const capabilities = capabilitiesOf(call);
       const responses = isObject(call.params.inputResponses) ? call.params.inputResponses : null;
       const stateValue = call.params.requestState;
       const digest = argumentsDigest(args);
@@ -1602,6 +1871,26 @@ function argumentsDigest(args: unknown): string {
 function isOpenAiClient(name: unknown, req: Request): boolean {
   const OPENAI = /^openai-mcp(\/|$)/i;
   return (typeof name === "string" && OPENAI.test(name)) || OPENAI.test(req.headers.get("user-agent") ?? "");
+}
+
+/** What a modern request's client declares it can do, as it sent it: `McpClientInfo`'s copy may be cut. */
+function capabilitiesOf(call: Call): Record<string, unknown> {
+  const meta = isObject(call.params._meta) ? call.params._meta : {};
+  const capabilities = meta[META_CLIENT_CAPABILITIES];
+  return isObject(capabilities) ? capabilities : {};
+}
+
+/** The well-formed answers of a `tasks/update` (#1533). Anything else in it is ignored, as the extension asks. */
+function answersOf(responses: unknown): Record<string, McpTaskAnswer> {
+  if (!isObject(responses)) return {};
+  const answers: [string, McpTaskAnswer][] = [];
+  for (const [key, response] of Object.entries(responses)) {
+    if (!isObject(response)) continue;
+    const { action, content } = response;
+    if (action !== "accept" && action !== "decline" && action !== "cancel") continue;
+    answers.push([key, { action, ...(action === "accept" && isObject(content) ? { content } : {}) }]);
+  }
+  return Object.fromEntries(answers);
 }
 
 function supportsFormElicitation(elicitation: unknown): boolean {

@@ -13,6 +13,20 @@ What may need a look:
 
 Fixed: when a slow navigation was answered after a newer one, its page replaced the newer one's under the newer one's address.
 
+## Remote MCP: tasks and skills (#1533)
+
+New, both optional; without them every answer is what it was.
+
+- `task: { start, get, update?, cancel? }` on a `fromApiRoute` meta lets a client that declares `io.modelcontextprotocol/tasks` follow work the route starts. `start` gets the route's answer in place of `result` and answers `{ taskId }`, or `null` to answer the call as before; `get` answers where the work is. Every other client is answered as today. gemi stores nothing. See [Tasks](docs/mcp.md#tasks-work-that-goes-on-after-the-call).
+- `McpCallEvent.task` (`{ id, method, status }`) is on the events of such a call: its start, a `tasks/get` that finds it finished, and a `tasks/cancel`. If your `onCall` counts calls and you add a `task`, count the ones without it, or with `method: "tools/call"`.
+- `route.mcp.remote.skills: (caller) => McpSkill[]` offers Agent Skills through `io.modelcontextprotocol/skills`: `skills/list`, `skills/get`, and the files through `resources/read`. See [Skills](docs/mcp.md#skills-instructions-loaded-when-needed).
+
+## client: `queryConfig.onMutationError`, one handler for failed mutations with no `onError` (#1530)
+
+New, nothing changes without it. `init(RootLayout, { queryConfig: { onMutationError(error, { method, path }) {} } })` is called when a `<Form>`, `useMutation` (and its shorthands) or `useUpload` fails and neither the hook nor the `trigger` call passed an `onError`, so an app can say "not saved" in one place. Not called for `validation_error` and `form_error`, for a cancelled or superseded request, or for an `authentication` refusal `onAuthenticationError` acted on. Before setting it, look for components that show a hook's `error` themselves and have no `onError`: they would show the failure twice; pass `onError: () => {}` there. See [One handler for every failed mutation](docs/data-fetching.md#one-handler-for-every-failed-mutation-onmutationerror).
+
+Fixed: `onError: undefined` passed explicitly to `useMutation` made a failed `trigger` reject with a `TypeError`. It now counts as no `onError`.
+
 ## Remote MCP: `onList` and `answerNote` (#1528)
 
 New, both optional; without them every answer is what it was. `route.mcp.remote.onList` is called once per answered `tools/list` with the caller and the tools listed, so an app can record which list a connection last fetched. `route.mcp.remote.answerNote` gets `onCall`'s event (without `durationMs`) before a tool result is sent, and a string it returns is added as the last text item of `content`, on failed and refused calls too. A throw in either is logged and changes nothing. See [Clients with an outdated tool list](docs/mcp.md#clients-with-an-outdated-tool-list).

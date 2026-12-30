@@ -379,7 +379,9 @@ Pass the same value to both, so the server render and hydration agree.
 
 Accepted keys: `suspense`, `staleTime`, `keepPreviousData`, `retry`,
 `retryDelay`, `timeout`, `mutationTimeout` (the default `timeout` of
-mutations), `refreshInterval`, `revalidateOnFocus`, `focusThrottleInterval`
+mutations), `onMutationError` (see
+[One handler for every failed mutation](#one-handler-for-every-failed-mutation-onmutationerror)),
+`refreshInterval`, `revalidateOnFocus`, `focusThrottleInterval`
 (and the deprecated `retryIntervalOnError`). `lazy`, `fallbackData` and
 `refetchUntil` are call-site only. `useUser()` ignores these and reads
 `queryConfig.user` instead — see Authentication.
@@ -977,6 +979,41 @@ like the default one. A server older than 0.85 sent most refusals as a bare stri
 the client wraps those into the same object, using the response's status, so a new
 client works against an old server during a rolling deploy. A cancelled request is
 not an error: `onCanceled` runs and `error` stays `null`.
+
+#### One handler for every failed mutation: `onMutationError`
+
+A mutation that fails with no `onError` shows the user nothing for most failures:
+`<ValidationErrors>` and `<FormError>` render theirs, but a 500, a refusal or a lost
+connection only ends the spinner. `queryConfig.onMutationError` catches those in one
+place, for every `<Form>`, `useMutation` (and its shorthands) and `useUpload`:
+
+```tsx
+// app/client.tsx
+init(RootLayout, {
+  queryConfig: {
+    onMutationError(error, { method, path }) {
+      toast(error.list("That didn't work. Try again.")[0]);
+    },
+  },
+});
+```
+
+- It runs only when the call has no `onError`: not on the hook or the `<Form>`, nor
+  on that `trigger`. A call with one keeps full control. A component that shows the
+  hook's `error` itself passes `onError: () => {}` to opt out.
+- `error` is what `onError` would have got, `error.list()` included. `path` is the
+  request's path without `/api`, with its params and search.
+- Not for a `validation_error` or a `form_error`, also outside a `<Form>`: read those
+  from the hook's `error`.
+- Not for a cancelled or superseded request, nor for an `onSuccess` that throws: the
+  save went through.
+- With [`onAuthenticationError`](./authentication.md#a-session-that-ends-while-the-page-is-open)
+  set, an `authentication` refusal goes there. It comes here only when that hook does
+  not act on it (the session turned out to be alive, or the page is the sign-in page),
+  after its check of about a second.
+- gemi's own `useSignIn`, `useSignOut` and the other auth hooks are mutations too, and
+  have no `onError`.
+- It never runs on the server, so `init` is enough; `createRoot` does not need it.
 
 #### A route's own typed errors
 

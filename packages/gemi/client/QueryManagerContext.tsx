@@ -5,11 +5,20 @@ import {
   useMemo,
   useRef,
 } from "react";
+import type { MutationError, WithMutationErrorHelpers } from "./MutationError";
 import { QueryResource } from "./QueryResource";
 import type { RetryDelayOption, RetryOption } from "./retryPolicy";
 
 /** One streamed query payload: `[path, variantKey, data]`. */
 type StreamedQueryPayload = [string, string, any];
+
+/** The request `queryConfig.onMutationError` is told about. */
+export interface MutationErrorContext {
+  /** `"POST"`, `"PUT"`, `"PATCH"` or `"DELETE"`. */
+  method: string;
+  /** The `/api` path that failed, params filled in, without `/api`. */
+  path: string;
+}
 
 /**
  * App-wide `useQuery` defaults, threaded from `createRoot(RootLayout, {
@@ -50,6 +59,21 @@ export interface QueryConfig {
    * Mutations are never retried. Unset by default.
    */
   mutationTimeout?: number;
+  /**
+   * Called when a mutation (`useMutation` and its shorthands, `useUpload`,
+   * `<Form>`) fails and neither the hook, the `<Form>` nor the `trigger` call
+   * passed an `onError` (#1530): one place to say that a save failed.
+   *
+   * Not called for a `validation_error` or a `form_error`, which
+   * `<ValidationErrors>` and `<FormError>` render, for a cancelled or
+   * superseded request, or for an `authentication` refusal that
+   * `onAuthenticationError` dealt with. Runs in the browser only, so `init`'s
+   * `queryConfig` is the one that counts. Unset by default.
+   */
+  onMutationError?: (
+    error: WithMutationErrorHelpers<MutationError>,
+    context: MutationErrorContext,
+  ) => void;
   /** @deprecated Use `retryDelay`. The base of the default backoff. */
   retryIntervalOnError?: number;
   refreshInterval?: number;
@@ -103,6 +127,7 @@ const APP_WIDE_QUERY_CONFIG_KEYS = [
   "retryDelay",
   "timeout",
   "mutationTimeout",
+  "onMutationError",
   "retryIntervalOnError",
   "refreshInterval",
   "revalidateOnFocus",

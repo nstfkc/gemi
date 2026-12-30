@@ -27,12 +27,15 @@ import { strictCspPolicy } from "./contentSecurityPolicy";
 
 process.env.SECRET ??= "csp-nonce-test-secret";
 
-const SLOW_MS = 40;
+// `/slow` answers once `load` has read the page's first chunk, so its boundary
+// is always streamed. After a fixed delay instead, a busy machine could render
+// the shell later than the answer, and React then writes the boundary inline.
+let answerSlow = Promise.withResolvers<void>();
 
 class RootApiRouter extends ApiRouter {
   routes = {
     "/slow": this.get(async () => {
-      await new Promise((resolve) => setTimeout(resolve, SLOW_MS));
+      await answerSlow.promise;
       return { rows: [1, 2, 3] };
     }),
   };
@@ -144,7 +147,15 @@ async function load(app: App, path: string, init?: RequestInit) {
   const answer = await app.fetch(new Request(`http://localhost${path}`, init));
   const res =
     typeof answer === "function" ? ((await (answer as any)(params)) as Response) : (answer as Response);
-  return { res, html: await res.text() };
+  if (!res.body) return { res, html: await res.text() };
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let html = "";
+  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+    html += decoder.decode(chunk.value, { stream: true });
+    answerSlow.resolve();
+  }
+  return { res, html: html + decoder.decode() };
 }
 
 /** Every `<script>`, `<style>` and module preload start tag in `html`. */
@@ -157,6 +168,7 @@ function inlineTags(html: string) {
 }
 
 beforeEach(() => {
+  answerSlow = Promise.withResolvers<void>();
   vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 afterEach(() => {

@@ -82,6 +82,9 @@ let navigator: Navigator | null = null;
 let state: "idle" | "checking" | "handled" = "idle";
 let rechecks = 0;
 let refetches: Array<() => void> = [];
+let unhandled: Array<() => void> = [];
+// Whether this incident reached the app. On the sign-in page itself it doesn't.
+let acted = false;
 
 /** Called by `init()`. `undefined` turns it off, which is the default. */
 export function configureAuthenticationErrors(option: OnAuthenticationError | undefined) {
@@ -102,6 +105,7 @@ export function setAuthenticationNavigator(next: Navigator) {
  */
 export function resetAuthenticationIncident() {
   if (state === "handled") state = "idle";
+  acted = false;
   rechecks = 0;
 }
 
@@ -112,6 +116,8 @@ export function resetAuthenticationErrorsForTests() {
   state = "idle";
   rechecks = 0;
   refetches = [];
+  unhandled = [];
+  acted = false;
 }
 
 /**
@@ -178,6 +184,11 @@ function go(url: string) {
  * and for anything but an `authentication` refusal.
  *
  * `refetch` (queries) runs when the check finds the session alive.
+ *
+ * Answers whether the refusal was taken on. `true` when the hook heard of this
+ * incident or the check is still under way; if that check ends without calling
+ * the hook, `onUnhandled` runs. `false` when nothing will come of it, so the
+ * caller can show the failure itself (`queryConfig.onMutationError`, #1530).
  */
 export function reportAuthenticationRefusal(report: {
   source: "query" | "mutation";
@@ -187,14 +198,16 @@ export function reportAuthenticationRefusal(report: {
   headers: HeaderSource;
   error: unknown;
   refetch?: () => void;
-}) {
-  if (!handler || typeof window === "undefined") return;
-  if (!isAuthenticationRefusal(report.status, report.body)) return;
-  if (report.path.split("?")[0] === "/auth/me") return;
-  if (state === "handled") return;
-  if (state === "idle" && rechecks >= MAX_AUTHENTICATION_RECHECKS) return;
+  onUnhandled?: () => void;
+}): boolean {
+  if (!handler || typeof window === "undefined") return false;
+  if (!isAuthenticationRefusal(report.status, report.body)) return false;
+  if (report.path.split("?")[0] === "/auth/me") return false;
+  if (state === "handled") return acted;
+  if (state === "idle" && rechecks >= MAX_AUTHENTICATION_RECHECKS) return false;
   if (report.refetch) refetches.push(report.refetch);
-  if (state === "checking") return;
+  if (report.onUnhandled) unhandled.push(report.onUnhandled);
+  if (state === "checking") return true;
 
   state = "checking";
   rechecks++;
@@ -202,6 +215,17 @@ export function reportAuthenticationRefusal(report: {
   setTimeout(() => {
     void confirm(first);
   }, AUTHENTICATION_RECHECK_DELAY_MS);
+  return true;
+}
+
+function runAll(callbacks: Array<() => void>) {
+  for (const callback of callbacks) {
+    try {
+      callback();
+    } catch (error) {
+      console.error(error);
+    }
+  }
 }
 
 async function confirm(first: {
@@ -232,24 +256,24 @@ async function confirm(first: {
 
   const pending = refetches;
   refetches = [];
+  const unheard = unhandled;
+  unhandled = [];
 
   if (!signedOut) {
     state = "idle";
-    for (const refetch of pending) {
-      try {
-        refetch();
-      } catch (error) {
-        console.error(error);
-      }
-    }
+    runAll(pending);
+    runAll(unheard);
     return;
   }
 
   state = "handled";
   const page = currentPage();
-  if (!page) return;
-  const signInUrl = signInUrlFor(signInPathFrom(headers), page);
-  if (!signInUrl) return;
+  const signInUrl = page && signInUrlFor(signInPathFrom(headers), page);
+  if (!signInUrl) {
+    runAll(unheard);
+    return;
+  }
+  acted = true;
   const context: AuthenticationErrorContext = {
     source: first.source,
     path: first.path,
