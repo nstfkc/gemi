@@ -158,6 +158,14 @@ preload lists of their views. The children of a `this.layout(...)` count as a
 router, so splitting a large app into routers and layouts is what keeps its pages
 small.
 
+Left out of those are the routes behind a guard or a `.feature()` flag that the
+page itself is not behind, wherever it was set: on the route, or on a router or
+layout around it. A public page does not name `/admin`, and a member's page does
+not name the one beside it with `.middleware("role:admin")`. Any middleware counts
+as a guard except gemi's own that decides nothing about the visitor: `cache`,
+`cors`, `csrf`, `rate-limit`, `body-limit` and the same-site bounce. A refusal in a handler is not
+visible to the router, so a route that is only refused there is named.
+
 The rest arrives when it is needed:
 
 - **Early, from the links on the page.** Once the browser is idle, the router
@@ -169,11 +177,10 @@ The rest arrives when it is needed:
   for the page's data as usual, and the answer brings the routes of that router.
   The view's chunks start after that answer instead of beside it.
 
-A router's middleware, its layouts' middleware and `.feature()` gates decide
-whether a visitor is told early about the routes inside it, so the early request
-runs them (rate limits excepted). A refusal is silent, and the routes of a
-router a page does not reach by itself are not in its HTML. That is not access
-control: guard the routes themselves, as before.
+The guards and flags before a route decide whether a visitor is told early about
+it, so the early request runs them. A refusal is silent. None of this is access
+control: it only keeps names out of the page, and the guard is what refuses the
+visit.
 
 Routes that come from a [`this.dynamic(...)`](./routing.md#routes-that-are-data--thisdynamic)
 have a version. When a navigation is answered with another one, because the site

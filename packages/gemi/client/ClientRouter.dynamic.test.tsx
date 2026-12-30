@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { act, useEffect, type ReactNode } from "react";
+import { act, useEffect, useRef, type ReactNode } from "react";
 import { hydrateRoot, type Root } from "react-dom/client";
 import { JSDOM } from "jsdom";
 
@@ -10,13 +10,17 @@ import { ApiRouter } from "../http/ApiRouter";
 import type { HttpRequest } from "../http/HttpRequest";
 import { ViewRouter, type RouteBuilder, type ViewRoutes } from "../http/ViewRouter";
 import { Kernel } from "../kernel";
+import { Query } from "../facades/Prefetch";
 import { ServiceProvider } from "../support/ServiceProvider";
 import { ClientRouter } from "./ClientRouter";
 import { __resetChunkLoadRecovery } from "./chunkLoadRecovery";
 import { createRoot } from "./createRoot";
 import { Link } from "./Link";
 import { ServerDataContext } from "./ServerDataProvider";
+import { useInvalidate } from "./useInvalidate";
+import { useLocation } from "./useLocation";
 import { useNavigate } from "./useNavigate";
+import { useQuery } from "./useQuery";
 
 /**
  * Pages of a `this.dynamic(loadConfig)` in the browser: the document the real
@@ -75,8 +79,30 @@ const view = (name: string) =>
       </div>
     );
   };
-const names = ["Outer", "SignIn", "Header", "Sidebar", "Tabs", "Page", "Record", "404"];
+const names = ["Outer", "SignIn", "Header", "Sidebar", "Tabs", "Page", "Record", "Counts", "404"];
 const viewImportMap: any = Object.fromEntries(names.map((name) => [name, view(name)]));
+
+/** The layout of the docs' "Refresh a layout's data on navigation". */
+viewImportMap.Counts = function Counts(props: { children?: ReactNode }) {
+  const { data } = useQuery("/counts" as never) as { data?: { unread: number } };
+  const { pathname } = useLocation();
+  const invalidate = useInvalidate();
+  const last = useRef(pathname);
+  useEffect(() => {
+    if (last.current === pathname) return;
+    last.current = pathname;
+    invalidate("/counts" as never);
+  }, [pathname, invalidate]);
+  useEffect(() => {
+    mounted.push("Counts");
+  }, []);
+  return (
+    <div data-view="Counts" data-says={String(data?.unread)}>
+      {props.children}
+    </div>
+  );
+};
+let unread = 0;
 
 let links: string[] = [];
 function Shallow() {
@@ -122,6 +148,19 @@ const versions: ((r: RouteBuilder) => ViewRoutes)[] = [
     "/": r.layout("Header", on("Header 2"), { "/": r.view("Page", on("home 2")), "/news": r.view("Page", on("news 2")) }),
     "/about": r.layout("Sidebar", on("Sidebar 2"), { "/": r.view("Record", on("about 2")) }),
   }),
+  // Layouts whose data changes with the pages in them.
+  (r) => ({
+    "/": r
+      .layout("Header", () => ({ says: String(unread) }), {
+        "/": r.view("Page", on("home")),
+        "/read": r.view("Page", on("read")),
+      })
+      .alwaysRun(),
+    "/inbox": r.layout("Counts", () => Query.prefetch("/counts" as never) as never, {
+      "/": r.view("Page", on("inbox")),
+      "/read": r.view("Page", on("inbox read")),
+    }),
+  }),
 ];
 let published = 0;
 
@@ -134,7 +173,7 @@ class RootRouter extends ViewRouter {
           const version = published;
           return { version: `v${version}`, routes: () => versions[version](r) };
         },
-        { views: ["Header", "Sidebar", "Tabs", "Page", "Record"] },
+        { views: ["Header", "Sidebar", "Tabs", "Page", "Record", "Counts"] },
       ),
     }),
   } as any;
@@ -150,7 +189,7 @@ class AuthProvider extends ServiceProvider {
   }
 }
 class Api extends ApiRouter {
-  routes = {};
+  routes = { "/counts": this.get(() => ({ unread })) } as any;
 }
 const app = new App({
   kernel: class extends Kernel {
@@ -326,6 +365,35 @@ describe("inside one version", () => {
     expect(fullLoads).toBe(1);
     await click("/nothing");
     expect(shown()).toBe("404");
+  });
+});
+
+describe("a layout whose data changes with the pages in it", () => {
+  beforeEach(() => {
+    published = 2;
+    unread = 3;
+  });
+
+  test("alwaysRun() brings it new data and keeps it mounted", async () => {
+    await open("/", ["/read"]);
+    expect(says("Header")).toBe("3");
+    unread = 2;
+    await click("/read");
+    expect(says("Page")).toBe("read {}");
+    expect(says("Header")).toBe("2");
+    expect(mounted).not.toContain("Header");
+  });
+
+  test("a query of its own is read again, without its handler", async () => {
+    await open("/inbox", ["/inbox/read"]);
+    expect(says("Counts")).toBe("3");
+    expect(asked(/counts/)).toEqual([]);
+    unread = 2;
+    await click("/inbox/read", 120);
+    expect(says("Page")).toBe("inbox read {}");
+    expect(says("Counts")).toBe("2");
+    expect(asked(/counts/)).toHaveLength(1);
+    expect(mounted).not.toContain("Counts");
   });
 });
 

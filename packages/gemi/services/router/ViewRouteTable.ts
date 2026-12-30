@@ -11,7 +11,7 @@ import {
 } from "./createFlatViewRoutes";
 import { createRouteManifest } from "./createRouteManifest";
 import { matchViewRoute, type ViewRouteMatch } from "./matchViewRoute";
-import { patternsOverlap, RouteParts } from "./routeParts";
+import { patternsOverlap, RouteParts, type GuardsOf } from "./routeParts";
 
 /**
  * Every view route of one host group, compiled from its routers: what the
@@ -30,6 +30,7 @@ export class ViewRouteTable {
 
   constructor(
     routes: ViewRoutes,
+    guardsOf: GuardsOf,
     /** Names the loaded configs in the table; `null` for the app's own. */
     readonly version: string | null = null,
     /** The table the app booted with, for one that has configs in it. */
@@ -43,9 +44,10 @@ export class ViewRouteTable {
       .map(([path]) => path);
     this.parts = new RouteParts(
       routes,
+      this.flat,
       this.manifest,
       this.staticRoutes,
-      Object.keys(this.flat),
+      guardsOf,
     );
   }
 }
@@ -211,6 +213,7 @@ export class ViewRouteTables {
 
   constructor(
     routes: ViewRoutes,
+    private readonly guardsOf: GuardsOf,
     /** Throws for a path a view cannot have. Asked about a config's too. */
     private readonly assertPaths: (paths: string[]) => void = () => {},
   ) {
@@ -220,7 +223,10 @@ export class ViewRouteTables {
       return route;
     });
     this.dynamicViews = [...new Set(dynamics.flatMap((route) => route.views))];
-    this.base = new ViewRouteTable(dynamics.length > 0 ? this.withConfigs(new Map()) : routes);
+    this.base = new ViewRouteTable(
+      dynamics.length > 0 ? this.withConfigs(new Map()) : routes,
+      guardsOf,
+    );
     assertPaths(Object.keys(this.base.flat));
 
     const own = Object.keys(this.base.flat).filter((path) => !this.base.flat[path].dynamic);
@@ -336,7 +342,7 @@ export class ViewRouteTables {
     let table = this.tables.get(key);
     if (!table) {
       const version = Bun.hash(key).toString(36);
-      table = new ViewRouteTable(this.withConfigs(configs), version, this.base);
+      table = new ViewRouteTable(this.withConfigs(configs), this.guardsOf, version, this.base);
       this.assertPaths(Object.keys(table.flat));
       this.tables.set(key, table);
     }

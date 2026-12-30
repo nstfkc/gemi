@@ -440,6 +440,7 @@ export class ViewRouteDispatcher {
     // has no file, so its routes are reachable.
     this.tables = new ViewRouteTables(
       routes,
+      (middleware) => app(MiddlewareRegistry).guards(middleware),
       this.assetRoutes ? undefined : assertNoReservedRoutePaths,
     );
     this.flatViewRoutes = this.tables.base.flat;
@@ -1370,10 +1371,10 @@ export class ViewRouteDispatcher {
    * one that is in another router starts its chunks with its data rather than
    * after it.
    *
-   * Runs what the routers and layouts around the route run, as this visitor,
-   * and leaves out a part they refuse: a link is no reason to name the routes
-   * behind a guard. A route's own middleware and handler are not run, nor any
-   * rate limit, since the page is not being visited. A path left out costs
+   * Runs the route's guards, and those of the routers and layouts around it,
+   * as this visitor, and leaves out a part they refuse: a link is no reason to
+   * name the routes behind a guard. No handler and no rate limit is run, since
+   * the page is not being visited. A path left out costs
    * nothing but the head start: the click asks for it like any other.
    */
   private async handleRouteParts(
@@ -1430,7 +1431,7 @@ export class ViewRouteDispatcher {
     return new HttpRequest<any, any>(pageRequest, match.params, "view", match.routePath);
   }
 
-  /** Whether `req`'s visitor gets past the routers and layouts around a route. */
+  /** Whether `req`'s visitor gets past what stands before a route. */
   private async passesGate(
     req: Request,
     target: URL,
@@ -1438,8 +1439,8 @@ export class ViewRouteDispatcher {
     match: ViewRouteMatch,
     carried?: CarriedContext | null,
   ): Promise<boolean> {
-    const { middleware, features } = table.parts.gate(match.routePath);
-    if (middleware.length === 0 && features.length === 0) return true;
+    const { guards, features } = table.parts.gate(match.routePath);
+    if (guards.length === 0 && features.length === 0) return true;
 
     // The page's own request, as its middleware would see it.
     const httpRequest = this.pageRequest(req, target, match);
@@ -1447,8 +1448,7 @@ export class ViewRouteDispatcher {
       httpRequest,
       async () => {
         try {
-          const registry = app(MiddlewareRegistry);
-          await registry.runMiddleware(registry.withoutRateLimits(middleware));
+          await app(MiddlewareRegistry).runMiddleware(guards as RouterMiddleware[]);
           return await this.passesFeatureGates(features);
         } catch {
           // A refusal, a redirect to sign in, or a guard that failed: not one
