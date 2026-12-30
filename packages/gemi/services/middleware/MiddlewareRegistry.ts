@@ -1,6 +1,7 @@
 import { HttpRequest, Middleware } from "../../http";
 import { RespondWith } from "../../http/Error";
 import { BodyLimitMiddleware } from "../../http/BodyLimitMiddleware";
+import { RateLimitMiddleware } from "../../http/RateLimitMiddleware";
 import {
   hasBodyLimit,
   parseByteSize,
@@ -148,6 +149,18 @@ export class MiddlewareRegistry {
       }
     }
     return out;
+  }
+
+  /**
+   * `middleware` without its rate limits, for a check that is not the visit
+   * they count.
+   */
+  public withoutRateLimits(middleware: (string | RouterMiddleware | any)[]) {
+    const aliases = this.aliases;
+    return middleware.filter((entry) => {
+      const Entry = typeof entry === "string" ? aliases[entry.split(":")[0]] : entry;
+      return !(Entry === RateLimitMiddleware || Entry?.prototype instanceof RateLimitMiddleware);
+    });
   }
 
   /**

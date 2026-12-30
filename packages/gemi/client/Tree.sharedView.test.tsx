@@ -64,7 +64,6 @@ function App(props: { routePath: string }) {
         <RouteStateProvider state={{ data: {} } as unknown as RouteState & PageData}>
           <Tree
             action={null as any}
-            tree={componentTree}
             entries={manifest[props.routePath]}
             pathname={props.routePath}
           />

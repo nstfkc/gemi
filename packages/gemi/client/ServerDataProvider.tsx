@@ -1,13 +1,20 @@
 import { createContext, type PropsWithChildren } from "react";
 import type { Translations } from "./I18nContext";
-import type { ComponentTree } from "./types";
 import type { User } from "../auth/types";
 import type { ThemeData } from "./theme";
 
 type Data = Record<string, any>;
 
 export interface ServerDataContextValue {
+  /**
+   * The routes of this page's part of the app, not all of them (`RoutePart`).
+   * What is outside comes with the navigation that needs it.
+   */
   routeManifest: Record<string, string[]>;
+  /** The id of that part. */
+  part?: string;
+  /** Patterns of the part a more specific route outside it could answer. */
+  looseRoutes?: string[];
   pageData: Record<string, Record<string, Data>>;
   breadcrumbs: Record<string, { label: string; href: string }>;
   prefetchedData: Record<string, Data>;
@@ -16,6 +23,8 @@ export interface ServerDataContextValue {
     params: Record<string, any>;
     currentPath: string;
     is404: boolean;
+    /** The view chain the document was rendered with. */
+    views?: string[];
     searchParams: string;
     urlLocaleSegment: string | null;
     /** The `route.domains` group the page was served under; `null` without `route.domains`. */
@@ -40,7 +49,6 @@ export interface ServerDataContextValue {
     /** `"off"` when these views are out of locale routing (`ViewRouteConfig.localeRouting`). */
     localeRouting?: "off";
   };
-  componentTree: ComponentTree;
   auth: {
     user: User;
   };
@@ -67,7 +75,7 @@ export interface ServerDataContextValue {
    * Absent in dev and in tests.
    */
   buildId?: string;
-  /** Route patterns declared `.static()`; absent when the app has none. */
+  /** Route patterns of the part declared `.static()`; absent when it has none. */
   staticRoutes?: string[];
 }
 

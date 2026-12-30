@@ -42,7 +42,7 @@ export type FlatViewRoutes = Record<
   }
 >;
 
-function removeGroupPrefix(input: string) {
+export function removeGroupPrefix(input: string) {
   // Remove all (str) patterns
   const withoutParentheses = input.replace(/\([^)]*\)/g, "");
 
@@ -52,7 +52,7 @@ function removeGroupPrefix(input: string) {
 }
 
 /** How a child route path is mounted under its parent's. */
-function joinRoutePath(prefix: string, path: string) {
+export function joinRoutePath(prefix: string, path: string) {
   if (prefix === "/") return path;
   if (path === "/") return prefix;
   return `${prefix}${path}`;

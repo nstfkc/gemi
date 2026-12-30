@@ -18,13 +18,28 @@ import {
 } from "./config";
 import { DEFAULT_THEME_COOKIE, isTheme, themeScriptSource, type ThemeData } from "../../client/theme";
 import { resolvePartialRender } from "./planPartialRender";
-import { isViewDataPath, isViewOgPath, matchViewRoute } from "./matchViewRoute";
+import {
+  isViewDataPath,
+  isViewOgPath,
+  matchViewRoute,
+  type ViewRouteMatch,
+} from "./matchViewRoute";
+import { requestDomain, setRequestDomain } from "../../http/requestDomain";
 import { PARTIAL_RENDER_HEADER, type PartialRenderInfo } from "../../utils/partialRender";
 import { cloneElement, createElement, Fragment, type ReactElement } from "react";
 import { documentChildren } from "../../client/documentTree";
 
 import { createFileResponse, type FileOutput, type ViewRoutes } from "../../http/ViewRouter";
 import { createRouteManifest } from "./createRouteManifest";
+import { NO_CLIENT_BUILD, RouteParts, type ClientBuild } from "./routeParts";
+import {
+  MAX_ASKED_PATHS,
+  ROUTE_PARTS_HEADER,
+  ROUTE_PARTS_PATH,
+  type MatchedRoute,
+  type RoutePart,
+  type RoutePartsAnswer,
+} from "../../utils/routePart";
 import { createComponentTree } from "./createComponentTree";
 import { flattenComponentTree } from "../../client/helpers/flattenComponentTree";
 import type { ComponentTree } from "../../client/types";
@@ -278,8 +293,14 @@ export class ViewRouteDispatcher {
 
   flatViewRoutes: FlatViewRoutes = {};
   routeManifest: Record<string, string[]> = {};
-  /** `routeManifest` without file routes — they have no component to render client side. */
-  clientRouteManifest: Record<string, string[]> = {};
+  /** The route table as browsers get it: a page's own part, not all of it. */
+  private readonly routeParts: RouteParts;
+  /**
+   * The client build's files per view, set by the server at boot. `null` for a
+   * caller that is not one of the servers; the document then names whatever
+   * the caller renders it with.
+   */
+  clientBuild: ClientBuild | null = null;
   componentTree: ComponentTree = [];
   flatComponentTree: string[] = [];
   /**
@@ -289,9 +310,9 @@ export class ViewRouteDispatcher {
    */
   requiredViews: Record<string, string> = {};
   /**
-   * Route patterns declared `.static()`. Shipped to the browser so a
-   * client-side navigation to one becomes a full page load: the page has no
-   * client router to render it into.
+   * Route patterns declared `.static()`. A client-side navigation to one is a
+   * full page load: the page has no client router to render it into. The
+   * browser gets the ones of the parts it has.
    */
   staticRoutes: string[] = [];
   root: any = null;
@@ -408,14 +429,12 @@ export class ViewRouteDispatcher {
       assertNoReservedRoutePaths(Object.keys(this.flatViewRoutes));
     }
     this.routeManifest = createRouteManifest(routes);
-    this.clientRouteManifest = Object.fromEntries(
-      Object.entries(this.routeManifest).filter(([, views]) => views.at(-1) !== "FILE"),
-    );
     this.componentTree = createComponentTree(routes);
     this.flatComponentTree = flattenComponentTree(this.componentTree);
     this.staticRoutes = Object.entries(this.flatViewRoutes)
       .filter(([, route]) => route.static)
       .map(([path]) => path);
+    this.routeParts = new RouteParts(routes, this.routeManifest, this.staticRoutes);
     // A static view's own document layout is a view module like any other —
     // the servers load every name in this list up front — but it is in no
     // route's chain, so it would not be here otherwise.
@@ -798,7 +817,6 @@ export class ViewRouteDispatcher {
         prefetchedData: {} as Record<string, Record<string, any>>,
         i18n,
         auth: { user },
-        routeManifest: this.clientRouteManifest,
         breadcrumbs,
         router: {
           urlLocaleSegment,
@@ -807,6 +825,7 @@ export class ViewRouteDispatcher {
           currentPath: pathname,
           searchParams: url.search,
           is404: !currentPathName ? true : false,
+          views: this.routeManifest[currentPathName] ?? ["404"],
           // Only on the document: a client-side navigation never changes host.
           domain: req.domain ? clientDomain(req) : null,
         },
@@ -819,10 +838,6 @@ export class ViewRouteDispatcher {
         // `null` when these views run no theme script (`theme: false`,
         // `"no-theme"`); `ThemeProvider` then starts on `"light"` as before.
         theme,
-        componentTree: [["404", []], ...this.componentTree],
-        // Only when there are any, so an app without static views ships the
-        // payload it always did.
-        ...(this.staticRoutes.length > 0 ? { staticRoutes: this.staticRoutes } : {}),
       },
       head: {},
     };
@@ -839,8 +854,12 @@ export class ViewRouteDispatcher {
       getStyles: (p: string[], options?: { static?: boolean; layout?: string }) => Promise<any[]>;
       viewImportMap: any;
       bootstrapModules?: string[];
-      loaders: string;
-      cssManifest: Record<string, string[]>;
+      /**
+       * Source of an object of `() => import(url)` by view name, for a caller
+       * that set no `clientBuild`.
+       */
+      loaders?: string;
+      cssManifest?: Record<string, string[]>;
       ogMap: Record<string, any>;
       /**
        * Full view modules (not just default exports) so `Route` can render a
@@ -902,10 +921,23 @@ export class ViewRouteDispatcher {
       // the `fetchPriority="low"` preload that made it worth taking over.
       const reactBootstrapModules = clientEntry ? [] : bootstrapModules;
 
+      // The page's own part of the route table, and the client build of its
+      // views only (see `RouteParts`).
+      const build = this.clientBuild ?? {
+        chunks: {},
+        css: cssManifest ?? {},
+        preload: modulePreloadManifest ?? {},
+      };
+      const { id: partId, chunks, ...part } = this.routeParts.part(currentPathName, build);
+
       const bootstrapScriptContent = (data: string) =>
         [
           data,
-          `window.loaders=${loaders}`,
+          `window.loaders=${this.clientBuild ? loadersSource(chunks) : (loaders ?? "{}")}`,
+          // How the client imports the views a later part names. Here rather
+          // than in the client bundle, so both import a chunk by one URL,
+          // resolved against the document and left alone by the bundler.
+          "window.importChunk=function(u){return import(u)}",
           // Nothing imports the entry when the server routed it through
           // `clientEntry` — the bootstrap script is where it starts. The
           // `.catch` re-throws out of the microtask because a bare `import()`
@@ -1018,12 +1050,11 @@ export class ViewRouteDispatcher {
         });
       }
 
-      result.data["cssManifest"] = cssManifest;
-      // Client-side navigation reaches a route's chunks the same serial way a
-      // hard load did, one `import()` per level, so it needs the same list the
-      // shell head carries — shipped like `cssManifest` and warmed by
-      // `preloadRouteModules` (#352).
-      result.data["modulePreloadManifest"] = modulePreloadManifest ?? {};
+      // The part's `modulePreloadManifest` is there because a client-side
+      // navigation reaches a route's chunks the same serial way a hard load
+      // did, one `import()` per level, so it needs the same list the shell
+      // head carries (`preloadRouteModules`, #352).
+      Object.assign(result.data, part, { part: partId });
       // Only when there is one: the client's default is the root-relative `/`,
       // and a payload without the key is the one every app shipped before it.
       if (assetBase && assetBase !== "/") {
@@ -1291,8 +1322,103 @@ export class ViewRouteDispatcher {
     return null;
   }
 
+  /**
+   * The matched route for a navigation's envelope, and its part when the
+   * browser does not have it yet.
+   */
+  private routeAnswer(
+    routePath: string,
+    params: Record<string, any>,
+    knownParts: Set<string>,
+  ): { route: MatchedRoute; part?: RoutePart } {
+    const part = this.routeParts.part(routePath, this.clientBuild ?? NO_CLIENT_BUILD);
+    return {
+      route: { routePath, views: this.routeManifest[routePath] ?? [], params },
+      ...(knownParts.has(part.id) ? {} : { part }),
+    };
+  }
+
+  /**
+   * Which routes the links on a page lead to (`?for=/a&for=/b`), so a click on
+   * one that is in another router starts its chunks with its data rather than
+   * after it.
+   *
+   * Runs what the routers and layouts around the route run, as this visitor,
+   * and leaves out a part they refuse: a link is no reason to name the routes
+   * behind a guard. A route's own middleware and handler are not run, nor any
+   * rate limit, since the page is not being visited. A path left out costs
+   * nothing but the head start: the click asks for it like any other.
+   */
+  private async handleRouteParts(
+    req: Request,
+    url: URL,
+    carried?: CarriedContext | null,
+  ): Promise<Response> {
+    const knownParts = knownPartIds(req) ?? new Set<string>();
+    const answer: RoutePartsAnswer = { parts: [], routes: {} };
+    // Decided once per part: every link into a guarded section would
+    // otherwise run the guard again.
+    const allowed = new Map<string, boolean>();
+
+    const paths = new Set(url.searchParams.getAll("for").slice(0, MAX_ASKED_PATHS));
+    for (const path of paths) {
+      if (!/^\/(?!\/)/.test(path)) continue;
+      const target = new URL(path, url.origin);
+      const match = matchViewRoute(this.flatViewRoutes, target.pathname);
+      if (!match || match.route.segments.at(-1)?.viewPath === "FILE") continue;
+
+      const part = this.routeParts.part(match.routePath, this.clientBuild ?? NO_CLIENT_BUILD);
+      if (!knownParts.has(part.id)) {
+        if (!allowed.has(part.id)) {
+          const passes = await this.passesGate(req, target, match, carried);
+          allowed.set(part.id, passes);
+          if (passes) answer.parts.push(part);
+        }
+        if (!allowed.get(part.id)) continue;
+      }
+      answer.routes[path] = match.routePath;
+    }
+
+    return Response.json(answer, { headers: { "Cache-Control": "private, no-store" } });
+  }
+
+  /** Whether `req`'s visitor gets past the routers and layouts around a route. */
+  private async passesGate(
+    req: Request,
+    target: URL,
+    match: ViewRouteMatch,
+    carried?: CarriedContext | null,
+  ): Promise<boolean> {
+    const { middleware, features } = this.routeParts.gate(match.routePath);
+    if (middleware.length === 0 && features.length === 0) return true;
+
+    // The page's own request, as its middleware would see it.
+    const pageRequest = new Request(target, { headers: req.headers });
+    const domain = requestDomain(req);
+    if (domain) setRequestDomain(pageRequest, domain);
+    const httpRequest = new HttpRequest(pageRequest, match.params, "view", match.routePath);
+    return await RequestContext.run(
+      httpRequest,
+      async () => {
+        try {
+          const registry = app(MiddlewareRegistry);
+          await registry.runMiddleware(registry.withoutRateLimits(middleware));
+          return await this.passesFeatureGates(features);
+        } catch {
+          // A refusal, a redirect to sign in, or a guard that failed: not one
+          // of them is a yes.
+          return false;
+        }
+      },
+      carried,
+    );
+  }
+
   async handleViewRequest(req: Request, carried?: CarriedContext | null) {
     const url = new URL(req.url);
+    if (url.pathname === ROUTE_PARTS_PATH && (req.method === "GET" || req.method === "HEAD")) {
+      return await this.handleRouteParts(req, url, carried);
+    }
     // A file route declared at the literal path (`/.well-known/x.json`) is
     // that file, not a view's data URL (#1275). Only the suffix is cut.
     const isViewDataRequest = isViewDataPath(this.flatViewRoutes, url.pathname);
@@ -1471,6 +1597,17 @@ export class ViewRouteDispatcher {
     // it renders, and an app may rely on that (return a whole record, render
     // part of it). The `.json` payload would hand over all of it, and nothing
     // asks for one: the client router loads static routes as documents.
+    //
+    // A client router that does not have this route yet asks, though, and is
+    // told to load the page (`x-gemi-parts`), as it is for a file: a handler
+    // that writes one must not run for a payload nothing would read.
+    const knownParts = isViewDataRequest ? knownPartIds(req) : null;
+    if (knownParts && (staticView || fileRoute)) {
+      return Response.json(
+        { document: true },
+        { headers: { "Cache-Control": "private, no-store", Vary: ROUTE_PARTS_HEADER } },
+      );
+    }
     if (staticView && isViewDataRequest) {
       return new Response("Not found", { status: 404 });
     }
@@ -1889,7 +2026,7 @@ export class ViewRouteDispatcher {
           headers.set("Content-Type", "application/x-ndjson; charset=utf-8");
           // The body depends on the route the client came from, so no shared
           // cache may serve one client's partial response to another.
-          headers.append("Vary", PARTIAL_RENDER_HEADER);
+          headers.append("Vary", `${PARTIAL_RENDER_HEADER}, ${ROUTE_PARTS_HEADER}`);
 
           cookies.forEach((cookie) => headers.append("Set-Cookie", cookie.toString()));
           privateWhenSettingCookies(headers, currentPathName);
@@ -1916,6 +2053,11 @@ export class ViewRouteDispatcher {
             is404: !currentPathName,
             appId: pageData.appId,
             partial,
+            // Only for a client that asks, and never for a request that became
+            // the `404` view: a refused route is not named.
+            ...(knownParts && currentPathName !== null
+              ? this.routeAnswer(currentPathName, params, knownParts)
+              : {}),
           };
 
           return new Response(
@@ -2085,6 +2227,20 @@ export class ViewRouteDispatcher {
       }
     }, carried);
   }
+}
+
+/** The parts the browser says it has; `null` for a client that does not say. */
+function knownPartIds(req: Request): Set<string> | null {
+  const header = req.headers.get(ROUTE_PARTS_HEADER);
+  return header === null ? null : new Set(header.split(",").map((id) => id.trim()));
+}
+
+/** Source of `{ view: () => import(url) }`, for the bootstrap script. */
+function loadersSource(chunks: Record<string, string>): string {
+  const entries = Object.entries(chunks).map(
+    ([view, url]) => `${JSON.stringify(view)}:()=>import(${JSON.stringify(url)})`,
+  );
+  return `{${entries.join(",")}}`;
 }
 
 /** `elements` with the request's CSP nonce, when there is one (#1195). */

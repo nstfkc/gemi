@@ -168,7 +168,6 @@ function hydrate(RootLayout: ComponentType<any>, options: InitOptions) {
 export function create(
   RootLayout: ComponentType<any>,
   {
-    componentTree,
     loaders,
     routeManifest,
     router,
@@ -179,7 +178,6 @@ export function create(
   }: any,
 ) {
   (window as any).__GEMI_DATA__ = {
-    componentTree,
     loaders,
     routeManifest,
     router,

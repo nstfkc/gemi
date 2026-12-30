@@ -146,7 +146,7 @@ describe("a partial response computed against a stale base", () => {
 
     expect(payload).toBe(full);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[1]).toEqual(["/next.json"]);
+    expect(fetchMock.mock.calls[1]).toEqual(["/next.json", { headers: {} }]);
   });
 
   test("is kept when the base still matches", async () => {

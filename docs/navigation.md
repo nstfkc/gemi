@@ -149,6 +149,35 @@ function Wizard({ step }) {
 
 It honours the same guards as the `prefetch` prop, and is a no-op during SSR.
 
+## What a page knows of your routes
+
+A page is sent the routes of its own router, not the whole route table: the
+routes beside it, those of the routers and layouts around it, and the index page
+of each router directly inside them. With them come the chunk, stylesheet and
+preload lists of their views. The children of a `this.layout(...)` count as a
+router, so splitting a large app into routers and layouts is what keeps its pages
+small.
+
+The rest arrives when it is needed:
+
+- **Early, from the links on the page.** Once the browser is idle, the router
+  asks the server in one request (`GET /__gemi__/routes.json`) about the `Link`s
+  it cannot place. The answer is routes only: no handler runs and no chunk is
+  loaded. A click then loads the page's chunks beside its data, as it does for a
+  route the page already had. Skipped on metered and very slow connections.
+- **With the click.** A navigation to a route the page does not know yet asks
+  for the page's data as usual, and the answer brings the routes of that router.
+  The view's chunks start after that answer instead of beside it.
+
+A router's middleware, its layouts' middleware and `.feature()` gates decide
+whether a visitor is told early about the routes inside it, so the early request
+runs them (rate limits excepted). A refusal is silent, and the routes of a
+router a page does not reach by itself are not in its HTML. That is not access
+control: guard the routes themselves, as before.
+
+A link to a `this.file(...)` route, a `.static()` page or a path under `/api`
+loads the document.
+
 ## `useNavigate`
 
 For programmatic navigation, `useNavigate` returns `{ push, replace }`. Both take a
