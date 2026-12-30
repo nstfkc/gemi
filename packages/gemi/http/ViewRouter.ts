@@ -18,6 +18,7 @@ export type ViewRoutes = Record<
   | LayoutRoute<any, any, any, any>
   | RedirectRoute<any, any, any>
   | FileRoute<any, any>
+  | DynamicRoute
   | (new () => ViewRouter)
 >;
 
@@ -589,6 +590,84 @@ export class LayoutRoute<T extends ViewRoutes, Input, Output, Params> {
   }
 }
 
+/** What a `loadConfig` declares routes with: `r.view(...)`, `r.layout(...)`. */
+export type RouteBuilder = Pick<ViewRouter, "view" | "layout" | "redirect" | "file">;
+
+/** The routes of one site, for `this.dynamic(...)`. */
+export interface DynamicConfig {
+  /**
+   * Names these routes. They are declared once per version and kept, for
+   * every request that gets the same one, so it changes whenever they do and
+   * no two configs share one: `` `${site.id}:${site.revision}` ``.
+   */
+  version: string;
+  /**
+   * Declares them, as a router does. Called for a version the process has not
+   * got yet, so what it takes to read them belongs in here.
+   */
+  routes: () => ViewRoutes | Promise<ViewRoutes>;
+}
+
+/**
+ * Chooses the routes for a request. `null` is no routes: the app's other
+ * routes answer, or its `404`.
+ */
+export type LoadConfig = (
+  req: HttpRequest<any, any>,
+  r: RouteBuilder,
+) => Promise<DynamicConfig | null> | DynamicConfig | null;
+
+export interface DynamicOptions {
+  /**
+   * Every view the configs may name, layouts included: paths under
+   * `app/views`. The app loads its views when it starts, before it has seen a
+   * config, and a config that names another fails.
+   */
+  views: string[];
+}
+
+export class DynamicRoute {
+  kind = "dynamic" as const;
+  // @internal
+  viewPath = "DYNAMIC";
+  // @internal
+  middlewares: string[] = [];
+  featureGates: string[] = [];
+  /** @internal */
+  readonly views: string[];
+  /** @internal */
+  readonly load: LoadConfig;
+  // Keeps the type apart from the other routes'.
+  private readonly dynamic = true;
+
+  constructor(load: LoadConfig, options: DynamicOptions) {
+    if (!Array.isArray(options?.views)) {
+      throw new Error(
+        "this.dynamic(loadConfig, { views }) needs the views its configs may use: the app loads them when it starts.",
+      );
+    }
+    this.load = load;
+    this.views = options.views;
+  }
+
+  /** A mount is matched, never run: its config's routes are, in its place. */
+  async run(): Promise<never> {
+    throw new Error("The config of this.dynamic(...) was not loaded.");
+  }
+
+  /** Runs for every route of every config, before their own. */
+  middleware(middlewares: MiddlewareInput) {
+    this.middlewares = toMiddlewareList(middlewares);
+    return this;
+  }
+
+  /** Hides every route of every config behind a feature flag. See `ViewRoute.feature`. */
+  feature(key: FeatureKey): this {
+    this.featureGates = [...this.featureGates, key as string];
+    return this;
+  }
+}
+
 export class ViewRouter {
   middlewares: string[] = [];
   featureGates: string[] = [];
@@ -655,6 +734,31 @@ export class ViewRouter {
     M extends ControllerMethods<C>,
   >(viewPath: string, handlerOrRoutes: ViewHandler<any, any, any> | [C, M] | T, routes?: T) {
     return new LayoutRoute(viewPath, handlerOrRoutes as any, routes);
+  }
+
+  /**
+   * Mounts routes that are data: `loadConfig` chooses them per request, and
+   * they work as if they were written here (layouts, middleware, client-side
+   * navigation). For an app whose pages its customers make.
+   *
+   * ```ts
+   * "(site)/": this.dynamic(
+   *   async (req, r) => {
+   *     const site = await Site.ofHost(req.domain.host);
+   *     if (!site) return null;
+   *     return {
+   *       version: `${site.id}:${site.revision}`,
+   *       routes: () => site.routes(r),
+   *     };
+   *   },
+   *   { views: ["site/Header", "site/Sidebar", "site/Page"] },
+   * )
+   * ```
+   *
+   * It answers the paths below it that no other route has.
+   */
+  public dynamic(loadConfig: LoadConfig, options: DynamicOptions): DynamicRoute {
+    return new DynamicRoute(loadConfig, options);
   }
 }
 

@@ -18,8 +18,8 @@ export interface RouteTableEntry {
   static?: { layout?: string; navigation?: true };
 }
 
-/** View paths that name no component: file and redirect routes. */
-const NOT_A_VIEW = new Set(["FILE", "REDIRECT"]);
+/** View paths that name no component: file, redirect and dynamic routes. */
+const NOT_A_VIEW = new Set(["FILE", "REDIRECT", "DYNAMIC"]);
 
 /**
  * Every document route the app declares, from a kernel that has only run its

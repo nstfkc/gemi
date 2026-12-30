@@ -1,4 +1,9 @@
-import type { MatchedRoute, RoutePart } from "../utils/routePart";
+import {
+  ROUTE_PARTS_HEADER,
+  ROUTES_VERSION_HEADER,
+  type MatchedRoute,
+  type RoutePart,
+} from "../utils/routePart";
 import { decodePathParams } from "../utils/pathParams";
 import { compareRouteSpecificity } from "../utils/routeSpecificity";
 import { urlPattern } from "./urlPattern";
@@ -29,8 +34,33 @@ export class RouteTable {
   /** What the server said a path is, where the table alone cannot tell. */
   private readonly answers = new Map<string, string>();
 
-  constructor(part: Partial<RoutePart>) {
+  constructor(
+    part: Partial<RoutePart>,
+    /** The version of the routes that came from a `this.dynamic(...)`. */
+    private version: string | null = null,
+  ) {
     this.learn(part);
+  }
+
+  /**
+   * The routes to come are of `version`. The ones here of another version are
+   * forgotten, with everything known about them: they were published over.
+   */
+  renew(version: string | undefined) {
+    if (!version || version === this.version) return;
+    if (this.version !== null) {
+      this.parts.clear();
+      this.routes.clear();
+      this.certain.clear();
+      this.staticRoutes.clear();
+      this.answers.clear();
+    }
+    this.version = version;
+  }
+
+  /** Whether routes of `version` go with the ones here. */
+  takes(version: string | undefined) {
+    return !version || this.version === null || version === this.version;
   }
 
   learn(part: Partial<RoutePart>) {
@@ -99,8 +129,11 @@ export class RouteTable {
     return this.viewsOf(routePath).flatMap((view) => this.preload.get(view) ?? []);
   }
 
-  /** The `x-gemi-parts` value. */
-  get known(): string {
-    return [...this.parts].join(",");
+  /** What tells the server which routes this page has. */
+  get headers(): Record<string, string> {
+    return {
+      [ROUTE_PARTS_HEADER]: [...this.parts].join(","),
+      ...(this.version ? { [ROUTES_VERSION_HEADER]: this.version } : {}),
+    };
   }
 }

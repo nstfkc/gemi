@@ -119,6 +119,8 @@ export class RouteParts {
     /** Every route's views, `createRouteManifest(routes)`. */
     private readonly manifest: Record<string, string[]>,
     private readonly staticRoutes: string[],
+    /** Every pattern, in the order requests are matched in. */
+    private readonly order: string[] = Object.keys(manifest).sort(compareRouteSpecificity),
   ) {
     this.places = placeRoutes(routes, { router: 1 }, [0]);
   }
@@ -155,15 +157,33 @@ export class RouteParts {
       const shared = place ? sharedRouters(place.routers, routers) : 0;
       const inside = place !== undefined && place.indexFrom <= shared;
       // A file route has nothing to render: like any route the part leaves
-      // out, a navigation to it asks the server, which says to load it.
-      if (inside && views.at(-1) !== "FILE") routeManifest[path] = views;
+      // out, a navigation to it asks the server, which says to load it. So
+      // does one into a mount whose config this table has not.
+      const view = views.at(-1);
+      if (inside && view !== "FILE" && view !== "DYNAMIC") routeManifest[path] = views;
       else outside.push(path);
     }
 
-    const looseRoutes = Object.keys(routeManifest).filter((path) =>
-      outside.some(
-        (other) => compareRouteSpecificity(other, path) < 0 && patternsOverlap(other, path),
-      ),
+    // The browser takes the most specific route it has. That is the server's
+    // answer unless a route it has not is more specific still, or one it has
+    // is the server's first choice all the same: the app's own `/:slug` before
+    // the `/about` of a config.
+    const rank = new Map(this.order.map((path, index) => [path, index]));
+    const first = (a: string, b: string) => (rank.get(a) ?? 0) < (rank.get(b) ?? 0);
+    const looseRoutes = Object.keys(routeManifest).filter(
+      (path) =>
+        outside.some(
+          (other) =>
+            compareRouteSpecificity(other, path) !== 0 &&
+            first(other, path) &&
+            patternsOverlap(other, path),
+        ) ||
+        Object.keys(routeManifest).some(
+          (other) =>
+            compareRouteSpecificity(path, other) < 0 &&
+            first(other, path) &&
+            patternsOverlap(other, path),
+        ),
     );
     const staticRoutes = this.staticRoutes.filter((path) => path in routeManifest);
     return {

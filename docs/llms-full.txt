@@ -2472,6 +2472,60 @@ export default class extends ViewRouter {
 }
 ```
 
+### Routes that are data — `this.dynamic`
+
+`this.dynamic(loadConfig, { views })` mounts routes that are not written in the code: an async function chooses them for each request. It is for an app whose pages its customers make, such as a site builder, where every site has its own paths, layouts and redirects.
+
+```typescript
+import { ViewRouter, type LoadConfig } from "gemi/http";
+
+const loadConfig: LoadConfig = async (req, r) => {
+  const site = await Site.ofHost(req.domain?.host);
+  if (!site) return null;
+  return {
+    version: `${site.id}:${site.revision}`,
+    routes: async () => {
+      const pages = await site.pages();
+      return {
+        "/": r.layout("site/Header", [SiteController, "layout"], {
+          "/": r.view("site/Page", [SiteController, "page"]),
+          "/clients/:id": r.layout("site/Tabs", {
+            "/": r.view("site/Record", [SiteController, "record"]),
+            "/invoices": r.view("site/List", [SiteController, "list"]),
+          }),
+        }),
+        "/old-address": r.redirect(() => ({ destination: "/" })),
+        // ...or built from `pages`.
+      };
+    },
+  };
+};
+
+export default class extends ViewRouter {
+  routes = {
+    "/sign-in": this.view("SignIn"),
+    "(site)/": this.dynamic(loadConfig, {
+      views: ["site/Header", "site/Tabs", "site/Page", "site/Record", "site/List"],
+    }),
+  };
+}
+```
+
+`r` declares routes as `this` does in a router: `r.view`, `r.layout`, `r.redirect` and `r.file`, with `.middleware()`, `.feature()`, `.static()` and `.alwaysRun()`. They work as if they were written in the router: layouts nest and stay mounted between pages, handlers of a kept layout are skipped, links prefetch. The mount takes `.middleware()` and `.feature()` too, for every route of every config.
+
+- **`version` is what the routes are kept by.** `loadConfig` runs once per request, so keep it to finding out which site and which revision. `routes()` runs only for a version the process has not got; the 200 used last are kept. So the version must change whenever the routes do, and no two sites may share one.
+- **Do not read `loadConfig`'s `req` from the routes.** They serve every visitor who gets the same version. A handler reads the request it is called with; reading the other one throws.
+- **`views` names every view a config may use**, layouts included. The app loads its views when it starts, and `gemi build` cannot see into a config. One that names another view fails with the missing name.
+- **The app's own routes win.** A config is only asked for on a path no other route has, however unspecific that route is: with `/:slug` beside the mount, no config sees `/about`. Two mounts at one path are an error at boot, and a config cannot hold a `this.dynamic` of its own.
+- **`null` is no routes.** The request gets the `404` view.
+- **When `loadConfig` or `routes()` throws**, the request fails as if the page's handler had thrown: `onRequestFail`, then a `500`. The next request tries again. The app's own routes are not affected.
+
+When a new version is published while a page is open, the visitor's next navigation is answered with the new site: its layouts and data are rendered, and the browser forgets the old routes. The page is not reloaded. Anything outside the mount, such as a layout around it, stays mounted.
+
+A site's routes are sent to its own visitors only, and only the part [a page needs](./navigation.md#what-a-page-knows-of-your-routes). As for any router, what is written beside each other is sent together, so put routes a visitor should not read about in a layout of their own and guard it with middleware.
+
+Paths of a config are not known to TypeScript, so a typed `Link` or `push` to one needs a cast. `gemi stats` and `gemi build --stats` list the app's own routes, not a config's.
+
 ## Path parameters
 
 Path segments support three special forms, usable in both routers.
@@ -8971,6 +9025,11 @@ whether a visitor is told early about the routes inside it, so the early request
 runs them (rate limits excepted). A refusal is silent, and the routes of a
 router a page does not reach by itself are not in its HTML. That is not access
 control: guard the routes themselves, as before.
+
+Routes that come from a [`this.dynamic(...)`](./routing.md#routes-that-are-data--thisdynamic)
+have a version. When a navigation is answered with another one, because the site
+was published in the meantime, the page forgets the routes it had and takes the
+new ones.
 
 A link to a `this.file(...)` route, a `.static()` page or a path under `/api`
 loads the document.

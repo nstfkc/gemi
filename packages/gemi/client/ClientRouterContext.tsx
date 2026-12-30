@@ -12,7 +12,7 @@ import {
 import { Subject } from "../utils/Subject";
 import { RouteTable, type RouteMatch } from "./RouteTable";
 import { createLinkAsker } from "./helpers/askLinkRoutes";
-import { ROUTE_PARTS_HEADER, type MatchedRoute, type RoutePart } from "../utils/routePart";
+import type { MatchedRoute, RoutePart } from "../utils/routePart";
 import { isApiPath } from "../services/router/apiPath";
 import { ProgressManager } from "./ProgressManager";
 import { HttpReload } from "./HttpReload";
@@ -59,7 +59,7 @@ interface ClientRouterContextValue {
     pathname: string,
     answer: { route?: MatchedRoute; part?: RoutePart },
   ) => MatchedRoute | null;
-  /** The parts this page has, as the `x-gemi-parts` header. */
+  /** The parts this page has, as request headers. */
   knownParts: () => Record<string, string>;
   /** Tells the router a link to `pathname` is on the page. */
   expectRoute: (pathname: string) => void;
@@ -139,7 +139,7 @@ export const ClientRouterProvider = (
   });
 
   const i18nContext = useContext(I18nContext);
-  const { staticRoutes, looseRoutes, part, i18n, buildId } = useContext(ServerDataContext);
+  const { staticRoutes, looseRoutes, part, i18n, buildId, router } = useContext(ServerDataContext);
   // Views out of locale routing (`localeRouting: "off"`) have no locale in
   // their URLs: none is read off a path, and links get none prepended.
   const localeRouted = i18n?.localeRouting !== "off";
@@ -154,7 +154,7 @@ export const ClientRouterProvider = (
         staticRoutes,
         cssManifest,
         modulePreloadManifest,
-      }),
+      }, router?.version ?? null),
   );
 
   const [progressManager] = useState(new ProgressManager(isNavigatingSubject));
@@ -217,9 +217,12 @@ export const ClientRouterProvider = (
     const matchRoute = (pathname: string) => routeTable.match(pathname);
     const askLinkRoutes = createLinkAsker({
       isKnown: (pathname) => matchRoute(pathname)?.certain ?? false,
-      headers: () => ({ [ROUTE_PARTS_HEADER]: routeTable.known }),
+      headers: () => routeTable.headers,
       buildId,
-      onAnswer: ({ parts, routes }) => {
+      onAnswer: ({ parts, routes, version }) => {
+        // Asked before a publish that a navigation has brought since.
+        if (!routeTable.takes(version)) return;
+        routeTable.renew(version);
         for (const newPart of parts) learn(newPart);
         for (const [path, routePath] of Object.entries(routes)) {
           routeTable.confirm(path, routePath);
@@ -237,11 +240,12 @@ export const ClientRouterProvider = (
         routeTable.has(pathname)
           ? routeTable.viewsOf(pathname)
           : (matchRoute(pathname)?.views ?? []),
-      knownParts: () => ({ [ROUTE_PARTS_HEADER]: routeTable.known }),
+      knownParts: () => routeTable.headers,
       adoptRoute: (
         pathname: string,
         answer: { route?: MatchedRoute; part?: RoutePart },
       ): MatchedRoute | null => {
+        routeTable.renew(answer.route?.version);
         if (answer.part) learn(answer.part);
         const { route } = answer;
         // A payload without `route` (a harness's, an older server's) is for
