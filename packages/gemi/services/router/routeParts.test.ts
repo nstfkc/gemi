@@ -24,12 +24,16 @@ class AdminRouter extends ViewRouter {
 
 class ShopRouter extends ViewRouter {
   routes = {
-    "/basket": this.view("Basket").middleware("leaf"),
+    "/basket": this.view("Basket").middleware("cache"),
     "/basket/:id": this.layout("Tabs", {
       "/": this.view("Overview"),
       "/history": this.view("History"),
     }),
   };
+}
+
+class HelpRouter extends ViewRouter {
+  routes = { "/": this.view("Help"), "/faq": this.view("Faq") };
 }
 
 class RootRouter extends ViewRouter {
@@ -41,11 +45,22 @@ class RootRouter extends ViewRouter {
     "/old": this.redirect("/about" as never),
     "(shop)/": ShopRouter,
     "/admin": AdminRouter,
+    "/help": HelpRouter,
   } as any;
 }
 
 const table: ViewRoutes = { "/": RootRouter };
-const parts = new RouteParts(table, createRouteManifest(table), ["/about"]);
+/** Every entry is a guard here, but for one that says it is not. */
+const guardsOf = (middleware: unknown[]) => middleware.filter((entry) => entry !== "cache");
+const partsOf = (routes: ViewRoutes, staticRoutes: string[] = []) =>
+  new RouteParts(
+    routes,
+    createFlatViewRoutes(routes),
+    createRouteManifest(routes),
+    staticRoutes,
+    guardsOf,
+  );
+const parts = partsOf(table, ["/about"]);
 const build: ClientBuild = {
   chunks: { 404: "/404.js", Home: "/Home.js", Users: "/Users.js", Basket: "/Basket.js" },
   css: { Users: ["users.css"], Home: ["home.css"] },
@@ -55,12 +70,12 @@ const routesOf = (path: string | null) => Object.keys(parts.part(path, build).ro
 
 describe("which routes a page gets", () => {
   test("its router's, and the index of each router directly inside", () => {
-    expect(routesOf("/")).toEqual(["/", "/:slug", "/about", "/admin", "/old"]);
+    expect(routesOf("/")).toEqual(["/", "/:slug", "/about", "/help", "/old"]);
   });
 
   test("a grouped router is its own, with the routers around it", () => {
     expect(routesOf("/basket")).toEqual([
-      "/", "/:slug", "/about", "/admin", "/basket", "/basket/:id", "/old",
+      "/", "/:slug", "/about", "/basket", "/basket/:id", "/help", "/old",
     ]);
   });
 
@@ -71,9 +86,10 @@ describe("which routes a page gets", () => {
 
   test("a guarded router's pages reach only the pages inside it", () => {
     expect(routesOf("/admin/users")).toEqual([
-      "/", "/:slug", "/about", "/admin", "/admin/deep", "/admin/users", "/old",
+      "/", "/:slug", "/about", "/admin", "/admin/deep", "/admin/users", "/help", "/old",
     ]);
     for (const path of ["/", "/basket", "/basket/:id/history", null]) {
+      expect(routesOf(path)).not.toContain("/admin");
       expect(routesOf(path)).not.toContain("/admin/users");
       expect(routesOf(path)).not.toContain("/admin/deep");
     }
@@ -127,10 +143,54 @@ describe("what comes with the routes", () => {
   });
 });
 
-test("the gate is what stands around a route, not the route's own", () => {
-  expect(parts.gate("/admin/users").middleware).toEqual([guard, "auth"]);
-  expect(parts.gate("/admin/deep/more").middleware).toEqual([guard, "auth"]);
-  expect(parts.gate("/basket").middleware).toEqual([]);
+test("the gate is every guard before a route, its own included", () => {
+  expect(parts.gate("/admin/users").guards).toEqual([guard, "auth"]);
+  expect(parts.gate("/admin/deep/more").guards).toEqual([guard, "auth"]);
+  expect(parts.gate("/basket").guards).toEqual([]);
+});
+
+describe("routes written beside each other, with guards of their own", () => {
+  class Flat extends ViewRouter {
+    routes = {
+      "/": this.view("Home"),
+      "/orders": this.view("Orders").middleware("member"),
+      "/invoices": this.view("Invoices").middleware("member"),
+      "/subscribers": this.view("Subscribers").middleware(["member", "role:admin"]),
+      "/staff": this.view("Staff").middleware("role:staff"),
+      "/beta": this.view("Beta").feature("beta" as never),
+      "/:path*": this.view("Page"),
+    };
+  }
+  const flat = partsOf({ "/": Flat });
+  const beside = (path: string | null) =>
+    Object.keys(flat.part(path, build).routeManifest).sort();
+
+  test("a page names only the ones its own guards let through", () => {
+    expect(beside("/")).toEqual(["/", "/:path*"]);
+    expect(beside(null)).toEqual(["/", "/:path*"]);
+    expect(beside("/orders")).toEqual(["/", "/:path*", "/invoices", "/orders"]);
+    expect(beside("/subscribers")).toEqual([
+      "/", "/:path*", "/invoices", "/orders", "/subscribers",
+    ]);
+    expect(beside("/staff")).toEqual(["/", "/:path*", "/staff"]);
+    expect(beside("/beta")).toEqual(["/", "/:path*", "/beta"]);
+  });
+
+  test("nothing else in the part names them either", () => {
+    const text = JSON.stringify(
+      flat.part("/", { ...build, chunks: { Home: "/h.js", Subscribers: "/s.js" } }),
+    );
+    expect(text).not.toMatch(/subscribers|s\.js/i);
+  });
+
+  test("a path one of them could answer is asked about", () => {
+    expect(flat.part("/", build).looseRoutes).toEqual(["/:path*"]);
+  });
+
+  test("pages behind the same guards share a part", () => {
+    expect(flat.part("/invoices", build)).toBe(flat.part("/orders", build));
+    expect(flat.part("/orders", build).id).not.toBe(flat.part("/", build).id);
+  });
 });
 
 test("patternsOverlap", () => {

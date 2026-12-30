@@ -1,5 +1,12 @@
 # Unreleased
 
+## A page does not name routes behind a guard it is not behind
+
+The routes a page is sent leave out those with middleware or a `.feature()` flag that the page itself does not have, set on the route or around it. Before, routes in one router were sent together whatever guarded each of them, and a guarded router's index page was named by the pages around it. `cache`, `cors`, `csrf`, `rate-limit`, `body-limit` and the same-site bounce are not guards. See [What a page knows of your routes](docs/navigation.md#what-a-page-knows-of-your-routes). Nothing to change; two things to know:
+
+- **A route's own middleware** may now also run for `GET /__gemi__/routes.json`, as a router's already did, when a page links to it. It must not count that as a visit.
+- **A guard in a handler** does not hide the route. With `this.dynamic`, put the check in middleware: `r.view(...).middleware("site-role:admin")`.
+
 ## `this.dynamic(loadConfig, { views })`: view routes that are data
 
 New, nothing changes without it. A view router can mount routes an async function chooses per request, for an app whose pages its customers make: `"(site)/": this.dynamic(loadConfig, { views })`, where `loadConfig(req, r)` answers `{ version, routes }` or `null`. Layouts nest and stay mounted, and a publish shows on the visitor's next click without a reload. See [Routes that are data](docs/routing.md#routes-that-are-data--thisdynamic). `LoadConfig`, `DynamicConfig`, `DynamicOptions`, `RouteBuilder` and `ViewRoutes` are exported from `gemi/http`.

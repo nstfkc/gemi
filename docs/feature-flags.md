@@ -330,7 +330,7 @@ Still evaluated on the server and never in the payload. `useFeature("project-nig
 
 A gated route renders a real 404 when the feature is off, rather than a 403 — a 403 confirms the route exists, which for an unannounced feature is the thing you were hiding.
 
-The path does stay in the route manifest the browser downloads, so this gates the response, not the route's existence. Pair it with `serverOnly: true` when the name is the secret.
+The path is left out of [the routes a page is sent](./navigation.md#what-a-page-knows-of-your-routes), unless the page is behind the same flag. A `Link` to it is still in your client code, so render that behind the flag too, and pair it with `serverOnly: true` when the name is the secret.
 
 ### Beyond view routes
 

@@ -1,8 +1,7 @@
-import type { RouterMiddleware } from "../../http/Router";
 import type { ViewRoutes } from "../../http/ViewRouter";
 import type { RoutePart } from "../../utils/routePart";
 import { compareRouteSpecificity } from "../../utils/routeSpecificity";
-import { joinRoutePath, removeGroupPrefix } from "./createFlatViewRoutes";
+import { joinRoutePath, removeGroupPrefix, type FlatViewRoutes } from "./createFlatViewRoutes";
 
 /**
  * What the client build knows about each view: the servers hand it to the
@@ -20,7 +19,8 @@ export interface ClientBuild {
 /** The build of a caller that named none. */
 export const NO_CLIENT_BUILD: ClientBuild = { chunks: {}, css: {}, preload: {} };
 
-type Middleware = (string | RouterMiddleware | any)[];
+/** The entries of a middleware list that can turn a visitor away, each spelled one way only. */
+export type GuardsOf = (middleware: FlatViewRoutes[string]["middleware"]) => unknown[];
 
 interface PlacedRoute {
   /** The routers and layouts around the route, outermost first, by number. */
@@ -31,8 +31,6 @@ interface PlacedRoute {
    * the router at `/account`), which the routers around it know too.
    */
   indexFrom: number;
-  /** What the routers and layouts around the route run, without its own. */
-  gate: { middleware: Middleware; features: string[] };
 }
 
 /** Where every route sits in the tree of routers. Keys as in `FlatViewRoutes`. */
@@ -49,7 +47,6 @@ function placeRoutes(
       placed[removeGroupPrefix(routePath)] = {
         routers,
         indexFrom: isIndex ? routers.length - 1 : routers.length,
-        gate: { middleware: [], features: [] },
       };
       continue;
     }
@@ -63,10 +60,6 @@ function placeRoutes(
         // at that router's own path (a group, `"(app)/"`).
         indexFrom:
           place.indexFrom === routers.length && isIndex ? routers.length - 1 : place.indexFrom,
-        gate: {
-          middleware: [...router.middlewares, ...place.gate.middleware],
-          features: [...router.featureGates, ...place.gate.features],
-        },
       };
     }
   }
@@ -106,28 +99,49 @@ const ROOT_ROUTER = [0, 1];
  * its visitor never opens, and with the paths of pages they may not open. Now
  * it carries its own part: the routes of its router, of the routers around it,
  * and the index page of each router directly inside those. A layout's children
- * are a router too. The rest arrives with the navigation that needs it, or
- * ahead of it for the links on the page (`ViewRouteDispatcher.handleRouteParts`).
+ * are a router too. Of those it leaves out every route behind a guard or a
+ * feature flag the page itself is not behind: its visitor may not get past it,
+ * and the path alone says the page is there. The rest arrives with the
+ * navigation that needs it, or ahead of it for the links on the page
+ * (`ViewRouteDispatcher.handleRouteParts`).
  */
 export class RouteParts {
   private readonly places: Record<string, PlacedRoute>;
   private readonly shapes = new Map<string, PartShape>();
   private readonly parts = new WeakMap<ClientBuild, Map<string, RoutePart>>();
+  private readonly conditions = new Map<string, unknown[]>();
+  /** Every condition seen, numbered, so that a set of them can be a key. */
+  private readonly numbers = new Map<unknown, number>();
 
   constructor(
     routes: ViewRoutes,
+    private readonly flat: FlatViewRoutes,
     /** Every route's views, `createRouteManifest(routes)`. */
     private readonly manifest: Record<string, string[]>,
     private readonly staticRoutes: string[],
-    /** Every pattern, in the order requests are matched in. */
-    private readonly order: string[] = Object.keys(manifest).sort(compareRouteSpecificity),
+    /** Asked on requests only: the app's aliases are not known before. */
+    private readonly guardsOf: GuardsOf,
   ) {
     this.places = placeRoutes(routes, { router: 1 }, [0]);
   }
 
-  /** What stands before every route of `routePath`'s part. */
+  /** What a visitor has to get past to open `routePath`: guards and feature flags. */
   gate(routePath: string) {
-    return this.places[routePath]?.gate ?? { middleware: [], features: [] };
+    const { middleware = [], features = [] } = this.flat[routePath] ?? {};
+    return { guards: this.guardsOf(middleware), features };
+  }
+
+  private conditionsOf(routePath: string): unknown[] {
+    let conditions = this.conditions.get(routePath);
+    if (!conditions) {
+      const { guards, features } = this.gate(routePath);
+      conditions = [...guards, ...features.map((key) => `feature ${key}`)];
+      this.conditions.set(routePath, conditions);
+      for (const condition of conditions) {
+        if (!this.numbers.has(condition)) this.numbers.set(condition, this.numbers.size);
+      }
+    }
+    return conditions;
   }
 
   /**
@@ -136,26 +150,31 @@ export class RouteParts {
    */
   part(routePath: string | null, build: ClientBuild): RoutePart {
     const routers = (routePath !== null && this.places[routePath]?.routers) || ROOT_ROUTER;
-    const key = routers.join(".");
+    const passed = new Set(routePath === null ? [] : this.conditionsOf(routePath));
+    const numbers = [...passed].map((condition) => this.numbers.get(condition)!);
+    const key = `${routers.join(".")}|${numbers.sort((a, b) => a - b).join(".")}`;
     let ofBuild = this.parts.get(build);
     if (!ofBuild) this.parts.set(build, (ofBuild = new Map()));
     let part = ofBuild.get(key);
     if (!part) {
       let shape = this.shapes.get(key);
-      if (!shape) this.shapes.set(key, (shape = this.shape(routers)));
+      if (!shape) this.shapes.set(key, (shape = this.shape(routers, passed)));
       ofBuild.set(key, (part = fillPart(shape, build)));
     }
     return part;
   }
 
   /** A part's routes, the same for every build of the client. */
-  private shape(routers: number[]): PartShape {
+  private shape(routers: number[], passed: Set<unknown>): PartShape {
     const routeManifest: Record<string, string[]> = {};
     const outside: string[] = [];
     for (const [path, views] of Object.entries(this.manifest)) {
       const place = this.places[path];
       const shared = place ? sharedRouters(place.routers, routers) : 0;
-      const inside = place !== undefined && place.indexFrom <= shared;
+      const inside =
+        place !== undefined &&
+        place.indexFrom <= shared &&
+        this.conditionsOf(path).every((condition) => passed.has(condition));
       // A file route has nothing to render: like any route the part leaves
       // out, a navigation to it asks the server, which says to load it. So
       // does one into a mount whose config this table has not.
@@ -168,7 +187,7 @@ export class RouteParts {
     // answer unless a route it has not is more specific still, or one it has
     // is the server's first choice all the same: the app's own `/:slug` before
     // the `/about` of a config.
-    const rank = new Map(this.order.map((path, index) => [path, index]));
+    const rank = new Map(Object.keys(this.flat).map((path, index) => [path, index]));
     const first = (a: string, b: string) => (rank.get(a) ?? 0) < (rank.get(b) ?? 0);
     const looseRoutes = Object.keys(routeManifest).filter(
       (path) =>

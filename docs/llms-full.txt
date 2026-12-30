@@ -2522,7 +2522,19 @@ export default class extends ViewRouter {
 
 When a new version is published while a page is open, the visitor's next navigation is answered with the new site: its layouts and data are rendered, and the browser forgets the old routes. The page is not reloaded. Anything outside the mount, such as a layout around it, stays mounted.
 
-A site's routes are sent to its own visitors only, and only the part [a page needs](./navigation.md#what-a-page-knows-of-your-routes). As for any router, what is written beside each other is sent together, so put routes a visitor should not read about in a layout of their own and guard it with middleware.
+A site's routes are sent to its own visitors only, and only the part [a page needs](./navigation.md#what-a-page-knows-of-your-routes). Routes behind middleware or a feature flag the page is not behind are left out, so guard an admin's pages with middleware, on each route or on a layout around them:
+
+```typescript
+routes: () => ({
+  "/": r.view("site/Page", [SiteController, "page"]),
+  "/app/orders": r.view("site/Page", [SiteController, "page"]).middleware("site-role:member"),
+  "/app/subscribers": r.view("site/Page", [SiteController, "page"]).middleware("site-role:admin"),
+}),
+```
+
+A page that is only refused in its handler can't be opened either, but its path is in the source of the pages beside it.
+
+A site's layout stays mounted between its pages, and so does its data. See [Refresh a layout's data on navigation](./views-and-layouts.md#refresh-a-layouts-data-on-navigation) for counts in a sidebar.
 
 Paths of a config are not known to TypeScript, so a typed `Link` or `push` to one needs a cast. `gemi stats` and `gemi build --stats` list the app's own routes, not a config's.
 
@@ -5767,8 +5779,53 @@ segments that actually changed, and the layout keeps the props it already has:
 
 A full page load always runs every handler, so a refresh re-runs the layout too.
 
-A layout whose data really does change as the routes below it change can opt out
-with `alwaysRun()`, at the cost of a handler run per navigation:
+### Refresh a layout's data on navigation
+
+A sidebar's unread count is out of date once the visitor has read something on
+the page inside it. There are two ways to bring it up to date, and the layout stays
+mounted with both.
+
+**Read it with a query**, and ask for it again when the path changes. Only the
+count is fetched, and the page does not wait for it. This is the one to reach for:
+
+```tsx
+import { useEffect, useRef, type ReactNode } from "react";
+import { useInvalidate, useLocation, useQuery } from "gemi/client";
+
+export default function Sidebar({ children }: { children: ReactNode }) {
+  const { data: counts } = useQuery("/counts");
+  const { pathname } = useLocation();
+  const invalidate = useInvalidate();
+  const last = useRef(pathname);
+
+  useEffect(() => {
+    if (last.current === pathname) return; // the first page has fresh counts
+    last.current = pathname;
+    invalidate("/counts");
+  }, [pathname, invalidate]);
+
+  return (
+    <div>
+      <nav>Inbox ({counts.unread})</nav>
+      {children}
+    </div>
+  );
+}
+```
+
+```typescript
+"/app": this.layout("Sidebar", async () => {
+  await Query.instant("/counts"); // in the first HTML
+  return {};
+}, { /* ... */ }),
+```
+
+If the count only changes when the visitor changes something, leave the effect
+out: name the query in that mutation's
+[`invalidates`](./data-fetching.md#saying-what-a-mutation-changes-invalidates).
+
+**Run the handler every time** with `alwaysRun()`, when the layout takes the data
+as props. Every navigation then waits for it:
 
 ```typescript
 "/app/:orgId": this.layout("AppLayout", [AppController, "layout"], {
@@ -9009,6 +9066,14 @@ preload lists of their views. The children of a `this.layout(...)` count as a
 router, so splitting a large app into routers and layouts is what keeps its pages
 small.
 
+Left out of those are the routes behind a guard or a `.feature()` flag that the
+page itself is not behind, wherever it was set: on the route, or on a router or
+layout around it. A public page does not name `/admin`, and a member's page does
+not name the one beside it with `.middleware("role:admin")`. Any middleware counts
+as a guard except gemi's own that decides nothing about the visitor: `cache`,
+`cors`, `csrf`, `rate-limit`, `body-limit` and the same-site bounce. A refusal in a handler is not
+visible to the router, so a route that is only refused there is named.
+
 The rest arrives when it is needed:
 
 - **Early, from the links on the page.** Once the browser is idle, the router
@@ -9020,11 +9085,10 @@ The rest arrives when it is needed:
   for the page's data as usual, and the answer brings the routes of that router.
   The view's chunks start after that answer instead of beside it.
 
-A router's middleware, its layouts' middleware and `.feature()` gates decide
-whether a visitor is told early about the routes inside it, so the early request
-runs them (rate limits excepted). A refusal is silent, and the routes of a
-router a page does not reach by itself are not in its HTML. That is not access
-control: guard the routes themselves, as before.
+The guards and flags before a route decide whether a visitor is told early about
+it, so the early request runs them. A refusal is silent. None of this is access
+control: it only keeps names out of the page, and the guard is what refuses the
+visit.
 
 Routes that come from a [`this.dynamic(...)`](./routing.md#routes-that-are-data--thisdynamic)
 have a version. When a navigation is answered with another one, because the site
@@ -21484,7 +21548,7 @@ Still evaluated on the server and never in the payload. `useFeature("project-nig
 
 A gated route renders a real 404 when the feature is off, rather than a 403 — a 403 confirms the route exists, which for an unannounced feature is the thing you were hiding.
 
-The path does stay in the route manifest the browser downloads, so this gates the response, not the route's existence. Pair it with `serverOnly: true` when the name is the secret.
+The path is left out of [the routes a page is sent](./navigation.md#what-a-page-knows-of-your-routes), unless the page is behind the same flag. A `Link` to it is still in your client code, so render that behind the flag too, and pair it with `serverOnly: true` when the name is the secret.
 
 ### Beyond view routes
 

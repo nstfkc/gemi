@@ -506,8 +506,8 @@ describe("what a browser is told", () => {
     );
     // Nested layouts are routers of their own.
     expect(data.routeManifest).not.toHaveProperty(["/clients/:id/invoices"]);
-    expect(data.routeManifest).toHaveProperty(["/members"]);
-    expect(JSON.stringify(data)).not.toContain("/members/list");
+    // Behind a guard this page is not behind.
+    expect(JSON.stringify(data)).not.toContain("/members");
     expect(JSON.stringify(data)).not.toContain("DYNAMIC");
     expect(JSON.stringify(data)).not.toContain("_path");
     expect(JSON.stringify(data)).not.toContain("bakery.test:1");

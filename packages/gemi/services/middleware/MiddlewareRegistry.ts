@@ -1,7 +1,11 @@
 import { HttpRequest, Middleware } from "../../http";
 import { RespondWith } from "../../http/Error";
 import { BodyLimitMiddleware } from "../../http/BodyLimitMiddleware";
+import { CacheMiddleware } from "../../http/CacheMiddleware";
+import { CorsMiddleware } from "../../http/CorsMiddleware";
+import { CSRFMiddleware } from "../../http/CSRFMiddleware";
 import { RateLimitMiddleware } from "../../http/RateLimitMiddleware";
+import { SameSiteBounceMiddleware } from "../../http/SameSiteBounceMiddleware";
 import {
   hasBodyLimit,
   parseByteSize,
@@ -152,15 +156,23 @@ export class MiddlewareRegistry {
   }
 
   /**
-   * `middleware` without its rate limits, for a check that is not the visit
-   * they count.
+   * The entries that can turn a visitor away from a page, or that no one can
+   * tell about: the app's own middleware, functions, `auth`. Left out are what
+   * `runMiddleware` would skip (an unknown alias, one a `-alias` cancels) and
+   * gemi's own that says nothing about who may see the page, such as `cache`
+   * and `rate-limit`. Aliases are spelled one way, so equal guards are equal.
    */
-  public withoutRateLimits(middleware: (string | RouterMiddleware | any)[]) {
+  public guards(
+    middleware: (string | RouterMiddleware | any)[],
+  ): (string | RouterMiddleware | any)[] {
     const aliases = this.aliases;
-    return middleware.filter((entry) => {
-      const Entry = typeof entry === "string" ? aliases[entry.split(":")[0]] : entry;
-      return !(Entry === RateLimitMiddleware || Entry?.prototype instanceof RateLimitMiddleware);
-    });
+    const guards: (string | RouterMiddleware | any)[] = [];
+    for (const [key, params] of transformMiddleware(middleware).entries()) {
+      const Entry = typeof key === "string" ? aliases[key] : key;
+      if (!Entry || !canRefuse(Entry)) continue;
+      guards.push(typeof key === "string" && params.length > 0 ? `${key}:${params}` : key);
+    }
+    return guards;
   }
 
   /**
@@ -223,6 +235,21 @@ export class MiddlewareRegistry {
       return result;
     })();
   }
+}
+
+/** gemi's middleware that is about the response or the request, not the visitor. */
+const NOT_GUARDS = [
+  BodyLimitMiddleware,
+  CacheMiddleware,
+  CorsMiddleware,
+  CSRFMiddleware,
+  SameSiteBounceMiddleware,
+];
+
+function canRefuse(Entry: any): boolean {
+  if (Entry === RateLimitMiddleware || Entry.prototype instanceof RateLimitMiddleware) return false;
+  // `configure()` makes a subclass. One with a `run` of its own is the app's.
+  return !NOT_GUARDS.some((Own) => Entry.prototype?.run === Own.prototype.run);
 }
 
 function runsOnRefusal(middleware: unknown): boolean {

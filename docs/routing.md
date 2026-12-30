@@ -674,7 +674,19 @@ export default class extends ViewRouter {
 
 When a new version is published while a page is open, the visitor's next navigation is answered with the new site: its layouts and data are rendered, and the browser forgets the old routes. The page is not reloaded. Anything outside the mount, such as a layout around it, stays mounted.
 
-A site's routes are sent to its own visitors only, and only the part [a page needs](./navigation.md#what-a-page-knows-of-your-routes). As for any router, what is written beside each other is sent together, so put routes a visitor should not read about in a layout of their own and guard it with middleware.
+A site's routes are sent to its own visitors only, and only the part [a page needs](./navigation.md#what-a-page-knows-of-your-routes). Routes behind middleware or a feature flag the page is not behind are left out, so guard an admin's pages with middleware, on each route or on a layout around them:
+
+```typescript
+routes: () => ({
+  "/": r.view("site/Page", [SiteController, "page"]),
+  "/app/orders": r.view("site/Page", [SiteController, "page"]).middleware("site-role:member"),
+  "/app/subscribers": r.view("site/Page", [SiteController, "page"]).middleware("site-role:admin"),
+}),
+```
+
+A page that is only refused in its handler can't be opened either, but its path is in the source of the pages beside it.
+
+A site's layout stays mounted between its pages, and so does its data. See [Refresh a layout's data on navigation](./views-and-layouts.md#refresh-a-layouts-data-on-navigation) for counts in a sidebar.
 
 Paths of a config are not known to TypeScript, so a typed `Link` or `push` to one needs a cast. `gemi stats` and `gemi build --stats` list the app's own routes, not a config's.
 

@@ -40,6 +40,14 @@ class ShopRouter extends ViewRouter {
   routes = {
     "/basket": this.view("Basket", on("Basket")),
     "/basket/:id": this.view("Item", on("Item")),
+    "/basket/refunds": this.view("Refunds", on("Refunds")).middleware([
+      (req = new HttpRequest()) => {
+        ran.push(`own guard ${new URL(req.rawRequest.url).pathname}`);
+        if (req.headers.get("x-admin") !== "yes") throw new InsufficientPermissionsError();
+      },
+    ] as any),
+    "/basket/cached": this.view("Cached").middleware(["cache:private", "rate-limit:1,60"]),
+    "/basket/beta": this.view("Beta").feature("no-such-feature" as never),
   };
 }
 class RootRouter extends ViewRouter {
@@ -82,7 +90,7 @@ const kernel = (view: object = {}) =>
   };
 
 const app = new App({ kernel: kernel() });
-const views = ["404", "Home", "Article", "About", "Basket", "Item", "Admin", "Users", "Limited", "LimitedMore"];
+const views = ["404", "Home", "Article", "About", "Basket", "Item", "Admin", "Users", "Limited", "LimitedMore", "Refunds", "Cached", "Beta"];
 app.setClientBuild({
   chunks: Object.fromEntries(views.map((name) => [name, `/assets/${name}.js`])),
   css: { Basket: ["/assets/basket.css"] },
@@ -122,8 +130,9 @@ describe("a page", () => {
   test("carries its own router's routes and build, and names no guarded page", async () => {
     const { html, data } = await page("/");
     expect(Object.keys(data.routeManifest).sort()).toEqual([
-      "/", "/:slug", "/about", "/admin", "/limited", "/old",
+      "/", "/:slug", "/about", "/limited", "/old",
     ]);
+    expect(html).not.toContain("/admin");
     expect(data.staticRoutes).toEqual(["/about"]);
     expect(html).toContain("/assets/Home.js");
     expect(html).not.toContain("Users");
@@ -188,6 +197,36 @@ describe("a navigation", () => {
     const withParts = await ask("/old.json");
     expect(withParts.body).toEqual((await ask("/old.json", {})).body);
     expect(JSON.stringify(withParts.body)).toContain('"/basket"');
+  });
+});
+
+describe("a route with a guard of its own", () => {
+  test("is in no page beside it, and cached or limited ones are", async () => {
+    const { html, data } = await page("/basket");
+    expect(Object.keys(data.routeManifest)).toContain("/basket/cached");
+    expect(html).not.toMatch(/refunds|beta/i);
+    const { body } = await ask("/basket/7.json");
+    expect(JSON.stringify(body)).not.toMatch(/refunds|beta/i);
+  });
+
+  test("a link to it is answered to whom it lets in", async () => {
+    const refused = await early(["/basket/refunds", "/basket/beta", "/basket"]);
+    expect(Object.keys(refused.body.routes)).toEqual(["/basket"]);
+    expect(JSON.stringify(refused.body)).not.toMatch(/refunds|beta/i);
+    expect(ran).toEqual(["own guard /basket/refunds"]);
+
+    const { body } = await early(["/basket/refunds"], { "x-admin": "yes" });
+    expect(body.routes).toEqual({ "/basket/refunds": "/basket/refunds" });
+    expect(body.parts[0].chunks.Refunds).toBe("/assets/Refunds.js");
+  });
+
+  test("a navigation brings it with its page, or is refused without a word", async () => {
+    const { body } = await ask("/basket/refunds.json", { "x-gemi-parts": "", "x-admin": "yes" });
+    expect(body.route.routePath).toBe("/basket/refunds");
+    expect(body.part.routeManifest).toHaveProperty(["/basket/refunds"]);
+    const refused = await ask("/basket/refunds.json");
+    expect(refused.body).not.toHaveProperty("route");
+    expect(refused.body).not.toHaveProperty("part");
   });
 });
 

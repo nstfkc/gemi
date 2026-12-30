@@ -109,9 +109,9 @@ export class RedirectRoute<Input, Output, Params> {
    * error page that confirms something is there.
    *
    * Returns `this`, so the route's type is unchanged and the path keeps its
-   * entry in `ViewPaths`: `<Link>` and `Redirect.to` stay typed. That also means
-   * the path is still in the route manifest the browser receives, so this gates
-   * the *response*, not the route's existence. Declare the feature
+   * entry in `ViewPaths`: `<Link>` and `Redirect.to` stay typed. The routes a page
+   * is sent leave the path out unless the page is behind the same flag. A link
+   * to it is still in the client code: declare the feature
    * `defineFeature({ serverOnly: true })` and keep unreleased routes out of the
    * client tree if the name itself is the secret.
    *
@@ -242,9 +242,9 @@ export class FileRoute<Input, Params> {
    * error page that confirms something is there.
    *
    * Returns `this`, so the route's type is unchanged and the path keeps its
-   * entry in `ViewPaths`: `<Link>` and `Redirect.to` stay typed. That also means
-   * the path is still in the route manifest the browser receives, so this gates
-   * the *response*, not the route's existence. Declare the feature
+   * entry in `ViewPaths`: `<Link>` and `Redirect.to` stay typed. The routes a page
+   * is sent leave the path out unless the page is behind the same flag. A link
+   * to it is still in the client code: declare the feature
    * `defineFeature({ serverOnly: true })` and keep unreleased routes out of the
    * client tree if the name itself is the secret.
    *
@@ -460,9 +460,9 @@ export class ViewRoute<Input, Output, Params> {
    * error page that confirms something is there.
    *
    * Returns `this`, so the route's type is unchanged and the path keeps its
-   * entry in `ViewPaths`: `<Link>` and `Redirect.to` stay typed. That also means
-   * the path is still in the route manifest the browser receives, so this gates
-   * the *response*, not the route's existence. Declare the feature
+   * entry in `ViewPaths`: `<Link>` and `Redirect.to` stay typed. The routes a page
+   * is sent leave the path out unless the page is behind the same flag. A link
+   * to it is still in the client code: declare the feature
    * `defineFeature({ serverOnly: true })` and keep unreleased routes out of the
    * client tree if the name itself is the secret.
    *
@@ -564,9 +564,9 @@ export class LayoutRoute<T extends ViewRoutes, Input, Output, Params> {
    * error page that confirms something is there.
    *
    * Returns `this`, so the route's type is unchanged and the path keeps its
-   * entry in `ViewPaths`: `<Link>` and `Redirect.to` stay typed. That also means
-   * the path is still in the route manifest the browser receives, so this gates
-   * the *response*, not the route's existence. Declare the feature
+   * entry in `ViewPaths`: `<Link>` and `Redirect.to` stay typed. The routes a page
+   * is sent leave the path out unless the page is behind the same flag. A link
+   * to it is still in the client code: declare the feature
    * `defineFeature({ serverOnly: true })` and keep unreleased routes out of the
    * client tree if the name itself is the secret.
    *

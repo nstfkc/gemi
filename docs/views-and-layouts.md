@@ -209,8 +209,53 @@ segments that actually changed, and the layout keeps the props it already has:
 
 A full page load always runs every handler, so a refresh re-runs the layout too.
 
-A layout whose data really does change as the routes below it change can opt out
-with `alwaysRun()`, at the cost of a handler run per navigation:
+### Refresh a layout's data on navigation
+
+A sidebar's unread count is out of date once the visitor has read something on
+the page inside it. There are two ways to bring it up to date, and the layout stays
+mounted with both.
+
+**Read it with a query**, and ask for it again when the path changes. Only the
+count is fetched, and the page does not wait for it. This is the one to reach for:
+
+```tsx
+import { useEffect, useRef, type ReactNode } from "react";
+import { useInvalidate, useLocation, useQuery } from "gemi/client";
+
+export default function Sidebar({ children }: { children: ReactNode }) {
+  const { data: counts } = useQuery("/counts");
+  const { pathname } = useLocation();
+  const invalidate = useInvalidate();
+  const last = useRef(pathname);
+
+  useEffect(() => {
+    if (last.current === pathname) return; // the first page has fresh counts
+    last.current = pathname;
+    invalidate("/counts");
+  }, [pathname, invalidate]);
+
+  return (
+    <div>
+      <nav>Inbox ({counts.unread})</nav>
+      {children}
+    </div>
+  );
+}
+```
+
+```typescript
+"/app": this.layout("Sidebar", async () => {
+  await Query.instant("/counts"); // in the first HTML
+  return {};
+}, { /* ... */ }),
+```
+
+If the count only changes when the visitor changes something, leave the effect
+out: name the query in that mutation's
+[`invalidates`](./data-fetching.md#saying-what-a-mutation-changes-invalidates).
+
+**Run the handler every time** with `alwaysRun()`, when the layout takes the data
+as props. Every navigation then waits for it:
 
 ```typescript
 "/app/:orgId": this.layout("AppLayout", [AppController, "layout"], {
