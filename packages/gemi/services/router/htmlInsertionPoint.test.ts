@@ -58,6 +58,10 @@ describe("createHtmlInsertionScanner", () => {
     ["inside noscript, which is raw text when scripting is on", "<noscript><p>"],
     ["inside an end tag", "<script>x</script"],
     ["on a partial end-tag match", "<script>x</scr"],
+    // A view can end inside a multi-byte character, and a script there breaks it.
+    ["in text", "<p>some text"],
+    ["in text after a tag closed", "<p><b>x</b> and"],
+    ["after a lone `<` that opens nothing", "<p>5 < 6 and"],
     ["on a same-name-prefixed element inside raw text", "<script>'</scriptx>'"],
   ])("reports unsafe %s", (_label, html) => {
     expect(safeAfter(html)).toBe(false);
@@ -71,8 +75,8 @@ describe("createHtmlInsertionScanner", () => {
     ["a closed script", "<script>var x = 1;</script>"],
     ["a script closed with whitespace in the end tag", "<script>x</script >"],
     ["a closed style", "<style>.a{color:red}</style>"],
-    ["text between elements", "<p>some text"],
-    ["a lone `<` that opens nothing", "<p>5 < 6 and"],
+    ["text that a tag ended", "<p>some text<br/>"],
+    ["text that a comment ended", "<p>some text<!-- -->"],
     ["an already-injected payload script", "<div></div><script>(self.x=1)</script>"],
   ])("reports safe after %s", (_label, html) => {
     expect(safeAfter(html)).toBe(true);
@@ -115,7 +119,7 @@ describe("createHtmlInsertionScanner", () => {
   test("a stray end tag cannot drive a depth counter negative", () => {
     // Otherwise one unbalanced `</template>` would make every later template
     // look closed, re-opening the hole this guards.
-    expect(safeAfter("</template></svg></math><p>x")).toBe(true);
+    expect(safeAfter("</template></svg></math><p>")).toBe(true);
     expect(safeAfter("</template></svg><template>")).toBe(false);
     expect(safeAfter("</math><svg>")).toBe(false);
   });
