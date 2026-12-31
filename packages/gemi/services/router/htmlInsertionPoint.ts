@@ -36,6 +36,10 @@
  * So the scanner also counts template and foreign-content nesting, and reports
  * safe only at depth zero.
  *
+ * Text is out too: a view can end inside a multi-byte character, and a script
+ * spliced between its bytes would turn it into U+FFFD. Once text has started,
+ * the next safe point is after the next tag or comment.
+ *
  * Scanning bytes rather than decoded text is sound because every byte it keys
  * on (`<`, `>`, `"`, `'`, `/`, `!`, `-`) is ASCII, and no ASCII byte can appear
  * inside a multi-byte UTF-8 sequence. A chunk that splits a character mid-way
@@ -141,6 +145,8 @@ export function createHtmlInsertionScanner(): HtmlInsertionScanner {
   let closeMatched = 0;
   /** Consecutive `-` bytes: two after `<!` open a comment, two before `>` close one. */
   let dashes = 0;
+  /** Do the bytes consumed end in text? Its last character may be incomplete. */
+  let inText = false;
   /** Did the tag being read end with `/>`? Only meaningful in foreign content. */
   let selfClosing = false;
   /** Open `<template>` elements: their content is inert to a script. */
@@ -149,7 +155,7 @@ export function createHtmlInsertionScanner(): HtmlInsertionScanner {
   let foreignDepth = 0;
 
   const isSafe = () =>
-    state === "data" && templateDepth === 0 && foreignDepth === 0;
+    state === "data" && !inText && templateDepth === 0 && foreignDepth === 0;
 
   const finishTag = () => {
     if (!isEndTag && RAW_TEXT_ELEMENTS.has(tagName)) {
@@ -178,6 +184,7 @@ export function createHtmlInsertionScanner(): HtmlInsertionScanner {
   const step = (byte: number) => {
     switch (state) {
       case "data":
+        inText = byte !== LT;
         if (byte === LT) state = "tagOpen";
         return;
 
@@ -201,6 +208,7 @@ export function createHtmlInsertionScanner(): HtmlInsertionScanner {
         } else {
           // `<` followed by anything else is literal text.
           state = "data";
+          inText = true;
         }
         return;
 

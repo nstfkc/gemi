@@ -28,11 +28,24 @@ function openScript(nonce?: string) {
   return nonce ? `<script nonce="${nonce}">` : "<script>";
 }
 
+/**
+ * Ends every payload script: once it has run, it takes itself out of the
+ * document (#1537).
+ *
+ * The injector may splice a script into any element, and React's hydration
+ * skips a node it did not render only among the children of `<head>` and
+ * `<body>`. Anywhere else, or in front of an inline `<script>` the app renders
+ * itself, a payload left in place is a mismatch. The parser runs an inline
+ * script as it reads it, and every payload precedes the script that starts
+ * hydration or reveals its segment, so React never meets one.
+ */
+const REMOVE_SELF = ";document.currentScript.remove()";
+
 export function queryPayloadScript(entry: ServerQueryEntry, nonce?: string): string {
   const payload = htmlSafeJson([entry.path, entry.variantKey, entry.data]);
   // Self-shimming: the first payload to arrive creates the buffer, so no
   // separate bootstrap is needed and execution order never matters.
-  return `${openScript(nonce)}(self.__GEMI_STREAM__=self.__GEMI_STREAM__||[]).push(${payload})</script>`;
+  return `${openScript(nonce)}(self.__GEMI_STREAM__=self.__GEMI_STREAM__||[]).push(${payload})${REMOVE_SELF}</script>`;
 }
 
 /**
@@ -43,7 +56,7 @@ export function queryPayloadScript(entry: ServerQueryEntry, nonce?: string): str
  */
 export function dictionaryPayloadScript(use: DictionaryUse, nonce?: string): string {
   const payload = htmlSafeJson([use.id, use.locale, use.strings]);
-  return `${openScript(nonce)}(self.__GEMI_DICT__=self.__GEMI_DICT__||[]).push(${payload})</script>`;
+  return `${openScript(nonce)}(self.__GEMI_DICT__=self.__GEMI_DICT__||[]).push(${payload})${REMOVE_SELF}</script>`;
 }
 
 /**
@@ -93,7 +106,7 @@ export interface StreamLifecycleHooks {
  *    begins can't push a script in front of `<!doctype html>`. (Those are
  *    normally in the `__GEMI_DATA__` snapshot anyway and skipped here.)
  *
- * 3. Only ever between elements. React's chunk boundaries fall at arbitrary
+ * 3. Only ever between tags, never in text. React's chunk boundaries fall at arbitrary
  *    byte offsets — 2048-byte views, not markup — so "flush at a chunk
  *    boundary" used to splice scripts into the middle of a tag or into a
  *    `<style>` body (#404). The scanner tracks the emitted bytes' parse state
@@ -102,6 +115,9 @@ export interface StreamLifecycleHooks {
  *    keeps guarantee 1: the reveal script cannot precede the payload, because
  *    the earliest safe offset is at worst the end of the one tag straddling
  *    the boundary.
+ *
+ * A splice point can still be inside an element, which is why a payload script
+ * removes itself (see `REMOVE_SELF`).
  *
  * `nonce` is the response's CSP nonce, put on every script injected (#1195).
  */

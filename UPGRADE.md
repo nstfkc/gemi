@@ -1,5 +1,13 @@
 # Unreleased
 
+## Streamed payload scripts no longer break hydration (#1537)
+
+Fixed: the scripts that carry a streamed query's data or a dictionary's strings (`__GEMI_STREAM__`, `__GEMI_DICT__`) could land inside an element, most often with response compression on or for a crawler's user agent, and React then reported #418 and rendered that part again. Each script now removes itself from the document once it has run, before React hydrates. They are still in the HTML the server sends, so look for them in the parsed page, not in the source.
+
+Fixed: such a script could also split a multi-byte character (`ş`, `é`, an emoji) and leave `\uFFFD` in its place.
+
+Nothing to change. A workaround that takes these scripts out before `init()` can go. A test that matches a whole payload script has to allow for `;document.currentScript.remove()` at its end.
+
 ## A page does not name routes behind a guard it is not behind
 
 The routes a page is sent leave out those with middleware or a `.feature()` flag that the page itself does not have, set on the route or around it. Before, routes in one router were sent together whatever guarded each of them, and a guarded router's index page was named by the pages around it. `cache`, `cors`, `csrf`, `rate-limit`, `body-limit` and the same-site bounce are not guards. See [What a page knows of your routes](docs/navigation.md#what-a-page-knows-of-your-routes). Nothing to change; two things to know:

@@ -361,7 +361,7 @@ describe("stream injection", () => {
       "<!doctype html><div>shell</div>",
       `<script>(self.__GEMI_STREAM__=self.__GEMI_STREAM__||[]).push(["/metrics","",${JSON.stringify(
         { signups: 412 },
-      )}])</script>`,
+      )}]);document.currentScript.remove()</script>`,
       "<div hidden>revealed segment</div>",
     ]);
   });
