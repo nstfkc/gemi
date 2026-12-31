@@ -57,19 +57,43 @@ async function respond(ui: ReactNode, settleAt: number) {
   return { html: await new Response(injectQueryPayloads(source, store)).text(), chunks: index };
 }
 
-/** Parse `html` as a browser does, scripts included, then hydrate its body with `ui`. */
+/**
+ * Run the document's inline scripts in order, against `document`. Not with
+ * jsdom's `runScripts`: its script contexts do not work on bun 1.3. A bare
+ * global the scripts assign (React's `$RC`) lands in the returned `window`.
+ */
+function runScripts(document: Document) {
+  const own: Record<string, any> = {
+    document,
+    requestAnimationFrame: (run: () => void) => setTimeout(run),
+  };
+  const window: Record<string, any> = new Proxy(own, {
+    has: () => true,
+    get: (_, key) => (key in own ? own[key as string] : (globalThis as any)[key]),
+  });
+  own.window = own.self = window;
+  for (const script of [...document.querySelectorAll("script")]) {
+    Object.defineProperty(document, "currentScript", { value: script, configurable: true });
+    new Function("window", `with (window) { ${script.textContent} }`)(window);
+  }
+  return window;
+}
+
+/** Parse `html`, run its scripts, then hydrate its body with `ui`. */
 async function hydrate(html: string, ui: ReactNode) {
-  const { window } = new JSDOM(html, { runScripts: "dangerously", pretendToBeVisual: true });
+  const page = new JSDOM(html).window.document;
+  const window = runScripts(page);
+  expect(window.booted).toBe(true);
   // React reveals a completed boundary in an animation frame.
-  await vi.waitFor(() => expect(window.document.querySelector("[id^='S:']")).toBeNull());
+  await vi.waitFor(() => expect(page.querySelector("[id^='S:']")).toBeNull());
   const container = document.createElement("div");
-  container.innerHTML = window.document.body.innerHTML;
+  container.innerHTML = page.body.innerHTML;
   document.body.appendChild(container);
   const recoverable = vi.fn();
   await act(async () => {
     root = hydrateRoot(container, ui, { onRecoverableError: recoverable });
   });
-  return { window: window as any, recoverable };
+  return { window, recoverable };
 }
 
 /** Whether the payload was written inside an element of the body. */
