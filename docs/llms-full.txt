@@ -6892,7 +6892,9 @@ test("the menu's links stay on the page", async () => {
 `back()` goes back a history entry, `requests` lists every fetch (prefetches
 included) and `fullLoads` every full load the runtime asked for. Pass the
 island modules by their entry URL in `islands` to hydrate them too; they
-hydrate asynchronously, so wrap what follows in `act`. Pass
+hydrate asynchronously, so wrap what follows in `act`. `dispose()` unmounts
+them, so an interval or a listener an island's effect started is gone before
+the next test. Pass
 `documentScript: true` to run the page's [document script](#document-script)
 once before the runtime starts, as a browser does.
 
