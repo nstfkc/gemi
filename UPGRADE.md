@@ -1,5 +1,9 @@
 # Unreleased
 
+## `renderStaticDocument(...).dispose()` unmounts the islands (#1541)
+
+Fixed: `dispose()` left the islands it had hydrated mounted, so an interval or a fetch in one kept running into the next test. It now unmounts all of them, those of pages swapped in later included, and their effects clean up. Nothing to change; a test that cleared an island's timers itself no longer has to.
+
 ## Streamed payload scripts no longer break hydration (#1537)
 
 Fixed: the scripts that carry a streamed query's data or a dictionary's strings (`__GEMI_STREAM__`, `__GEMI_DICT__`) could land inside an element, most often with response compression on or for a crawler's user agent, and React then reported #418 and rendered that part again. Each script now removes itself from the document once it has run, before React hydrates. They are still in the HTML the server sends, so look for them in the parsed page, not in the source.

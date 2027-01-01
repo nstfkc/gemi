@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
-import { act, createElement, type ReactElement } from "react";
+import { act, createElement, type ReactElement, useEffect } from "react";
 import { renderToReadableStream } from "react-dom/server";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { createStaticRenderCollector, island, StaticRenderContext } from "../client/islands";
 import * as CounterModule from "../services/router/__fixtures__/islands/Counter";
@@ -92,4 +92,77 @@ test("renders the document, hydrates an island and swaps a page in under happy-d
   expect(result.kind).toBe("swap");
   expect(document.title).toBe("B");
   expect(document.querySelector("h1")!.textContent).toBe("B");
+});
+
+describe("dispose() and the islands it hydrated (#1541)", () => {
+  const running = new Set<string>();
+  const mounted: string[] = [];
+  const PollerModule = {
+    default({ name }: { name: string }) {
+      useEffect(() => {
+        mounted.push(name);
+        running.add(name);
+        return () => void running.delete(name);
+      }, [name]);
+      return createElement("p", null, name);
+    },
+  };
+  const Poller = island(
+    Object.assign(() => Promise.resolve(PollerModule), {
+      gemiIsland: "Poller",
+      gemiModule: PollerModule,
+    }) as () => Promise<any>,
+  ) as (props: { name: string }) => ReactElement;
+  const islands = { "/assets/Poller.js": PollerModule };
+  const polling = (name: string) =>
+    page(
+      name,
+      createElement(
+        "main",
+        null,
+        createElement("a", { href: "/b" }, "b"),
+        createElement(Poller, { name }),
+        createElement(Poller, { name: `${name}2` }),
+      ),
+    );
+
+  afterEach(() => {
+    running.clear();
+    mounted.length = 0;
+  });
+
+  test("unmounts every island, those of a page swapped in later included", async () => {
+    const error = vi.spyOn(console, "error");
+    handle = renderStaticDocument(await polling("a"), {
+      url: "/a",
+      islands,
+      pages: { "/b": await polling("b") },
+    });
+    await settle();
+    expect([...running]).toEqual(["a", "a2"]);
+
+    await act(() => handle!.navigate("/b"));
+    await settle();
+    expect([...running]).toEqual(["b", "b2"]);
+
+    handle.dispose();
+    expect([...running]).toEqual([]);
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
+
+  test("unmounts them when the test has emptied the document", async () => {
+    handle = renderStaticDocument(await polling("a"), { url: "/a", islands });
+    await settle();
+    document.body.replaceChildren();
+    handle.dispose();
+    expect([...running]).toEqual([]);
+  });
+
+  test("an island whose module arrives after dispose() is not hydrated", async () => {
+    handle = renderStaticDocument(await polling("a"), { url: "/a", islands });
+    handle.dispose();
+    await settle();
+    expect(mounted).toEqual([]);
+  });
 });

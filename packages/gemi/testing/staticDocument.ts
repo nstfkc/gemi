@@ -1,5 +1,5 @@
-import { createElement } from "react";
-import { hydrateRoot } from "react-dom/client";
+import { act, createElement } from "react";
+import { hydrateRoot, type Root } from "react-dom/client";
 import { ISLAND_HYDRATE_SOURCE } from "../internal/islandRuntime";
 import { STATIC_NAVIGATION_SOURCE } from "../internal/staticNavigationRuntime";
 
@@ -63,7 +63,11 @@ export interface StaticDocumentHandle {
   requests: string[];
   /** Every full page load the runtime asked for. */
   fullLoads: string[];
-  /** Stops the runtime and restores what the helper stubbed. */
+  /**
+   * Stops the runtime, unmounts every island it hydrated (so their effects
+   * clean up) and restores what the helper stubbed. An island that had not
+   * hydrated yet no longer does.
+   */
   dispose(): void;
 }
 
@@ -71,7 +75,7 @@ const hydrate = new Function(
   "createElement",
   "hydrateRoot",
   `${ISLAND_HYDRATE_SOURCE};return h;`,
-)(createElement, hydrateRoot) as (marker: Element, component: unknown) => unknown;
+)(createElement, hydrateRoot) as (marker: Element, component: unknown) => Root;
 
 /**
  * Puts a static document (`.static({ navigation })`) into the test's DOM and
@@ -159,10 +163,22 @@ export function renderStaticDocument(
     return response;
   };
 
+  // Kept here, not read from the markers: a page swapped in, or a test that
+  // empties the document, takes the markers away. Unmounting one the runtime
+  // already unmounted does nothing.
+  const roots = new Set<Root>();
+  let disposed = false;
+  const hydrateIsland = (marker: Element, component: unknown) => {
+    // Its module arrived after `dispose()`: nothing would unmount it.
+    if (disposed) return undefined;
+    const island = hydrate(marker, component);
+    roots.add(island);
+    return island;
+  };
   const importIsland = async (src: string) => {
     const module = options.islands?.[src];
     if (!module) throw new Error(`renderStaticDocument: no island module for ${src} in options.islands`);
-    return { m: module, h: hydrate };
+    return { m: module, h: hydrateIsland };
   };
 
   // The runtime announces a click it takes with `gemi:before-navigate`; one
@@ -219,6 +235,14 @@ export function renderStaticDocument(
     },
     dispose() {
       (window as unknown as { __gemi_nav?: { d: () => void } }).__gemi_nav?.d();
+      disposed = true;
+      const unmount = () => {
+        for (const island of roots) island.unmount();
+      };
+      // React warns about an update outside `act` where the test asked it to.
+      if ((globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT) act(unmount);
+      else unmount();
+      roots.clear();
       window.removeEventListener("click", onClick);
       document.removeEventListener("gemi:before-navigate", onBeforeNavigate);
       document.removeEventListener("gemi:page-load", onPageLoad);
