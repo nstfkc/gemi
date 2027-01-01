@@ -312,6 +312,9 @@ export type McpCallOutcome = "ok" | "error" | "denied";
  *   `McpToolError`, or a native tool a `ToolRefusal`. `message` is what the
  *   model was told; `refusalReason` is the error's `reason` (a
  *   `ToolRefusal`'s `code`), when it has one.
+ * - `insufficient-scope`: the grant lacks the tool's scope, or the one an
+ *   `McpToolError` named, and the client was asked for it (#1540). Only for a
+ *   tool that sets `askForScope`.
  */
 export type McpCallDenial =
   | "unknown-tool"
@@ -321,7 +324,8 @@ export type McpCallDenial =
   | "approval-replayed"
   | "approval-required"
   | "forbidden"
-  | "refused";
+  | "refused"
+  | "insufficient-scope";
 
 /** What `route.mcp.remote.onCall` is told about one remote tool call. */
 export type McpCallEvent = {
@@ -728,7 +732,7 @@ export class McpHttpServer {
         } catch (error) {
           if (error instanceof JsonRpcError) {
             const id = isObject(body) && (typeof body.id === "string" || typeof body.id === "number") ? body.id : null;
-            return jsonResponse(errorResponse(id, error), error.status);
+            return jsonResponse(errorResponse(id, error), error.status, error.headers);
           }
           console.error("[gemi/mcp] The MCP endpoint failed:", error);
           return jsonResponse(errorResponse(null, new JsonRpcError(ErrorCode.InternalError, "Internal error.")), 500);
@@ -781,7 +785,7 @@ export class McpHttpServer {
           stream,
           signal,
         }),
-      wantsStream(params), req.signal);
+      wantsStream(params), req.signal, undefined, mayAskForScope(this.registry, message));
     }
 
     if (message.method === "initialize") {
@@ -831,6 +835,7 @@ export class McpHttpServer {
         wantsStream(params) || needsApproval(this.registry, message, session.state),
         signal,
         () => this.inflight.delete(inflightKey),
+        mayAskForScope(this.registry, message),
       );
     } catch (error) {
       this.inflight.delete(inflightKey);
@@ -1210,9 +1215,12 @@ export class McpHttpServer {
 
   /** The caller's tools as the client is sent them, once `onList` has been told of them (#1528). */
   private async listTools(call: Call, modern: boolean) {
-    const tools = await this.registry.available(call.caller);
+    const asks = this.canAskForScope(call.principal);
+    const tools = asks ? await this.registry.offered(call.caller) : await this.registry.available(call.caller);
     // Written before the hook runs, so what it does to its array stays out of the answer.
-    const listed = tools.map((tool) => toolJson(tool, modern));
+    const listed = tools.map((tool) =>
+      toolJson(tool, modern, asks && tool.askForScope ? this.registry.scopesFor(tool.name) : undefined),
+    );
     if (this.onList) {
       try {
         await this.onList({ ...this.eventCaller(call), tools, req: call.caller.req });
@@ -1335,6 +1343,14 @@ export class McpHttpServer {
       if (error !== undefined) audit.error = error;
     };
     const tool = (await this.registry.available(caller, { names: [name] }))[0];
+    const asksForScope = this.canAskForScope(principal);
+    if (!tool && asksForScope && (await this.registry.offered(caller, { names: [name] }))[0]) {
+      const scope = this.registry.scopesFor(name)[0];
+      const { description } = this.registry.scopes().find((declared) => declared.name === scope)!;
+      const text = `"${name}" needs a permission this connection does not have: ${description}. Ask the user to allow it. It did not run.`;
+      deny("insufficient-scope", text);
+      throw this.scopeNeeded(call, scope, text);
+    }
     if (!tool) {
       // A tool this credential cannot see, or one behind a feature that is
       // off (#885), is answered as one that does not exist, as the registry
@@ -1395,6 +1411,20 @@ export class McpHttpServer {
       });
     } catch (error) {
       if (error instanceof McpToolError) {
+        if (
+          error.scope !== undefined &&
+          asksForScope &&
+          tool.askForScope &&
+          !principal.scopes.includes(error.scope) &&
+          this.registry.scopes().some(({ name }) => name === error.scope)
+        ) {
+          deny("insufficient-scope", error.message);
+          if (error.reason !== undefined) audit.refusalReason = error.reason;
+          throw this.scopeNeeded(call, error.scope, error.message);
+        }
+        if (error.scope !== undefined && !this.registry.scopes().some(({ name }) => name === error.scope)) {
+          console.error(`[gemi/mcp] "${name}" refused a call for the scope "${error.scope}", which the router does not declare.`);
+        }
         if (isMcpRefusal(error)) {
           // The app's own refusal (#1486): its words reach the model, and
           // its reason the call log.
@@ -1427,6 +1457,36 @@ export class McpHttpServer {
       return this.complete(createTaskResult(taskIdFor(principalKey(principal), ref), ref, started));
     }
     return this.answered(call, tool, value, { images });
+  }
+
+  /** Whether the credential's resolver can send its client for another grant (#1540): OAuth can, an API key cannot. */
+  private canAskForScope(principal: McpRemotePrincipal): boolean {
+    return this.resolverOf(principal)?.challenge !== undefined;
+  }
+
+  private resolverOf(principal: McpRemotePrincipal): McpCallerResolver | undefined {
+    return this.resolvers.find(({ name }) => name === principal.via);
+  }
+
+  /**
+   * What a call the grant has no scope for is answered (#1540). The scopes
+   * asked for are those the grant has and `scope`: a client may replace the
+   * old grant by the new one.
+   */
+  private scopeNeeded(call: Call, scope: string, text: string): ScopeNeeded {
+    const declared = new Set(this.registry.scopes().map(({ name }) => name));
+    const scopes = [...new Set([...call.principal.scopes.filter((name) => declared.has(name)), scope])];
+    // Scope names are ASCII without quotes; the app's own words may not be.
+    const challenge = `${this.resolverOf(call.principal)!.challenge!(this.context, { scope: scopes })}, error="insufficient_scope", error_description="This tool needs the scope ${scope}"`;
+    // Called for ChatGPT, which reads the challenge from the result and not
+    // from the HTTP answer, and for a stream that has already begun.
+    const result = this.toolResult(call, {
+      content: [{ type: "text", text }],
+      isError: true,
+      _meta: { "mcp/www_authenticate": [challenge] },
+    });
+    const { caller } = call;
+    return new ScopeNeeded(text, challenge, result, caller.kind === "remote" && caller.fileParams === "openai");
   }
 
   /** A tool's answer as the client is sent it: its text, and `structuredContent` when the tool has an output schema. */
@@ -1692,6 +1752,10 @@ export class McpHttpServer {
    * the client asked for progress, or a legacy approval has to be asked on
    * the way — as an SSE stream that ends with it. Closing the stream cancels
    * the call.
+   *
+   * A stream of a tool that may ask for a scope (`held`, #1540) is not answered
+   * before its first message, its end or a second, whichever is first: the
+   * HTTP status is what asks for the scope, and it goes out with the headers.
    */
   private async respond(
     message: JsonRpcRequest & { id: JsonRpcId },
@@ -1699,11 +1763,15 @@ export class McpHttpServer {
     streaming: boolean,
     signal: AbortSignal,
     finished?: () => void,
+    held = false,
   ): Promise<Response> {
     if (!streaming) {
       try {
         const result = await handler(null, signal);
         return jsonResponse({ jsonrpc: "2.0", id: message.id, result }, 200);
+      } catch (error) {
+        if (!(error instanceof ScopeNeeded) || !error.inResult) throw error;
+        return jsonResponse({ jsonrpc: "2.0", id: message.id, result: error.result }, 200);
       } finally {
         finished?.();
       }
@@ -1711,12 +1779,17 @@ export class McpHttpServer {
     const controller = new AbortController();
     const combined = AbortSignal.any([controller.signal, signal]);
     const stream = new Stream(() => controller.abort());
-    void (async () => {
+    let answered = !held;
+    let refused: ScopeNeeded | undefined;
+    const running = (async () => {
       try {
         const result = await handler(stream, combined);
         stream.send({ jsonrpc: "2.0", id: message.id, result });
       } catch (error) {
-        if (error instanceof JsonRpcError) {
+        if (error instanceof ScopeNeeded) {
+          if (!answered && !stream.began && !error.inResult) refused = error;
+          else stream.send({ jsonrpc: "2.0", id: message.id, result: error.result });
+        } else if (error instanceof JsonRpcError) {
           stream.send(errorResponse(message.id, error));
         } else {
           console.error("[gemi/mcp] The MCP endpoint failed:", error);
@@ -1727,6 +1800,16 @@ export class McpHttpServer {
         stream.close();
       }
     })();
+    if (held) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const waited = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, HELD_STREAM_MS);
+      });
+      await Promise.race([running, stream.first, waited]);
+      clearTimeout(timer);
+      answered = true;
+      if (refused) throw refused;
+    }
     return new Response(stream.readable, {
       status: 200,
       headers: {
@@ -1768,12 +1851,33 @@ export class McpHttpServer {
   }
 }
 
+/** How long a stream's headers wait for a call that may turn out to need a scope (#1540). */
+const HELD_STREAM_MS = 1000;
+
+/** A call the grant has no scope for (#1540): HTTP 403 with the challenge, or `result` where that is what reaches the client. */
+class ScopeNeeded extends JsonRpcError {
+  constructor(
+    message: string,
+    challenge: string,
+    readonly result: Record<string, unknown>,
+    readonly inResult: boolean,
+  ) {
+    super(ErrorCode.InvalidRequest, message, undefined, 403, { "WWW-Authenticate": challenge });
+  }
+}
+
 /** An SSE response body, one JSON-RPC message per event. */
 class Stream {
   readonly readable: ReadableStream<Uint8Array>;
   private controller!: ReadableStreamDefaultController<Uint8Array>;
   private closed = false;
   private readonly encoder = new TextEncoder();
+  /** Whether a message was sent, and the moment the first one is. */
+  began = false;
+  private begin!: () => void;
+  readonly first = new Promise<void>((resolve) => {
+    this.begin = resolve;
+  });
 
   constructor(onCancel: () => void) {
     this.readable = new ReadableStream({
@@ -1789,6 +1893,8 @@ class Stream {
 
   send(message: unknown) {
     if (this.closed) return;
+    this.began = true;
+    this.begin();
     this.controller.enqueue(this.encoder.encode(`event: message\ndata: ${JSON.stringify(message)}\n\n`));
   }
 
@@ -1917,6 +2023,12 @@ function needsApproval(registry: McpRegistry, message: JsonRpcRequest, session: 
   if (message.method !== "tools/call" || !session.e) return false;
   const name = message.params?.name;
   return typeof name === "string" && registry.descriptors({ names: [name] })[0]?.requiresApproval === true;
+}
+
+/** Whether the message calls a tool that sets `askForScope` (#1540). */
+function mayAskForScope(registry: McpRegistry, message: { method: string; params?: Record<string, unknown> }): boolean {
+  const name = message.method === "tools/call" ? message.params?.name : undefined;
+  return typeof name === "string" && registry.descriptors({ names: [name] })[0]?.askForScope === true;
 }
 
 function progressSink(call: Call): ((update: ProgressUpdate) => void) | undefined {

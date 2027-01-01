@@ -1,5 +1,9 @@
 # Unreleased
 
+## A tool can ask for a scope the grant lacks (#1540)
+
+New, nothing changes without it. `askForScope: true` on a tool lists it for a user who connected before its scope existed, and a call then asks the client to sign in for the scope instead of answering `Unknown tool`. An `McpToolError` with `scope` asks the same way for a check of your own. See [Asking for a scope the grant lacks](docs/mcp.md#asking-for-a-scope-the-grant-lacks). `onCall` has a new `reason`, `insufficient-scope`. A resolver of your own that has a `challenge` is now also called with `{ scope }` for such a tool.
+
 ## A ChatGPT file field also takes a file by URL or data (#1543)
 
 A field named in `_meta["openai/fileParams"]` accepted only OpenAI's file object from ChatGPT. It now also accepts gemi's `{ name, mimeType, url }` or `{ name, mimeType, data }`. The listed schema is the same, so say it in the tool's `description`. See [Files from ChatGPT](docs/mcp.md#files-from-chatgpt). Nothing to change.

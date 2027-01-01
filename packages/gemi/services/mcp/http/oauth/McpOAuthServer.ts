@@ -262,8 +262,8 @@ export class McpOAuthServer implements McpCallerResolver {
     };
   }
 
-  challenge(): string {
-    const scopes = this.scopeNames().join(" ");
+  challenge(_context?: McpResolveContext, options?: { scope?: string[] }): string {
+    const scopes = (options?.scope ?? this.scopeNames()).join(" ");
     return `Bearer resource_metadata="${this.resourceMetadataUrl()}", scope="${scopes}"`;
   }
 
