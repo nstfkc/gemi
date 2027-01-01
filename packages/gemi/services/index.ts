@@ -134,6 +134,7 @@ export {
   type McpToolErrorOptions,
   mcpCallOf,
   type McpApprovalMessage,
+  type McpApprovalQuestion,
   type McpApprovalUnavailable,
   type McpUnaskedAnswer,
   type McpUnaskedCall,

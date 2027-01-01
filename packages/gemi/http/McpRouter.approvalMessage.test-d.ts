@@ -100,6 +100,31 @@ describe("approvalMessage", () => {
     >();
   });
 
+  test("may answer a state beside the question, read as unknown (#1542)", () => {
+    class Mcp extends McpRouter<CreateRPC<Api>> {
+      routes = {
+        make_video: this.fromApiRoute("POST", "/videos/:folderId", {
+          description: "Makes a video",
+          input: s.object({ seconds: s.number() }),
+          params: { folderId: "input" },
+          body: {
+            model: (_, call) => {
+              expectTypeOf(call.approvalState).toEqualTypeOf<unknown>();
+              return String(call.approvalState);
+            },
+          },
+          requiresApproval: true,
+          approvalMessage: async ({ seconds }) => ({ message: `${seconds} seconds?`, state: { model: "a" } }),
+        }),
+        sketch: this.fromTool(sketch, {
+          // @ts-expect-error a state needs a question
+          approvalMessage: () => ({ state: 1 }),
+        }),
+      };
+    }
+    void Mcp;
+  });
+
   test("answers a string", () => {
     class Mcp extends McpRouter<CreateRPC<Api>> {
       routes = {

@@ -5,6 +5,7 @@ import type { UrlParser } from "../client/types";
 import type { Prettify } from "../utils/type";
 import type {
   McpApprovalMessage,
+  McpApprovalQuestion,
   McpApprovalUnavailable,
   McpCallContext,
   McpCredentials,
@@ -637,9 +638,25 @@ type ApprovalMessageMeta<In> = {
    * (`onCall`: `approved: false`, `approvalAsked: false`), so a tool can ask
    * only for the calls that matter (a cost over a limit, a delete of many).
    *
+   * Answer `{ message, state }` to hand the approved call what the question
+   * was written from (#1542): a client may bring the answer minutes later, in
+   * a request of its own, when a second lookup could find something else. The
+   * call reads it as `call.approvalState`, typed `unknown`, wherever it is
+   * given the call (a `body` function, a binder, `result`, a native tool's
+   * `remote.context`). It is absent when the user was not asked. `state` is
+   * JSON of at most 1 KB, signed but readable by the client.
+   *
+   * ```ts
+   * body: { resolution: (_, call) => (call.approvalState as Quote | undefined)?.resolution },
+   * approvalMessage: async ({ model }) => {
+   *   const quote = await quoteFor(model);
+   *   return { message: `This uses ${quote.credits} credits.`, state: quote };
+   * },
+   * ```
+   *
    * Asked only when the user is about to be asked, once per question. It
-   * fails closed: a throw, or an answer that is not a non-empty string,
-   * refuses the call (logged, and reported to `onCall` as an error), which
+   * fails closed: a throw, an answer that is not a non-empty string, or a
+   * `state` that is too large or not JSON, refuses the call (logged, and reported to `onCall` as an error), which
    * does not run. Only a tool that requires approval may have one; any other
    * is refused at boot. An in-process agent never reads it: its approval is
    * the chat's (`approvalPreview`).
@@ -647,7 +664,7 @@ type ApprovalMessageMeta<In> = {
   approvalMessage?: (
     input: In,
     call: McpCallContext,
-  ) => string | null | Promise<string | null>;
+  ) => McpApprovalQuestion | Promise<McpApprovalQuestion>;
   /**
    * What a remote call does when its client cannot be asked (#1515): a modern
    * client that declares no `elicitation`, a legacy one that did not at

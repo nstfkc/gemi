@@ -14,6 +14,7 @@ import { McpRouter } from "../../../http/McpRouter";
 import { ViewRouter } from "../../../http/ViewRouter";
 import { Kernel } from "../../../kernel";
 import {
+  type McpApprovalQuestion,
   type McpCallContext,
   McpToolError,
   type McpUnaskedAnswer,
@@ -56,6 +57,11 @@ class Api extends ApiRouter {
       handled.push("video");
       return { id: "v1" };
     }).middleware(["auth"]),
+    "/images": this.post(async (req: HttpRequest<{ prompt: string; resolution?: string }, {}>) => {
+      const input = await req.input();
+      handled.push(`image:${input.get("prompt")}:${input.get("resolution")}`);
+      return { ok: true };
+    }).middleware(["auth"]),
     "/uploads": this.post(async (_: HttpRequest<{ file: File }, {}>) => {
       handled.push("upload");
       return { ok: true };
@@ -79,6 +85,9 @@ const priced: { seconds: number }[] = [];
 const spendQuestion = ({ seconds }: { seconds: number }): string | null =>
   seconds > 2 ? `This uses ${seconds * 5} credits.` : null;
 let spendMessage = spendQuestion;
+
+// #1542: what `make_image`'s question carries for the approved call.
+let quoteOf: () => McpApprovalQuestion = () => "Make it?";
 
 // `render`'s calls to its `approvalUnavailable`, and what it answers.
 const questions: string[] = [];
@@ -143,6 +152,17 @@ class Mcp extends McpRouter<CreateRPC<Api>> {
         unasked.push(call);
         return answerOf(input, call);
       },
+    }),
+    make_image: this.fromApiRoute("POST", "/images", {
+      description: "Makes an image",
+      input: s.object({ prompt: s.string() }),
+      body: {
+        resolution: (_, call) =>
+          "approvalState" in call ? JSON.stringify(call.approvalState) : "no state",
+      },
+      requiresApproval: true,
+      approvalUnavailable: "run",
+      approvalMessage: () => quoteOf(),
     }),
     upload: this.fromApiRoute("POST", "/uploads", {
       description: "Uploads a file",
@@ -343,6 +363,98 @@ describe("approvalMessage (#1509)", () => {
     expect(second).toMatchObject({ resultType: "complete", isError: false });
     expect(handled).toEqual(["video"]);
     expect(asked).toHaveLength(1);
+  });
+
+  describe("with a state (#1542)", () => {
+    const call = (more: Record<string, unknown> = {}) =>
+      modern("tools/call", { name: "make_image", arguments: { prompt: "cat" }, ...more });
+    const yes = { inputResponses: { gemi_approval: { action: "accept", content: { approve: true } } } };
+
+    test("the approved call reads what the question was written from", async () => {
+      quoteOf = () => ({ message: "A 1K image, 12 credits?", state: { resolution: "1K" } });
+      const first = (await call()).result;
+      expect(first.inputRequests.gemi_approval.params.message).toBe("A 1K image, 12 credits?");
+      // The plan changes before the yes arrives.
+      quoteOf = () => ({ message: "A 4K image, 40 credits?", state: { resolution: "4K" } });
+      const second = (await call({ requestState: first.requestState, ...yes })).result;
+      expect(second).toMatchObject({ resultType: "complete", isError: false });
+      expect(handled).toEqual(['image:cat:{"resolution":"1K"}']);
+    });
+
+    test("one the client changed is refused as a forged requestState", async () => {
+      quoteOf = () => ({ message: "Make it?", state: { resolution: "1K" } });
+      const first = (await call()).result;
+      const [tag, body, mac] = first.requestState.split(".");
+      const payload = JSON.parse(Buffer.from(body, "base64url").toString());
+      expect(payload.s).toEqual({ resolution: "1K" });
+      payload.s.resolution = "4K";
+      const forged = `${tag}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.${mac}`;
+      const answer = await call({ requestState: forged, ...yes });
+      expect(answer.error).toMatchObject({ message: "requestState is not valid for this call." });
+      expect(handled).toEqual([]);
+    });
+
+    test("a falsy state is a state; none, a string and an unasked call have none", async () => {
+      for (const [question, read] of [
+        [{ message: "Make it?", state: null }, "null"],
+        [{ message: "Make it?", state: 0 }, "0"],
+        [{ message: "Make it?" }, "no state"],
+        ["Make it?", "no state"],
+      ] as const) {
+        handled.length = 0;
+        quoteOf = () => question;
+        const first = (await call()).result;
+        await call({ requestState: first.requestState, ...yes });
+        expect(handled).toEqual([`image:cat:${read}`]);
+      }
+      handled.length = 0;
+      quoteOf = () => null;
+      await call();
+      quoteOf = () => ({ message: "Make it?", state: 1 });
+      await modern(
+        "tools/call",
+        { name: "make_image", arguments: { prompt: "cat" } },
+        { "io.modelcontextprotocol/clientCapabilities": {} },
+      );
+      expect(handled).toEqual(["image:cat:no state", "image:cat:no state"]);
+    });
+
+    test("the largest state comes back, and one over 1 KB or not JSON is never asked", async () => {
+      // "é" is two bytes: the limit is on bytes, quotes included.
+      const largest = "é".repeat(511);
+      quoteOf = () => ({ message: "Make it?", state: largest });
+      const first = (await call()).result;
+      await call({ requestState: first.requestState, ...yes });
+      expect(handled).toEqual([`image:cat:"${largest}"`]);
+
+      handled.length = 0;
+      const cycle: Record<string, unknown> = {};
+      cycle.self = cycle;
+      for (const state of [`${largest}a`, cycle, () => 1]) {
+        quoteOf = () => ({ message: "Make it?", state });
+        const { result } = await call();
+        expect(result).toMatchObject({ resultType: "complete", isError: true });
+        expect(result.content[0].text).toMatch(/question could not be prepared\. It did not run\./);
+      }
+      expect(handled).toEqual([]);
+    });
+
+    test("a client asked on the stream gets the same", async () => {
+      const when = new Date(0);
+      quoteOf = () => ({ message: "Make it?", state: { when } });
+      const legacy = await initialize({ elicitation: {} });
+      const res = await legacy({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "make_image", arguments: { prompt: "cat" } },
+      });
+      const reader = res.body!.getReader();
+      const asks = JSON.parse(new TextDecoder().decode((await reader.read()).value).split("data: ")[1]);
+      await legacy({ jsonrpc: "2.0", id: asks.id, result: { action: "accept", content: { approve: true } } });
+      while (!(await reader.read()).done);
+      expect(handled).toEqual([`image:cat:{"when":"${when.toISOString()}"}`]);
+    });
   });
 
   test("a native tool's too", async () => {
