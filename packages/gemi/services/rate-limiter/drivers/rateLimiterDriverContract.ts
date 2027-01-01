@@ -35,18 +35,22 @@ export function rateLimiterDriverContract(
 
     test("admits up to the limit, counting down, then refuses with a wait", async () => {
       const driver = (await open()).driver();
+      // Compared with the time before the call: windows end on the minute, and
+      // the minute may turn between a call and the check of its answer.
+      let asked = Date.now();
       const first = await consume(driver, "a", 3);
       expect(first).toMatchObject({ allowed: true, limit: 3, remaining: 2, retryAfter: 0 });
-      expect(first.resetAt).toBeGreaterThan(Date.now());
+      expect(first.resetAt).toBeGreaterThan(asked);
       expect(await consume(driver, "a", 3)).toMatchObject({ allowed: true, remaining: 1 });
       expect(await consume(driver, "a", 3)).toMatchObject({ allowed: true, remaining: 0 });
 
+      asked = Date.now();
       const refused = await consume(driver, "a", 3);
       expect(refused).toMatchObject({ allowed: false, limit: 3, remaining: 0 });
       expect(refused.retryAfter).toBeGreaterThan(0);
       // A sliding window can make a full budget wait into the next window.
       expect(refused.retryAfter).toBeLessThanOrEqual(2 * 60_000);
-      expect(refused.resetAt).toBeGreaterThan(Date.now());
+      expect(refused.resetAt).toBeGreaterThan(asked);
     });
 
     test("keys are counted apart", async () => {
