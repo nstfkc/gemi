@@ -1153,7 +1153,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
             Object.fromEntries(
               Object.entries(remoteFiles).map(([field, schema]) => [
                 field,
-                openAiFields.includes(field) ? openAiFileSchema(optionalFiles.has(field)) : schema,
+                openAiFields.includes(field) ? openAiFileSchema(optionalFiles.has(field), schema) : schema,
               ]),
             ),
           );
@@ -2655,8 +2655,13 @@ type OpenAiFile = { download_url: string; file_id: string; mime_type?: string; f
  * schema to be (#1499): all four properties declared, exactly
  * `download_url` and `file_id` required. Built by hand, as
  * `remoteFileSchema` is. An optional field (#1491) also takes `null`.
+ *
+ * It also accepts gemi's own file object, read by `own` (#1543), for a picture
+ * that is at a public URL and was never attached. That is not in the listed
+ * schema: ChatGPT only fills a field whose schema is the one above, so the
+ * tool's description says it.
  */
-function openAiFileSchema(optional: boolean): AnySchema {
+function openAiFileSchema(optional: boolean, own: AnySchema): AnySchema {
   const json: JSONSchema = {
     type: (optional ? ["object", "null"] : "object") as JSONSchema["type"],
     description: optional
@@ -2675,6 +2680,10 @@ function openAiFileSchema(optional: boolean): AnySchema {
     if (optional && (value === null || value === undefined)) return { ok: true as const, value: undefined };
     if (!isObject(value) || Array.isArray(value)) {
       return { ok: false as const, errors: ["a file must be an object"] };
+    }
+    const openAi = value.download_url !== undefined || value.file_id !== undefined;
+    if (!openAi && ["url", "data", "mimeType"].some((key) => value[key] !== undefined)) {
+      return own.safeParse(value);
     }
     const errors: string[] = [];
     const out: Record<string, string> = {};
