@@ -1,5 +1,9 @@
 # Unreleased
 
+## A ChatGPT file field also takes a file by URL or data (#1543)
+
+A field named in `_meta["openai/fileParams"]` accepted only OpenAI's file object from ChatGPT. It now also accepts gemi's `{ name, mimeType, url }` or `{ name, mimeType, data }`. The listed schema is the same, so say it in the tool's `description`. See [Files from ChatGPT](docs/mcp.md#files-from-chatgpt). Nothing to change.
+
 ## `approvalMessage` can hand its `state` to the approved call (#1542)
 
 New, nothing changes without it. `approvalMessage` may answer `{ message, state }`; the call the user approved reads it as `call.approvalState`, so it does what the question said even when a lookup would answer differently by then. Signed, readable by the client, at most 1 KB of JSON. See [Keeping what the question said](docs/mcp.md#keeping-what-the-question-said). Code that calls `McpRegistry.approvalMessage()` itself now gets `{ message, state? }` instead of the string.

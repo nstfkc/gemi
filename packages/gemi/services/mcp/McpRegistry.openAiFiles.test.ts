@@ -180,6 +180,41 @@ describe("a call", () => {
     expect(handled).toEqual([]);
   });
 
+  test("gemi's own file object is accepted too, by url and by data (#1543)", async () => {
+    const call = (args: Record<string, unknown>) =>
+      remote("openai", async (caller) =>
+        new McpRegistry(new Mcp(), resolve(ApiRouteDispatcher), { files: { fetchUrls: true } }).execute(
+          caller,
+          "update-item",
+          { itemId: "i1", name: "Lamp", ...args },
+        ),
+      );
+    await call({ image: { name: "chair.png", mimeType: "image/png", url: "https://shop.test/chair.png" } });
+    await call({
+      image: { download_url: "https://files.test/a.png", file_id: "f" },
+      doc: { name: "a.txt", mimeType: "text/plain", data: btoa("inline") },
+    });
+    expect(fetched.map(({ url }) => url)).toEqual(["https://shop.test/chair.png", "https://files.test/a.png"]);
+    expect(handled).toEqual([
+      { name: "Lamp", image: { name: "chair.png", type: "image/png", text: "bytes" } },
+      {
+        name: "Lamp",
+        image: { name: "a.png", type: "image/png", text: "bytes" },
+        doc: { name: "a.txt", type: expect.stringMatching(/^text\/plain/), text: "inline" },
+      },
+    ]);
+  });
+
+  test("a value that fits neither is refused, naming the field", async () => {
+    for (const image of [{}, "https://shop.test/chair.png", { url: "https://shop.test/chair.png" }, { mimeType: 1, url: 2, name: "a" }]) {
+      const error = await call({ image }).catch((e) => e);
+      expect(error).toBeInstanceOf(McpToolError);
+      expect(error.message).toMatch(/image/);
+    }
+    expect(fetched).toEqual([]);
+    expect(handled).toEqual([]);
+  });
+
   test("another client sending OpenAI's object to gemi's schema is refused", async () => {
     const error = await call({ image: { download_url: "https://files.test/a.png", file_id: "f" } }, "other").catch(
       (e) => e,
