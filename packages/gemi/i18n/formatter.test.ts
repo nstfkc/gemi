@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { createFormatter, DEFAULT_TIME_ZONE, isValidTimeZone } from "./formatter";
 
@@ -98,6 +98,17 @@ describe("isValidTimeZone", () => {
 
   test.each(["", "Mars/Olympus", null, undefined, 3])("rejects %s", (tz) => {
     expect(isValidTimeZone(tz)).toBe(false);
+  });
+
+  test("a valid zone is looked up once, an invalid one never counts as known", () => {
+    const made = vi.spyOn(Intl, "DateTimeFormat");
+    isValidTimeZone("Europe/Lisbon");
+    made.mockClear();
+    expect(isValidTimeZone("Europe/Lisbon")).toBe(true);
+    expect(made).not.toHaveBeenCalled();
+    made.mockRestore();
+    expect(isValidTimeZone("Mars/Base")).toBe(false);
+    expect(isValidTimeZone("Mars/Base")).toBe(false);
   });
 
   test("the default is UTC", () => {

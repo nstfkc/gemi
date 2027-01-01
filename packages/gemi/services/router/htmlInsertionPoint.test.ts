@@ -180,4 +180,24 @@ describe("createHtmlInsertionScanner", () => {
     scanner.write(bytes.subarray(mid));
     expect(scanner.isSafe()).toBe(true);
   });
+
+  test("reading a page whole agrees with reading it byte by byte, wherever it is cut", () => {
+    // Long runs are jumped over, so a run cut in two must leave the same state.
+    const bytes = encoder.encode(
+      `<!doctype html><title>a < b</title><p class="x > y" id='"'>çok — ok</p><svg a="/"/>` +
+        `<svg><path d="M0"/></svg><!-- a -- b --><script>if (a < b) "</scriptx>"</script >` +
+        `<template><b>x</b></template><math a='/'><mi>x</mi></math>tail`,
+    );
+    for (let cut = 0; cut <= bytes.length; cut++) {
+      const single = createHtmlInsertionScanner();
+      for (let i = 0; i < cut; i++) single.write(bytes.subarray(i, i + 1));
+      const whole = createHtmlInsertionScanner();
+      whole.write(bytes.subarray(0, cut));
+      expect(whole.isSafe()).toBe(single.isSafe());
+      const rest = bytes.subarray(cut);
+      let at = 0;
+      while (at < rest.length && !single.isSafe()) single.write(rest.subarray(at, ++at));
+      expect(whole.scanToInsertionPoint(rest)).toBe(at);
+    }
+  });
 });

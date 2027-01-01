@@ -77,13 +77,26 @@ export function isValidTimeZone(timeZone: unknown): timeZone is string {
   if (typeof timeZone !== "string" || timeZone.length === 0) {
     return false;
   }
+  // Asked on every `useFormatter` call, so a zone found valid is remembered.
+  // Only valid ones are: `Intl` knows a finite number of names, while an
+  // invalid one can be anything a cookie says.
+  if (knownZones.has(timeZone)) {
+    return true;
+  }
   try {
     new Intl.DateTimeFormat("en-US", { timeZone });
-    return true;
   } catch {
     return false;
   }
+  if (knownZones.size < KNOWN_ZONES_LIMIT) {
+    knownZones.add(timeZone);
+  }
+  return true;
 }
+
+const knownZones = new Set<string>();
+/** Names match in any casing, so even the valid ones need a bound. */
+const KNOWN_ZONES_LIMIT = 1000;
 
 // Constructing an `Intl` formatter is the expensive part — it resolves locale
 // data — so each one is built once per (kind, locale, options). Options are

@@ -315,17 +315,39 @@ export function createHtmlInsertionScanner(): HtmlInsertionScanner {
     }
   };
 
+  /**
+   * Where to read next. Text, quoted attribute values and raw text are most of
+   * a page, and only one byte ends each: `indexOf` finds it natively, many
+   * times faster than stepping there. None of the skipped bytes could make the
+   * output safe, and the states they would have set are set here.
+   */
+  const skip = (chunk: Uint8Array, from: number) => {
+    let end: number;
+    if (state === "data") end = LT;
+    else if (state === "attrDouble") end = DQUOTE;
+    else if (state === "attrSingle") end = SQUOTE;
+    else if (state === "rawText" && closeMatched === 0) end = LT;
+    else return from;
+    if (chunk[from] === end) return from;
+    if (state === "data") inText = true;
+    else if (state !== "rawText") selfClosing = false;
+    const at = chunk.indexOf(end, from);
+    return at === -1 ? chunk.length : at;
+  };
+
   return {
     scanToInsertionPoint(chunk) {
       for (let i = 0; i < chunk.length; i++) {
         if (isSafe()) return i;
-        step(chunk[i]!);
+        i = skip(chunk, i);
+        if (i < chunk.length) step(chunk[i]!);
       }
       return chunk.length;
     },
     write(chunk) {
       for (let i = 0; i < chunk.length; i++) {
-        step(chunk[i]!);
+        i = skip(chunk, i);
+        if (i < chunk.length) step(chunk[i]!);
       }
     },
     isSafe,
