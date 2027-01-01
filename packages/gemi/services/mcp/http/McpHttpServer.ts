@@ -1461,12 +1461,11 @@ export class McpHttpServer {
 
   /** Whether the credential's resolver can send its client for another grant (#1540): OAuth can, an API key cannot. */
   private canAskForScope(principal: McpRemotePrincipal): boolean {
-    return this.challengeFor(principal, []) !== null;
+    return this.resolverOf(principal)?.challenge !== undefined;
   }
 
-  private challengeFor(principal: McpRemotePrincipal, scope: string[]): string | null {
-    const resolver = this.resolvers.find(({ name }) => name === principal.via);
-    return resolver?.challenge?.(this.context, { scope }) ?? null;
+  private resolverOf(principal: McpRemotePrincipal): McpCallerResolver | undefined {
+    return this.resolvers.find(({ name }) => name === principal.via);
   }
 
   /**
@@ -1478,7 +1477,7 @@ export class McpHttpServer {
     const declared = new Set(this.registry.scopes().map(({ name }) => name));
     const scopes = [...new Set([...call.principal.scopes.filter((name) => declared.has(name)), scope])];
     // Scope names are ASCII without quotes; the app's own words may not be.
-    const challenge = `${this.challengeFor(call.principal, scopes)}, error="insufficient_scope", error_description="This tool needs the scope ${scope}"`;
+    const challenge = `${this.resolverOf(call.principal)!.challenge!(this.context, { scope: scopes })}, error="insufficient_scope", error_description="This tool needs the scope ${scope}"`;
     // Called for ChatGPT, which reads the challenge from the result and not
     // from the HTTP answer, and for a stream that has already begun.
     const result = this.toolResult(call, {
