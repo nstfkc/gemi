@@ -450,6 +450,8 @@ type RequestState = {
   a: string;
   /** Single-use. */
   n: string;
+  /** What the app's question carried for the approved call (#1542). */
+  s?: unknown;
   exp: number;
 };
 
@@ -1342,6 +1344,7 @@ export class McpHttpServer {
     }
 
     let released = false;
+    let approvalState: unknown;
     if (tool.requiresApproval) {
       // Checked before the user is asked: approving a call that cannot run
       // wastes their attention, and the model can fix its arguments first.
@@ -1363,7 +1366,10 @@ export class McpHttpServer {
         // Skipped (#1515): nothing to ask, or the client cannot and the tool
         // runs anyway. It runs, but it was not approved, and `onCall` says so.
         if (decision.kind === "skipped") released = true;
-        else audit.approved = true;
+        else {
+          audit.approved = true;
+          approvalState = decision.state;
+        }
       }
     }
 
@@ -1374,6 +1380,7 @@ export class McpHttpServer {
     try {
       value = await this.registry.execute(caller, name, args, undefined, {
         approved: audit.approved || released,
+        ...(approvalState !== undefined ? { approvalState } : {}),
         signal: call.signal,
         images: (image) => images.push(image),
         ...(progress ? { progress } : {}),
@@ -1476,7 +1483,7 @@ export class McpHttpServer {
     args: unknown,
     deny: (reason: McpCallDenial, message: string) => void,
     audit: CallAudit,
-  ): Promise<{ kind: "approved" } | { kind: "skipped" } | { kind: "answer"; result: Record<string, unknown> }> {
+  ): Promise<{ kind: "approved"; state?: unknown } | { kind: "skipped" } | { kind: "answer"; result: Record<string, unknown> }> {
     // The app's own code that decides or words the approval threw: the call
     // is refused, and only the log says why.
     const unprepared = (text: string, error: unknown) => {
@@ -1492,15 +1499,15 @@ export class McpHttpServer {
     // be asked it. One it could not write refuses the call: asking a question
     // the app did not write would not be the approval it asked for.
     const ask = async (): Promise<
-      | { kind: "ask"; request: ReturnType<typeof approvalRequest> }
+      | { kind: "ask"; request: ReturnType<typeof approvalRequest>; state?: unknown }
       | { kind: "skip" }
       | { kind: "answer"; result: Record<string, unknown> }
     > => {
       try {
-        const message = await this.registry.approvalMessage(call.caller, tool.name, args);
+        const question = await this.registry.approvalMessage(call.caller, tool.name, args);
         // `null`: this call needs no question (#1515).
-        if (message === null) return { kind: "skip" };
-        return { kind: "ask", request: approvalRequest(tool, args, message) };
+        if (question === null) return { kind: "skip" };
+        return { kind: "ask", request: approvalRequest(tool, args, question?.message), state: question?.state };
       } catch (error) {
         console.error(
           `[gemi/mcp] The approval message of "${tool.name}" could not be written:`,
@@ -1579,7 +1586,7 @@ export class McpHttpServer {
         }
         audit.asked = true;
         return accepted(responses[APPROVAL_KEY])
-          ? { kind: "approved" }
+          ? { kind: "approved", state: state.s }
           : declined(`The user did not approve "${tool.name}", and it did not run.`);
       }
       const canAsk = supportsFormElicitation(capabilities.elicitation);
@@ -1607,6 +1614,7 @@ export class McpHttpServer {
         t: tool.name,
         a: digest,
         n: randomBytes(16).toString("base64url"),
+        ...(asked.state !== undefined ? { s: asked.state } : {}),
         exp: Date.now() + APPROVAL_TTL,
       };
       audit.pending = true;
@@ -1662,7 +1670,7 @@ export class McpHttpServer {
       });
     });
     return answer && !answer.error && accepted(answer.result)
-      ? { kind: "approved" }
+      ? { kind: "approved", state: asked.state }
       : declined(`The user did not approve "${tool.name}", and it did not run.`);
   }
 

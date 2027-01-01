@@ -5306,9 +5306,35 @@ The question is `Allow "<title>" to run? <description>` and the arguments as JSO
 }),
 ```
 
-It runs only when the user is about to be asked (not for the retry that carries the answer), and its text replaces the whole question (cut at 4,000 characters). It may answer `null` for a call that needs no question (#1515): that call runs without one, so a tool asks only for the calls that matter (a cost over a limit, a delete of many). It fails closed: a throw, or an answer that is not a non-empty string, refuses the call, which does not run; the client is told the question could not be prepared, the error is logged, and `onCall` reports `outcome: "error"` with it. Only a tool that can ask may have one (`requiresApproval: true`, or a native tool that requires approval); any other is refused at boot.
+It runs only when the user is about to be asked (not for the retry that carries the answer), and its text replaces the whole question (cut at 4,000 characters). It may answer `null` for a call that needs no question (#1515): that call runs without one, so a tool asks only for the calls that matter (a cost over a limit, a delete of many). It fails closed: a throw, or an answer that is not a non-empty string (or `{ message, state }`, below), refuses the call, which does not run; the client is told the question could not be prepared, the error is logged, and `onCall` reports `outcome: "error"` with it. Only a tool that can ask may have one (`requiresApproval: true`, or a native tool that requires approval); any other is refused at boot.
 
 A client that cannot ask (a modern one whose request declares no `elicitation`, a legacy one that did not at `initialize`) is refused by default. A tool that should ask where it can, and still work on a host that cannot, sets `approvalUnavailable: "run"` (#1515, `"refuse"` is the default): the call then runs without a question. `onCall` tells the cases apart: such a call, and one whose message answered `null`, are `outcome: "ok"` with `approved: false` and `approvalAsked: false`; a call the user answered has `approvalAsked: true`. With `"run"`, `approvalMessage` is not called for a client that cannot ask, so a slow or failing one does not hold up a call nobody is asked about (#1517). Everywhere else an `approvalMessage` that throws refuses the call. With `"refuse"` it is still called for such a client, because an answer of `null` lets the call run. An in-process agent does not read it: its approvals are the chat's. A native tool whose `requiresApproval` is a function is asked only when the function answers `true` for the call; answered `false`, it runs without a question, for any client ([AI Tool Approvals](./ai-tool-approvals.md)).
+
+#### Keeping what the question said
+
+The question often states something that was looked up, such as a price. A modern client brings the user's yes in a second request, up to ten minutes later, and looking it up again then may find something else than the user approved. Answer `{ message, state }` instead of a string (#1542), and the approved call reads `state` as `call.approvalState`:
+
+```ts
+"make-image": this.fromApiRoute("POST", "/images", {
+  description: "Makes an image",
+  input: s.object({ prompt: s.string() }),
+  // The server's field: what the user approved, else what the plan allows now.
+  body: {
+    resolution: async (_input, call) =>
+      (call.approvalState as Quote | undefined)?.resolution ?? (await quoteFor(call.req)).resolution,
+  },
+  requiresApproval: true,
+  approvalMessage: async (_input, call) => {
+    const quote = await quoteFor(call.req); // { resolution: "1K", credits: 12 }
+    return { message: `This ${quote.resolution} image uses ${quote.credits} credits. Make it?`, state: quote };
+  },
+}),
+```
+
+- It is on the call wherever a hook gets one: a `body` function, a param or file binder, `credentials`, `result`, `task.start`, and a native tool's `remote.context`. It is typed `unknown`, and it is the same for a client that is asked within one request.
+- It is absent when nobody was asked: the message was `null`, the client cannot ask (`approvalUnavailable: "run"`), or an in-process agent made the call. Handle that case.
+- It is signed, so the client cannot change it, and bound to the credential, the tool and the arguments like the rest of the approval. It is **not** encrypted: the client can read it, so put nothing secret in it.
+- It is JSON of at most 1 KB. A larger one, or one that is not JSON, refuses the call before the user is asked, as a throw does.
 
 #### Answering a call nobody can be asked about
 

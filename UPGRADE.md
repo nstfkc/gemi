@@ -1,5 +1,9 @@
 # Unreleased
 
+## `approvalMessage` can hand its `state` to the approved call (#1542)
+
+New, nothing changes without it. `approvalMessage` may answer `{ message, state }`; the call the user approved reads it as `call.approvalState`, so it does what the question said even when a lookup would answer differently by then. Signed, readable by the client, at most 1 KB of JSON. See [Keeping what the question said](docs/mcp.md#keeping-what-the-question-said). Code that calls `McpRegistry.approvalMessage()` itself now gets `{ message, state? }` instead of the string.
+
 ## `renderStaticDocument(...).dispose()` unmounts the islands (#1541)
 
 Fixed: `dispose()` left the islands it had hydrated mounted, so an interval or a fetch in one kept running into the next test. It now unmounts all of them, those of pages swapped in later included, and their effects clean up. Nothing to change; a test that cleared an island's timers itself no longer has to.

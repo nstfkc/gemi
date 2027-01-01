@@ -195,6 +195,8 @@ export type McpExecuteOptions = {
    * before `execute` is reached, and ignore it.
    */
   approved?: boolean;
+  /** The approved question's `state` (#1542): the call's `approvalState`. Read only with `approved`. */
+  approvalState?: unknown;
   /** Aborts the dispatched route: its `req.signal`. The client went away, or cancelled. */
   signal?: AbortSignal;
   /** Receives the route's `req.reportProgress` reports. */
@@ -238,6 +240,14 @@ export type McpCallContext = {
   tool: McpToolDescriptor;
   input: Record<string, unknown>;
   ctx?: ToolContext;
+  /**
+   * The `state` the tool's `approvalMessage` answered beside its question
+   * (#1542), on a remote call the user approved: what was looked up to write
+   * the question, as they saw it. Absent when they were not asked, or the
+   * question had none. JSON of this server's own making; the client can read
+   * it, and cannot change it.
+   */
+  approvalState?: unknown;
 };
 
 /**
@@ -750,7 +760,14 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     }
     const input = parsed.value;
 
-    const call: McpCallContext = { caller, req: caller.req, tool: descriptor, input, ctx };
+    const call: McpCallContext = {
+      caller,
+      req: caller.req,
+      tool: descriptor,
+      input,
+      ctx,
+      ...approvalStateOf(caller, options),
+    };
     const path = await this.fillPath(plan, call);
 
     // The dispatcher routes `path` afresh and takes the first route that
@@ -1373,17 +1390,19 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
    * The question a remote caller's user is asked before `name` runs with
    * `args` (#1509): what the meta's `approvalMessage` answers for the call,
    * or `undefined` when the tool has none (the transport then writes its own).
+   * Its `state` (#1542), when it has one, is a JSON copy.
    *
    * Throws an `McpApprovalMessageError` when it cannot be answered: the
-   * arguments do not parse, the function throws, or it answers something
-   * other than a non-empty string. The transport then refuses the call rather
-   * than ask a question the app did not write.
+   * arguments do not parse, the function throws, it answers something other
+   * than a non-empty string, or its `state` is not JSON of at most 1 KB. The
+   * transport then refuses the call rather than ask a question the app did not
+   * write.
    */
   async approvalMessage(
     caller: McpCaller,
     name: string,
     args: unknown,
-  ): Promise<string | null | undefined> {
+  ): Promise<{ message: string; state?: unknown } | null | undefined> {
     const found = this.plans.get(name);
     const write = found?.kind === "route" ? found.approvalMessage : found?.meta.approvalMessage;
     if (!found || !write) return undefined;
@@ -1392,21 +1411,40 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     const parsed = tool.inputSchema.safeParse(args);
     if (parsed.ok === false) throw new McpApprovalMessageError(name, parsed.errors.join(", "));
     const call: McpCallContext = { caller, req: caller.req, tool, input: parsed.value };
-    let message: unknown;
+    let question: unknown;
     try {
-      message = await write(parsed.value, call);
+      question = await write(parsed.value, call);
     } catch (error) {
       throw new McpApprovalMessageError(name, error);
     }
     // `null`: this call needs no question (#1515).
-    if (message === null) return null;
+    if (question === null) return null;
+    const { message, state }: { message?: unknown; state?: unknown } = isObject(question)
+      ? question
+      : { message: question };
     if (typeof message !== "string" || message.trim() === "") {
       throw new McpApprovalMessageError(
         name,
         `it answered ${JSON.stringify(message)}, not a non-empty string or null`,
       );
     }
-    return message;
+    if (state === undefined) return { message };
+    let json: string | undefined;
+    try {
+      json = JSON.stringify(state);
+    } catch (error) {
+      throw new McpApprovalMessageError(name, error);
+    }
+    if (json === undefined) throw new McpApprovalMessageError(name, "its state is not JSON");
+    const size = Buffer.byteLength(json);
+    if (size > MAX_APPROVAL_STATE) {
+      throw new McpApprovalMessageError(
+        name,
+        `its state is ${size} bytes of JSON, and the most is ${MAX_APPROVAL_STATE}`,
+      );
+    }
+    // A copy, so a call reads the same value whichever way the client was asked.
+    return { message, state: JSON.parse(json) };
   }
 
   /**
@@ -1570,6 +1608,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       req: caller.req,
       tool: plan.descriptor,
       input: parsed.value,
+      ...approvalStateOf(caller, options),
     };
     const report = (value: unknown, n: number) => {
       if (!options.progress) return;
@@ -2257,13 +2296,29 @@ function remoteToolContext(
 }
 
 /**
+ * What an `approvalMessage` answers (#1509): the question, or `null` for a call
+ * that needs none. With `state` (#1542), what was looked up to write the
+ * question: JSON, at most 1 KB, that the approved call reads as
+ * `call.approvalState`. The client can read it, so nothing secret goes in it.
+ */
+export type McpApprovalQuestion = string | null | { message: string; state?: unknown };
+
+/** The largest `state` of an `McpApprovalQuestion`, in bytes of JSON. */
+const MAX_APPROVAL_STATE = 1024;
+
+/**
  * A meta's `approvalMessage` (#1509): the question a remote client's user is
  * asked before the call runs, written from the call's parsed input.
  */
 export type McpApprovalMessage = (
   input: any,
   call: McpCallContext,
-) => string | null | Promise<string | null>;
+) => McpApprovalQuestion | Promise<McpApprovalQuestion>;
+
+/** `approvalState` for a call's context (#1542): only a remote call its user approved has one. */
+function approvalStateOf(caller: McpCaller, { approved, approvalState }: McpExecuteOptions) {
+  return caller.kind === "remote" && approved && approvalState !== undefined ? { approvalState } : {};
+}
 
 /**
  * Thrown by `McpRegistry.approvalMessage` when a tool's `approvalMessage`
