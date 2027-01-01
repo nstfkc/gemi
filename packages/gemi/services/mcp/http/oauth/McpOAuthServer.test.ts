@@ -308,6 +308,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+test("challenge names the scopes it is asked for, or all of them (#1540)", async () => {
+  const value = (scope: string) =>
+    `Bearer resource_metadata="https://shop.test/.well-known/oauth-protected-resource/mcp", scope="${scope}"`;
+  await mcp(null);
+  expect(server.challenge()).toBe(value("site:read site:write"));
+  expect(server.challenge(undefined, { scope: ["site:write"] })).toBe(value("site:write"));
+});
+
 describe("discovery", () => {
   test("a request without a token is pointed at the resource metadata", async () => {
     const res = await mcp(null);

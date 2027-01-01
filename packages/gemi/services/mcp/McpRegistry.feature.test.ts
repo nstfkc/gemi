@@ -30,11 +30,23 @@ class Mcp extends McpRouter<CreateRPC<Api>> {
   };
 }
 
-function registry(flags: Record<string, boolean>) {
+class Scoped extends McpRouter<CreateRPC<Api>> {
+  scopes = { mcp: { description: "Use it", names: ["whoami"] }, domains: { description: "Domains", names: ["read_domain"] } };
+  routes = {
+    whoami: this.fromApiRoute("GET", "/me", { description: "Who" }),
+    read_domain: this.fromApiRoute("GET", "/domain", {
+      description: "Domain",
+      feature: "custom-domains" as never,
+      askForScope: true,
+    }),
+  };
+}
+
+function registry(flags: Record<string, boolean>, Router: new () => McpRouter<any> = Mcp) {
   const dispatchAs = vi.fn(async () => Response.json({ ok: true }));
   const featureOn = vi.fn(async (key: string) => flags[key] === true);
   const built = new McpRegistry(
-    new Mcp(),
+    new Router(),
     {
       flatRoutes: createFlatApiRoutes({ "/": Api }),
       dispatchAs,
@@ -71,6 +83,24 @@ describe("a tool's feature", () => {
 
     const on = registry({ "custom-domains": true }).registry;
     expect((await on.available(remote)).map((tool) => tool.name)).toEqual(["whoami", "read_domain"]);
+  });
+
+  test("offered adds the tools that ask for a scope, unless their feature is off (#1540)", async () => {
+    const off = registry({}, Scoped).registry;
+    expect((await off.offered(remote)).map((tool) => tool.name)).toEqual(["whoami"]);
+    const on = registry({ "custom-domains": true }, Scoped).registry;
+    expect((await on.offered(remote)).map((tool) => tool.name)).toEqual(["whoami", "read_domain"]);
+    expect((await on.offered(remote, { names: ["whoami"] })).map((tool) => tool.name)).toEqual(["whoami"]);
+    // Seen, and still not callable.
+    expect((await on.available(remote)).map((tool) => tool.name)).toEqual(["whoami"]);
+    await expect(on.execute(remote, "read_domain", {})).rejects.toThrow();
+  });
+
+  test("the boot refuses an askForScope that is not a boolean", () => {
+    class Wrong extends McpRouter<CreateRPC<Api>> {
+      routes = { whoami: this.fromApiRoute("GET", "/me", { description: "Who", askForScope: "write" as never }) };
+    }
+    expect(() => registry({}, Wrong)).toThrow(/askForScope must be true or false/);
   });
 
   test("available evaluates only gated tools that pass the filter", async () => {

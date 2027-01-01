@@ -54,6 +54,10 @@ export interface McpCallerResolver {
    * The `WWW-Authenticate` value for a request no resolver claimed, so a
    * client knows how to get a credential. The first resolver that has one is
    * used.
+   *
+   * With `scope`, for a request it resolved whose grant lacks one (#1540): the
+   * same value naming those scopes instead, for the client to ask for. A
+   * resolver without a `challenge` has credentials that cannot be asked again.
    */
   challenge?(context: McpResolveContext, options?: { scope?: string[] }): string | null;
   /**

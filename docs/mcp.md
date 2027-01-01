@@ -695,6 +695,43 @@ remote: {
 
 `McpRouter.scopes` maps scope names to tools by `tags` and by `names`. A remote caller lists and calls only the tools its scopes reach; any other tool answers as if it did not exist. A router without `scopes` has a single scope, `"mcp"`, that reaches every tool.
 
+#### Asking for a scope the grant lacks
+
+A connection keeps the scopes the user gave it. After a deploy that adds a scope, someone who connected before does not see the new tools and is never asked. `askForScope: true` on a tool (#1540) shows it to them and asks when it is called:
+
+```ts
+scopes = {
+  "shop:read": { description: "Read your shop", tags: ["read"] },
+  "shop:write": { description: "Change your shop", tags: ["write"] },
+};
+routes = {
+  "add-product": this.fromApiRoute("POST", "/products", {
+    description: "Adds a product",
+    tags: ["write"],
+    askForScope: true,
+  }),
+};
+```
+
+- **Listed.** The tool is in `tools/list` with `securitySchemes` (also in `_meta`), which names the scopes that reach it. Its name, description and schema are then visible to every connected client. `onList` gets it too.
+- **Called without the scope, it does not run,** and the user is not asked for an approval. The client is told which scopes to sign in for: those the grant has, and the first of the router's `scopes` that reaches the tool. Claude and other clients get what the MCP authorization spec says, HTTP 403 with `WWW-Authenticate: Bearer … error="insufficient_scope"`. ChatGPT gets an error result with the same challenge in `_meta["mcp/www_authenticate"]`. What the client then does is its own: Claude documents that it asks the user and repeats the call.
+- **Only for a credential that can be asked again,** which is one whose resolver has a `challenge`, such as `McpOAuthServer`. An API key sees and calls what it did before. Your own resolver's `challenge(context, { scope })` should name `scope` when it is given.
+- A tool behind a `feature` that is off, or that no scope reaches, stays unknown.
+- `onCall` reports the call as `denied` for `insufficient-scope`.
+
+Without `askForScope`, a tool out of reach answers as if it did not exist, as above. Set it on tools you are happy to show.
+
+A tool may also need a scope for some calls only. Throw an `McpToolError` with `scope` from a param binder, a `body` function or a native tool, and a tool with `askForScope` asks for that scope the same way:
+
+```ts
+const { caller } = call;
+if (input.size === "4k" && caller.kind === "remote" && !caller.principal.scopes.includes("shop:large")) {
+  throw new McpToolError("4K needs another permission.", { scope: "shop:large" });
+}
+```
+
+Where it cannot be asked for (no `askForScope`, an API key, a scope the grant has or the router does not declare), the error is an ordinary refusal and the model reads its message. A binder runs after the user's approval, so check what you can before. On a call that asked for progress, the 403 is possible only until the first progress message, and for a second at most; after that the client gets the error result.
+
 ### Approval
 
 A tool with `requiresApproval: true` asks the user before it runs, through the client's elicitation (a form with one `approve` checkbox). With a 2026-07-28 client the call answers `input_required` and the client retries with the answer; the retry is signed, bound to the credential, the tool and its exact arguments, expires in ten minutes, and is accepted once. With an older client the question goes over the call's response stream. A client that cannot elicit cannot call the tool, and a declined approval answers an error result; the route never runs.
@@ -898,7 +935,7 @@ params: {
 - Nothing else passes. Any other throw from a plain binder, a bare `ToolError` included, is still a server failure: it is logged, and the model reads only `"<tool>" failed on the server.`
 - A model-facing param's resolver (`this.param({ bind })`) is unchanged: a `ToolError` it throws is passed on for the model to correct its input, and is reported as an `error`.
 
-`new McpToolError(message, status)` still works. The second argument may instead be `{ status?, reason?, cause? }`.
+`new McpToolError(message, status)` still works. The second argument may instead be `{ status?, reason?, scope?, cause? }`.
 
 ### Auditing calls
 
@@ -931,7 +968,7 @@ remote: {
 | `user`, `via`, `credentialId`, `clientId`, `scopes` | Who called, from the resolver's principal. `credentialId` is the OAuth grant (one user's consent to one client) or the API key's id, never the secret. `clientId` is `null` for an API key. |
 | `tool`, `arguments` | The tool's name and the arguments as the client sent them, file data included. Keep only what you need. |
 | `outcome` | `ok`, `error` (invalid arguments, a `McpToolError`, a route that answered 4xx or 5xx, a timeout, a crash) or `denied`. |
-| `reason` | For `denied`: `unknown-tool` (out of the credential's scopes, behind a feature that is off, or not there), `approval-declined`, `approval-unavailable` (the client cannot ask), `approval-invalid`, `approval-replayed`, `approval-required` (it needs an approval it does not have; also a call an `approvalUnavailable` function [answered itself](#answering-a-call-nobody-can-be-asked-about)), `forbidden` (the route answered 401 or 403), or `refused` (the app refused the call: a param binder threw an `McpToolError`, or a native tool a `ToolRefusal`; see [above](#a-param-binder-that-refuses-the-call)). |
+| `reason` | For `denied`: `unknown-tool` (out of the credential's scopes, behind a feature that is off, or not there), `approval-declined`, `approval-unavailable` (the client cannot ask), `approval-invalid`, `approval-replayed`, `approval-required` (it needs an approval it does not have; also a call an `approvalUnavailable` function [answered itself](#answering-a-call-nobody-can-be-asked-about)), `forbidden` (the route answered 401 or 403), or `refused` (the app refused the call: a param binder threw an `McpToolError`, or a native tool a `ToolRefusal`; see [above](#a-param-binder-that-refuses-the-call)), or `insufficient-scope` (the client was [asked for the scope](#asking-for-a-scope-the-grant-lacks)). |
 | `refusalReason` | For `refused`: the `McpToolError`'s `reason`, or the `ToolRefusal`'s `code`, when there is one. Never sent to the client. |
 | `message`, `status`, `error` | What the client was told, the route's error status, and, for an unexpected failure, what was thrown (logged; the client is only told the tool failed). |
 | `approved` | Whether the user approved this call. |

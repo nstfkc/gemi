@@ -61,6 +61,8 @@ export class JsonRpcError extends Error {
     readonly data?: unknown,
     /** The HTTP status the response goes out with. */
     readonly status = 200,
+    /** Headers the response goes out with. */
+    readonly headers: Record<string, string> = {},
   ) {
     super(message);
     this.name = "JsonRpcError";
@@ -122,7 +124,16 @@ export function classify(body: unknown): Incoming {
  * listed without it there and answers text only. The meta's `_meta` is listed
  * as written, to both (#1490).
  */
-export function toolJson(tool: McpToolDescriptor, modern: boolean): Record<string, unknown> {
+export function toolJson(
+  tool: McpToolDescriptor,
+  modern: boolean,
+  /** The scopes that reach the tool, for one that asks for them (#1540). */
+  scopes?: readonly string[],
+): Record<string, unknown> {
+  // Any one of the scopes is enough, so each is a scheme of its own. OpenAI
+  // documents the key at the top level and in `_meta`.
+  const securitySchemes = scopes?.map((scope) => ({ type: "oauth2", scopes: [scope] }));
+  const _meta = securitySchemes ? { securitySchemes, ...tool._meta } : tool._meta;
   const outputSchema = tool.outputSchema?.toJSONSchema();
   const annotations = { ...tool.annotations, ...(tool.title && !modern ? { title: tool.title } : {}) };
   return {
@@ -133,7 +144,8 @@ export function toolJson(tool: McpToolDescriptor, modern: boolean): Record<strin
     ...(outputSchema && (modern || outputSchema.type === "object") ? { outputSchema } : {}),
     ...(Object.keys(annotations).length > 0 ? { annotations } : {}),
     // As written (#1490), as an McpEndpoint tool's is (#1432).
-    ...(tool._meta ? { _meta: tool._meta } : {}),
+    ...(_meta ? { _meta } : {}),
+    ...(securitySchemes ? { securitySchemes } : {}),
   };
 }
 

@@ -401,6 +401,25 @@ type MetaBase<T> = {
    */
   _meta?: Record<string, unknown>;
   /**
+   * Shows the tool to a remote client whose grant has none of the scopes that
+   * reach it, and asks the user for the scope when it is called (#1540), so
+   * someone who connected before the scope existed is offered it. Off by
+   * default: such a tool is then not listed, and answers as if it did not
+   * exist. The call itself never runs without the scope.
+   *
+   * A call without it is answered with the MCP authorization spec's step-up
+   * challenge (HTTP 403, `insufficient_scope`), which Claude turns into a
+   * sign-in and a retry; ChatGPT gets its own form, an error result carrying
+   * `_meta["mcp/www_authenticate"]`. The scope asked for is the first of the
+   * router's `scopes` that reaches the tool, beside those already granted.
+   * The tool is also listed with `securitySchemes`, naming its scopes.
+   *
+   * Only for a credential that can be asked again (an OAuth grant, not an API
+   * key). The name, description and schema of the tool become visible to
+   * every such client. It also lets an `McpToolError`'s `scope` ask.
+   */
+  askForScope?: boolean;
+  /**
    * Offers the tool only while this `app/features` flag is on for the
    * request (#885). Off: a remote `tools/list` leaves it out and a call is
    * answered as for a tool that does not exist; a local agent that holds it
@@ -827,6 +846,7 @@ export type McpRouteMetaRuntime = {
   title?: string;
   annotations?: McpToolAnnotations;
   _meta?: Record<string, unknown>;
+  askForScope?: boolean;
   feature?: string;
   params?: Record<string, McpParamDeclaration>;
   files?: Record<string, McpFileDeclaration>;
@@ -926,6 +946,11 @@ export type McpNativeToolMeta<
    */
   _meta?: Record<string, unknown>;
   /**
+   * Shows the tool to a remote client whose grant lacks its scope, and asks
+   * the user for it when it is called (#1540). As for a route.
+   */
+  askForScope?: boolean;
+  /**
    * `true` asks the user before the tool runs even when the tool itself does
    * not. A tool that requires approval keeps requiring it: `false` there is
    * refused at boot rather than quietly dropping the question.
@@ -942,6 +967,7 @@ export type McpNativeToolMetaRuntime = {
   title?: string;
   annotations?: McpToolAnnotations;
   _meta?: Record<string, unknown>;
+  askForScope?: boolean;
   requiresApproval?: boolean;
   remote?: McpNativeToolRemote<any, any>;
   approvalMessage?: McpApprovalMessage;
@@ -1070,6 +1096,7 @@ export type McpAudienceMeta<D = any> = {
   annotations?: McpToolAnnotations;
   /** Replaces the shared `_meta`, as a whole (#1490). */
   _meta?: Record<string, unknown>;
+  askForScope?: boolean;
   feature?: FeatureKey;
   input?: AnySchema;
   /** Merged over the shared `params`, param by param. */
@@ -1234,6 +1261,7 @@ export type McpAudienceRouteMeta<H, K, N extends string, A, I, O, P, F, SR, D, T
   annotations?: McpToolAnnotations;
   /** Shared by every audience that does not give its own (#1490). */
   _meta?: Record<string, unknown>;
+  askForScope?: boolean;
   feature?: FeatureKey;
   /** As `fromApiRoute`'s, checked against the route's body. */
   input?: I & NoInfer<InputCheck<I, BodyOf<H>>>;

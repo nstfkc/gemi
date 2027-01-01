@@ -323,6 +323,8 @@ interface McpToolDescriptorBase {
   readonly _meta?: Readonly<Record<string, unknown>>;
   readonly tags: readonly string[];
   readonly requiresApproval: boolean;
+  /** The meta's `askForScope` (#1540). Absent unless it is `true`. */
+  readonly askForScope?: true;
   /**
    * The meta's `feature`: the `app/features` key the tool is offered behind
    * (#885). Absent when it has none. `available` and `execute` apply it;
@@ -370,6 +372,14 @@ export type McpToolErrorOptions = {
    * (#1486). Never shown to the model.
    */
   reason?: string;
+  /**
+   * The router scope the call needs and the grant lacks (#1540), for a check
+   * of the app's own in a param binder or a native tool. On a tool that sets
+   * `askForScope`, the client is asked to sign in again for it instead of
+   * being told the message. Anywhere else, and for a scope the router does not
+   * declare or the grant already has, it is an ordinary refusal.
+   */
+  scope?: string;
   cause?: unknown;
 };
 
@@ -392,6 +402,8 @@ export class McpToolError extends ToolError {
   readonly status?: number;
   /** The app's own reason (#1486), from `options.reason`. */
   declare readonly reason?: string;
+  /** The scope the grant lacks (#1540), from `options.scope`. */
+  declare readonly scope?: string;
 
   constructor(message: string, statusOrOptions?: number | McpToolErrorOptions) {
     const options: McpToolErrorOptions =
@@ -400,6 +412,7 @@ export class McpToolError extends ToolError {
     this.name = "McpToolError";
     if (options.status !== undefined) this.status = options.status;
     if (options.reason !== undefined) this.reason = options.reason;
+    if (options.scope !== undefined) this.scope = options.scope;
   }
 }
 
@@ -633,6 +646,26 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     const out: McpToolDescriptor[] = [];
     for (const descriptor of this.list(caller, filter)) {
       if (await this.isOn(descriptor)) out.push(descriptor);
+    }
+    return out;
+  }
+
+  /**
+   * `available`, with the tools a remote caller's scopes do not reach but that
+   * ask for one (`askForScope`, #1540) in their declared place. The caller can
+   * see those, and cannot call them: `execute` refuses them as ever. Only for
+   * a transport that can ask the client for a scope.
+   */
+  async offered(caller: McpCaller, filter?: McpToolFilter): Promise<McpToolDescriptor[]> {
+    assertCaller(caller);
+    if (caller.kind === "local") return await this.available(caller, filter);
+    const out: McpToolDescriptor[] = [];
+    for (const [name, plan] of this.plans) {
+      const remote = remoteFor(plan, caller);
+      if (!remote || !passes(remote, filter)) continue;
+      const asks = remote.askForScope === true && this.scopesFor(name).length > 0;
+      if (!asks && !this.grants(caller.principal, name)) continue;
+      if (await this.isOn(remote)) out.push(remote);
     }
     return out;
   }
@@ -939,6 +972,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     checkApprovalMessage(where, meta.approvalMessage, meta.requiresApproval === true);
     checkApprovalUnavailable(where, meta.approvalUnavailable, meta.requiresApproval === true);
     checkTask(where, meta.task);
+    checkAskForScope(where, meta.askForScope);
     if (url.startsWith("/__gemi__")) {
       throw new Error(`${where} is a framework route, not an app route.`);
     }
@@ -1125,6 +1159,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       ...(_meta ? { _meta } : {}),
       tags: Object.freeze([...(meta.tags ?? [])]),
       requiresApproval: meta.requiresApproval === true,
+      ...(meta.askForScope ? { askForScope: true as const } : {}),
       ...(meta.feature !== undefined ? { feature: meta.feature } : {}),
       ...(entry.source ? { source: entry.source } : {}),
     });
@@ -1316,6 +1351,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       meta.approvalUnavailable,
       tool.requiresApproval || meta.requiresApproval === true,
     );
+    checkAskForScope(where, meta.askForScope);
     const remote = meta.remote;
     if (remote !== undefined) {
       if (typeof remote !== "object" || remote === null || typeof remote.context !== "function") {
@@ -1344,6 +1380,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       ...(_meta ? { _meta } : {}),
       tags: Object.freeze([...(meta.tags ?? [])]),
       requiresApproval: tool.requiresApproval || meta.requiresApproval === true,
+      ...(meta.askForScope ? { askForScope: true as const } : {}),
     });
     return { kind: "tool", descriptor, remote: remote ? descriptor : null, tool, meta };
   }
@@ -2514,6 +2551,12 @@ function checkApprovalUnavailable(where: string, value: unknown, asks: boolean) 
     throw new Error(
       `${where}: approvalUnavailable is only read for a tool that requires approval. Set requiresApproval: true, or leave it out.`,
     );
+  }
+}
+
+function checkAskForScope(where: string, askForScope: unknown) {
+  if (askForScope !== undefined && typeof askForScope !== "boolean") {
+    throw new Error(`${where}: askForScope must be true or false.`);
   }
 }
 
