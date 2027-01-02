@@ -715,6 +715,14 @@ type ApprovalMessageMeta<In> = {
     | "refuse"
     | "run"
     | ((input: In, call: McpUnaskedCall) => McpUnaskedAnswer | Promise<McpUnaskedAnswer>);
+  /**
+   * `true` puts an "Approve" box in the question a remote client shows, which
+   * must be ticked as well as the question accepted (#1548). Without it,
+   * accepting is the yes. Meant for a call that deserves a second step: a user
+   * who accepts and misses the box has not approved (`onCall`:
+   * `approval-unconfirmed`). Only for a tool that requires approval.
+   */
+  approvalCheckbox?: boolean;
 };
 
 /**
@@ -856,6 +864,7 @@ export type McpRouteMetaRuntime = {
   output?: AnySchema;
   approvalMessage?: McpApprovalMessage;
   approvalUnavailable?: McpApprovalUnavailable;
+  approvalCheckbox?: boolean;
   task?: McpToolTask;
 };
 
@@ -972,6 +981,7 @@ export type McpNativeToolMetaRuntime = {
   remote?: McpNativeToolRemote<any, any>;
   approvalMessage?: McpApprovalMessage;
   approvalUnavailable?: McpApprovalUnavailable;
+  approvalCheckbox?: boolean;
 };
 
 /**
