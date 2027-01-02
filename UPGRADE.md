@@ -1,5 +1,11 @@
 # Unreleased
 
+## Remote MCP: accepting an approval question is the yes (#1548)
+
+**Behaviour change.** The question a remote client asks for a `requiresApproval` tool was a form with a required `approve` checkbox, and accepting it with the box unticked did not run the tool. The form now has no fields: accept runs the call, decline and cancel do not. To keep the box for a tool, set `approvalCheckbox: true` on its meta.
+
+`onCall` had one `reason`, `approval-declined`, for four cases. It is now only for a user who said no. The others are `approval-cancelled` (closed without answering, or the client ended the call), `approval-unconfirmed` (accepted without ticking the box) and `approval-timeout` (a legacy client's user did not answer in time). A client that answers the question with an error is `approval-unavailable`, and an answer that cannot be read is `approval-invalid`. If you count refused approvals by `approval-declined`, count these too. See [Approval](docs/mcp.md#approval).
+
 ## A tool can ask for a scope the grant lacks (#1540)
 
 New, nothing changes without it. `askForScope: true` on a tool lists it for a user who connected before its scope existed, and a call then asks the client to sign in for the scope instead of answering `Unknown tool`. An `McpToolError` with `scope` asks the same way for a check of your own. See [Asking for a scope the grant lacks](docs/mcp.md#asking-for-a-scope-the-grant-lacks). `onCall` has a new `reason`, `insufficient-scope`. A resolver of your own that has a `challenge` is now also called with `{ scope }` for such a tool.

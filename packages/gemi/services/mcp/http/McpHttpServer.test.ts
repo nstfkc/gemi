@@ -748,7 +748,7 @@ describe("a modern client (2026-07-28)", () => {
         inputRequests: {
           gemi_approval: {
             method: "elicitation/create",
-            params: { mode: "form", requestedSchema: { required: ["approve"] } },
+            params: { mode: "form", requestedSchema: { type: "object", properties: {} } },
           },
         },
       });
@@ -780,8 +780,8 @@ describe("a modern client (2026-07-28)", () => {
       expect(message).not.toMatch(/_tail/);
     });
 
-    test("a decline, a cancel, or an accept without approve does not run it", async () => {
-      for (const [action, content] of [["decline"], ["cancel"], ["accept", { approve: false }], ["accept", {}]] as const) {
+    test("a decline, a cancel, or an accept with the box unticked does not run it", async () => {
+      for (const [action, content] of [["decline"], ["cancel"], ["accept", { approve: false }]] as const) {
         const { requestState } = (await (await ask()).json()).result;
         const { result } = await (await answer(requestState, action, content)).json();
         expect(result).toMatchObject({ isError: true });

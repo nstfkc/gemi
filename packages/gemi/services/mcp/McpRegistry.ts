@@ -520,6 +520,8 @@ type Plan = {
   approvalMessage?: McpApprovalMessage;
   /** The meta's `approvalUnavailable` (#1515, #1526). */
   approvalUnavailable?: McpApprovalUnavailable;
+  /** The meta's `approvalCheckbox` (#1548). Absent unless it is `true`. */
+  approvalCheckbox?: true;
   /** The meta's `task` (#1533). */
   task?: McpToolTask;
 };
@@ -971,6 +973,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     }
     checkApprovalMessage(where, meta.approvalMessage, meta.requiresApproval === true);
     checkApprovalUnavailable(where, meta.approvalUnavailable, meta.requiresApproval === true);
+    checkApprovalCheckbox(where, meta.approvalCheckbox, meta.requiresApproval === true);
     checkTask(where, meta.task);
     checkAskForScope(where, meta.askForScope);
     if (url.startsWith("/__gemi__")) {
@@ -1207,6 +1210,7 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
       ...(meta.result ? { result: meta.result } : {}),
       ...(meta.approvalMessage ? { approvalMessage: meta.approvalMessage } : {}),
       ...(meta.approvalUnavailable ? { approvalUnavailable: meta.approvalUnavailable } : {}),
+      ...(meta.approvalCheckbox ? { approvalCheckbox: true as const } : {}),
       ...(meta.task ? { task: meta.task } : {}),
     };
   }
@@ -1349,6 +1353,11 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     checkApprovalUnavailable(
       where,
       meta.approvalUnavailable,
+      tool.requiresApproval || meta.requiresApproval === true,
+    );
+    checkApprovalCheckbox(
+      where,
+      meta.approvalCheckbox,
       tool.requiresApproval || meta.requiresApproval === true,
     );
     checkAskForScope(where, meta.askForScope);
@@ -1494,6 +1503,12 @@ export class McpRegistry<R extends McpRouter<any> = McpRouter<any>> {
     const value = approvalUnavailableOf(this.plans.get(name));
     if (typeof value === "function") return "ask-app";
     return value === "run" ? "run" : "refuse";
+  }
+
+  /** Whether a remote approval of `name` also needs a box ticked (#1548): the meta's `approvalCheckbox`. */
+  approvalCheckbox(name: string): boolean {
+    const plan = this.plans.get(name);
+    return (plan?.kind === "route" ? plan.approvalCheckbox : plan?.meta.approvalCheckbox) === true;
   }
 
   /**
@@ -2538,7 +2553,7 @@ function heldToLimit(value: unknown): unknown {
 }
 
 /**
- * An `approvalUnavailable` or `approvalMessage` is refused at boot where it
+ * An `approvalUnavailable`, `approvalCheckbox` or `approvalMessage` is refused at boot where it
  * would never be read: on a tool that never asks. (A native tool whose
  * `requiresApproval` is a function may ask, so it counts as asking.)
  */
@@ -2550,6 +2565,18 @@ function checkApprovalUnavailable(where: string, value: unknown, asks: boolean) 
   if (!asks) {
     throw new Error(
       `${where}: approvalUnavailable is only read for a tool that requires approval. Set requiresApproval: true, or leave it out.`,
+    );
+  }
+}
+
+function checkApprovalCheckbox(where: string, value: unknown, asks: boolean) {
+  if (value === undefined) return;
+  if (typeof value !== "boolean") {
+    throw new Error(`${where}: approvalCheckbox must be true or false.`);
+  }
+  if (!asks) {
+    throw new Error(
+      `${where}: approvalCheckbox is only read for a tool that requires approval. Set requiresApproval: true, or leave it out.`,
     );
   }
 }

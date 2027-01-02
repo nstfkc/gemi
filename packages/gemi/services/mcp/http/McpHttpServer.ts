@@ -298,10 +298,19 @@ export type McpCallOutcome = "ok" | "error" | "denied";
  *
  * - `unknown-tool`: no tool by that name is available to this credential (out
  *   of its scopes, behind a feature that is off, or not there at all).
- * - `approval-declined`: the user declined, cancelled or did not answer.
- * - `approval-unavailable`: the client cannot ask for an approval.
+ * - `approval-declined`: the user said no.
+ * - `approval-cancelled`: the user closed the question without answering, or
+ *   the client ended the call while it was open (#1548).
+ * - `approval-unconfirmed`: the user accepted without ticking the box of a
+ *   tool with `approvalCheckbox` (#1548).
+ * - `approval-timeout`: the user did not answer within `approvalTimeoutMs`
+ *   (#1548). Only for a legacy client: a modern one that never brings an answer
+ *   makes no second call to report.
+ * - `approval-unavailable`: the client cannot ask for an approval, or answered
+ *   the question with an error.
  * - `approval-invalid`: the approval sent back was not valid for this call
- *   (forged, expired, another call's or another credential's).
+ *   (forged, expired, another call's or another credential's), or not an
+ *   answer at all.
  * - `approval-replayed`: the approval was already used, or its single use
  *   could not be recorded.
  * - `approval-required`: it needs an approval it does not have. The registry
@@ -319,6 +328,9 @@ export type McpCallOutcome = "ok" | "error" | "denied";
 export type McpCallDenial =
   | "unknown-tool"
   | "approval-declined"
+  | "approval-cancelled"
+  | "approval-unconfirmed"
+  | "approval-timeout"
   | "approval-unavailable"
   | "approval-invalid"
   | "approval-replayed"
@@ -1555,6 +1567,7 @@ export class McpHttpServer {
         result: this.toolResult(call, { content: [{ type: "text", text }], isError: true }),
       };
     };
+    const checkbox = this.registry.approvalCheckbox(tool.name);
     // The app's own question (#1509), written only when the user is about to
     // be asked it. One it could not write refuses the call: asking a question
     // the app did not write would not be the approval it asked for.
@@ -1567,7 +1580,7 @@ export class McpHttpServer {
         const question = await this.registry.approvalMessage(call.caller, tool.name, args);
         // `null`: this call needs no question (#1515).
         if (question === null) return { kind: "skip" };
-        return { kind: "ask", request: approvalRequest(tool, args, question?.message), state: question?.state };
+        return { kind: "ask", request: approvalRequest(tool, args, checkbox, question?.message), state: question?.state };
       } catch (error) {
         console.error(
           `[gemi/mcp] The approval message of "${tool.name}" could not be written:`,
@@ -1579,13 +1592,20 @@ export class McpHttpServer {
         );
       }
     };
-    const declined = (why: string, reason: McpCallDenial = "approval-declined") => {
+    const declined = (why: string, reason: McpCallDenial) => {
       deny(reason, why);
       return {
         kind: "answer" as const,
         result: this.toolResult(call, { content: [{ type: "text", text: why }], isError: true }),
       };
     };
+    // Anything but a yes: the model reads which no it was, so it can offer to
+    // ask again where the user never made a choice (#1548).
+    const notApproved = (reason: NotApproved) =>
+      declined(
+        `The user did not approve "${tool.name}", and it did not run.${NOT_APPROVED[reason]}`,
+        reason,
+      );
     const refuse = (reason: McpCallDenial, error: JsonRpcError) => {
       deny(reason, error.message);
       return error;
@@ -1645,9 +1665,10 @@ export class McpHttpServer {
           );
         }
         audit.asked = true;
-        return accepted(responses[APPROVAL_KEY])
+        const verdict = verdictOf(responses[APPROVAL_KEY], checkbox);
+        return verdict === "approved"
           ? { kind: "approved", state: state.s }
-          : declined(`The user did not approve "${tool.name}", and it did not run.`);
+          : notApproved(verdict);
       }
       const canAsk = supportsFormElicitation(capabilities.elicitation);
       if (!canAsk) {
@@ -1708,19 +1729,19 @@ export class McpHttpServer {
     audit.asked = true;
     const id = `gemi-approval-${randomBytes(12).toString("base64url")}`;
     const sessionId = era.sessionId;
-    const answer = await new Promise<JsonRpcResponse | null>((resolve) => {
+    const answer = await new Promise<JsonRpcResponse | NotApproved>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        resolve(null);
+        resolve("approval-timeout");
       }, this.approvalTimeoutMs);
-      const done = (message: JsonRpcResponse | null) => {
+      const done = (message: JsonRpcResponse | NotApproved) => {
         clearTimeout(timer);
         resolve(message);
       };
       this.pending.set(id, { session: sessionId, resolve: done });
       call.signal.addEventListener("abort", () => {
         this.pending.delete(id);
-        done(null);
+        done("approval-cancelled");
       });
       call.stream!.send({
         jsonrpc: "2.0",
@@ -1729,9 +1750,11 @@ export class McpHttpServer {
         params: era.session.v === "2025-11-25" ? { mode: "form", ...request } : request,
       });
     });
-    return answer && !answer.error && accepted(answer.result)
+    if (typeof answer === "string") return notApproved(answer);
+    const verdict = answer.error ? "approval-unavailable" : verdictOf(answer.result, checkbox);
+    return verdict === "approved"
       ? { kind: "approved", state: asked.state }
-      : declined(`The user did not approve "${tool.name}", and it did not run.`);
+      : notApproved(verdict);
   }
 
   private async spendNonce(nonce: string, expiresAt: number): Promise<boolean> {
@@ -2055,9 +2078,16 @@ function progressSink(call: Call): ((update: ProgressUpdate) => void) | undefine
 /**
  * The form a user answers to let a tool run: the app's `message` for this
  * call when its tool writes one (#1509), else the tool's description and the
- * arguments.
+ * arguments. Accepting it is the yes, so it has no fields (#1548): a box beside
+ * the client's own accept button is one a user who means yes can leave
+ * unticked. A tool that wants that second step sets `approvalCheckbox`.
  */
-function approvalRequest(tool: McpToolDescriptor, args: unknown, message?: string) {
+function approvalRequest(
+  tool: McpToolDescriptor,
+  args: unknown,
+  checkbox: boolean,
+  message?: string,
+) {
   // The user approves what they are shown, so a cut is said out loud: a
   // model that pads its arguments cannot push the part that matters out of
   // sight unnoticed.
@@ -2071,17 +2101,19 @@ function approvalRequest(tool: McpToolDescriptor, args: unknown, message?: strin
       message !== undefined
         ? cut(message, APPROVAL_MESSAGE_SHOWN)
         : `Allow "${tool.title ?? tool.name}" to run? ${tool.description}\n\nArguments: ${summary}`,
-    requestedSchema: {
-      type: "object",
-      properties: {
-        approve: {
-          type: "boolean",
-          title: "Approve",
-          description: `Run "${tool.title ?? tool.name}" with these arguments.`,
-        },
-      },
-      required: ["approve"],
-    },
+    requestedSchema: checkbox
+      ? {
+          type: "object",
+          properties: {
+            approve: {
+              type: "boolean",
+              title: "Approve",
+              description: `Run "${tool.title ?? tool.name}" with these arguments.`,
+            },
+          },
+          required: ["approve"],
+        }
+      : { type: "object", properties: {} },
   };
 }
 
@@ -2116,9 +2148,34 @@ function clientOf(info: unknown, capabilities: unknown): McpClientInfo | undefin
   };
 }
 
-/** An elicitation result the user accepted with `approve: true`. Anything else is a no. */
-function accepted(result: unknown): boolean {
-  return isObject(result) && result.action === "accept" && isObject(result.content) && result.content.approve === true;
+/** Why an approval that was asked for is not a yes, and what the model is told about it. */
+const NOT_APPROVED = {
+  "approval-declined": "",
+  "approval-cancelled": " They closed the question without answering it.",
+  "approval-unconfirmed": ' They accepted the question without ticking "Approve".',
+  "approval-timeout": " They did not answer in time.",
+  "approval-unavailable": " The client could not ask them.",
+  "approval-invalid": " The client's answer could not be read.",
+} as const satisfies Partial<Record<McpCallDenial, string>>;
+
+type NotApproved = keyof typeof NOT_APPROVED;
+
+/**
+ * What an elicitation result says (#1548). Accepting is the yes; a tool with a
+ * `checkbox` needs it ticked too. An `approve` that is there and not `true` is
+ * never a yes, whichever form asked: a client may still be answering one sent
+ * before a deploy.
+ */
+function verdictOf(result: unknown, checkbox: boolean): "approved" | NotApproved {
+  const action = isObject(result) ? result.action : undefined;
+  if (action === "decline") return "approval-declined";
+  if (action === "cancel") return "approval-cancelled";
+  if (action !== "accept") return "approval-invalid";
+  const { content } = result as { content?: unknown };
+  const approve = isObject(content) ? content.approve : undefined;
+  return approve === true || (approve === undefined && !checkbox)
+    ? "approved"
+    : "approval-unconfirmed";
 }
 
 function tooManyRequests(retryAfter: number): Response {
